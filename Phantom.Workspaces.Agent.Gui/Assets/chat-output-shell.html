@@ -61,14 +61,17 @@
     html, body {
       margin: 0;
       padding: 0;
-      height: 100%;
       background: var(--chat-background);
       color: var(--chat-foreground);
       font-family: var(--chat-font-family);
       font-size: var(--chat-font-size);
     }
 
+    html { height: 100%; }
+
     body {
+      /* Keep the footer clearance after the transcript, even when it exceeds the viewport. */
+      min-height: 100%;
       padding: 8px 2.5em 8px 2.5em;
       box-sizing: border-box;
       overflow-y: auto;
