@@ -230,6 +230,26 @@ public sealed class CopilotWrapperPackagingTests
     }
 
     [Fact]
+    [Trait("Category", "SlowLayout")]
+    public async Task RuntimePayload_DeveloperBuildRun_IncludesContainmentWrapperAndDependencies()
+    {
+        var root = MxcRepositoryTestSupport.Root.FullName;
+        var prepared = await MxcRepositoryTestSupport.InvokePowerShellAsync(
+            Path.Combine(root, "scripts", "run-desktop.ps1"),
+            new MxcRepositoryTestSupport.InvocationOptions { Timeout = TimeSpan.FromMinutes(10) },
+            "-PrepareOnly");
+        Assert.True(prepared.ExitCode == 0,
+            $"Developer publish failed.\nSTDOUT:\n{prepared.StandardOutput}\nSTDERR:\n{prepared.StandardError}");
+
+        var executable = Path.Combine(root, "Phantom.Workspaces", "bin", "Debug", "desktop", "publish",
+            "Phantom.Workspaces.exe");
+        Assert.Equal(executable, prepared.StandardOutput.TrimEnd().Split('\n')[^1].TrimEnd('\r'));
+        Assert.True(File.Exists(executable));
+        Assert.Contains("Copilot runtime payload validation passed", prepared.StandardOutput);
+        Assert.Contains("MXC runtime payload validation passed", prepared.StandardOutput);
+    }
+
+    [Fact]
     public async Task RuntimeZip_ExtractedInstalledLayout_StartsRealSdkWithoutExplicitCredentials()
     {
         using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();

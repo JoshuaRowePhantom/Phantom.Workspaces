@@ -24,7 +24,9 @@ $previous = $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
 try
 {
     $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = 'false'
-    dotnet publish $project -c $Configuration -r $rid -p:UseArtifactsOutput=true "-p:ArtifactsPath=$artifacts" -o $payload
+    # Avalonia's generated resources must finish compiling before dependent projects consume the assemblies.
+    dotnet publish $project -c $Configuration -r $rid --disable-build-servers -m:1 `
+        -p:UseSharedCompilation=false -p:UseArtifactsOutput=true "-p:ArtifactsPath=$artifacts" -o $payload
     if ($LASTEXITCODE -ne 0) { throw "Desktop publish failed (exit $LASTEXITCODE)." }
 
     & (Join-Path $root 'packaging\validate\Assert-CopilotRuntimePayload.ps1') `
