@@ -116,6 +116,27 @@ public sealed class CopilotRuntimeConnectionFactoryTests
     }
 
     [Fact]
+    public async Task CreateConnection_MissingWrapper_FailsClosedWithExpectedPath()
+    {
+        using var files = new RuntimeFiles();
+        File.Delete(files.WrapperPath);
+        var factory = new CopilotRuntimeConnectionFactory(
+            new CopilotLaunchPolicyStore(files.LaunchRoot, TimeProvider.System),
+            files.BaseDirectory,
+            "win-x64");
+        var context = new AgentExecutionTrustContext(
+            new TrustProfile { NetworkCapabilities = [] },
+            new RecordingCompiler(new(true, CreatePolicy(), [])));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await factory.CreateConnectionAsync(context, files.CopilotPath));
+
+        Assert.Contains(Path.GetFullPath(files.WrapperPath), failure.Message, StringComparison.Ordinal);
+        Assert.Contains("run-desktop.ps1", failure.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(files.LaunchRoot));
+    }
+
+    [Fact]
     public async Task CreateConnection_CompileFailure_FailsClosed()
     {
         using var files = new RuntimeFiles();
