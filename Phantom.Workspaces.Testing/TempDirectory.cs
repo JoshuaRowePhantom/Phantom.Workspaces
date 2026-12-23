@@ -1,108 +1,64 @@
 using System;
-using System.IO;
-using System.Threading;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Testing;
 
-/// <summary>
-/// A disposable wrapper around a freshly-created temporary directory
-/// that guarantees exception-safe recursive cleanup, even when the
-/// tree contains read-only files (as libgit2 writes under
-/// <c>.git\objects</c>).
-/// </summary>
 public sealed class TempDirectory : IDisposable
 {
-    public string Path { get; }
+    private readonly TestStorageScope scope;
+    public string Path => this.scope.Path;
 
-    public TempDirectory(string prefix = "pw-test-")
+    public TempDirectory(string prefix = "pw-test-",
+        TestStorageCleanupPolicy cleanupPolicy = TestStorageCleanupPolicy.Strict,
+        [CallerMemberName] string scenario = "")
+        : this(CreateOwnedScope(() =>
+            TestStorageBroker.Shared.CreateScope(prefix == "pw-test-" ? scenario : prefix, cleanupPolicy))) { }
+
+    private TempDirectory(TestStorageScope scope, bool registerOutcome = true)
     {
-        this.Path = System.IO.Path.Combine(
-            System.IO.Path.GetTempPath(),
-            prefix + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(this.Path);
+        this.scope = scope;
+        if (registerOutcome) TestStorageTestLifetime.Register(scope);
     }
 
-    public static TempDirectory CreateInside(
-        string parentDirectory,
-        string prefix = "pw-test-")
+    public static TempDirectory ForGit(string prefix = "pw-git-", [CallerMemberName] string scenario = "")
+        => new(prefix == "pw-git-" ? scenario : prefix, TestStorageCleanupPolicy.NormalizeOwnedReadOnlyFiles);
+
+    public static TempDirectory CreateInside(string parentDirectory, string prefix = "pw-test-",
+        TestStorageCleanupPolicy cleanupPolicy = TestStorageCleanupPolicy.Strict)
+        => new(CreateOwnedScope(() => TestStorageBroker.CreateChildScope(parentDirectory, prefix, cleanupPolicy)));
+
+    public static TempDirectory ForTest(string role,
+        TestStorageCleanupPolicy cleanupPolicy = TestStorageCleanupPolicy.Strict)
+        => new(TestStorageTestLifetime.CreateRole(role, cleanupPolicy));
+
+    private static TestStorageScope CreateOwnedScope(Func<TestStorageScope> create)
     {
-        return new TempDirectory(parentDirectory, prefix);
+        TestStorageTestLifetime.RequireTest();
+        return create();
     }
 
-    private TempDirectory(string parentDirectory, string prefix)
+    public static void Run(string scenario, Action<TempDirectory> body,
+        TestStorageCleanupPolicy policy = TestStorageCleanupPolicy.Strict)
     {
-        this.Path = System.IO.Path.Combine(
-            parentDirectory,
-            prefix + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(this.Path);
+        ArgumentNullException.ThrowIfNull(body);
+        TestStorageBroker.Shared.RunScenario(scenario, scope => body(new(scope, registerOutcome: false)), policy);
     }
 
-    public void Dispose()
+    public static Task RunAsync(string scenario, Func<TempDirectory, Task> body,
+        TestStorageCleanupPolicy policy = TestStorageCleanupPolicy.Strict)
     {
-        ForceDelete(this.Path);
+        ArgumentNullException.ThrowIfNull(body);
+        return TestStorageBroker.Shared.RunScenarioAsync(scenario,
+            scope => body(new(scope, registerOutcome: false)), policy);
     }
 
-    /// <summary>
-    /// Best-effort recursive delete of <paramref name="path"/> that
-    /// clears read-only attributes first (libgit2 writes read-only
-    /// files under <c>.git\objects</c>) and retries a handful of times
-    /// to tolerate the rare handle-still-closing race.
-    /// </summary>
-    public static void ForceDelete(string path)
-    {
-        if (!Directory.Exists(path))
-        {
-            return;
-        }
+    public void Complete() => this.scope.Complete();
 
-        ClearReadOnlyAttributes(path);
+    public void Dispose() => TestStorageTestLifetime.Release(this.scope);
 
-        for (var attempt = 0; attempt < 5; attempt++)
-        {
-            try
-            {
-                Directory.Delete(path, recursive: true);
-                return;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return;
-            }
-            catch (IOException) when (attempt < 4)
-            {
-            }
-            catch (UnauthorizedAccessException) when (attempt < 4)
-            {
-                ClearReadOnlyAttributes(path);
-            }
+    public static void ForceDelete(string path) => TestStorageBroker.DeleteOwnedDirectory(path);
 
-            Thread.Sleep(50);
-        }
-    }
-
-    private static void ClearReadOnlyAttributes(string path)
-    {
-        try
-        {
-            foreach (var file in Directory.EnumerateFiles(
-                path,
-                "*",
-                SearchOption.AllDirectories))
-            {
-                try
-                {
-                    File.SetAttributes(file, FileAttributes.Normal);
-                }
-                catch (FileNotFoundException)
-                {
-                }
-                catch (UnauthorizedAccessException)
-                {
-                }
-            }
-        }
-        catch (DirectoryNotFoundException)
-        {
-        }
-    }
+    public static void RequestCleanup(string fixturePath) => TestStorageTestLifetime.RequestCleanup(fixturePath);
 }

@@ -12,4 +12,7 @@
     <ProjectReference Include="..\Phantom.Workspaces\Phantom.Workspaces.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Data.Web.Client\Phantom.Workspaces.Data.Web.Client.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Phantom.Workspaces.Tests\OwnedSnapshotPublicationDiagnostics.cs" Link="OwnedSnapshotPublicationDiagnostics.cs" />
+  </ItemGroup>
 </Project>

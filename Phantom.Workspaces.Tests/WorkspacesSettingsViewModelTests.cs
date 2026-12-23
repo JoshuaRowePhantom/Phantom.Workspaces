@@ -490,11 +490,7 @@ public sealed class WorkspacesSettingsViewModelTests
     public void Logs_OpenLogDirectoryCommand_WhenDirectoryMissing_CreatesDirectoryBeforeLaunch()
     {
         var configurationPath = CreateTempConfigPath();
-        var missingLogDir = Path.Combine(
-            Path.GetTempPath(),
-            $"phantom-logs-missing-{System.Guid.NewGuid():N}",
-            "nested",
-            "logs");
+        var missingLogDir = MainTestStorage.Path("phantom-logs-missing", "nested", "logs");
 
         Assert.False(Directory.Exists(missingLogDir));
 
@@ -527,7 +523,7 @@ public sealed class WorkspacesSettingsViewModelTests
             var top = Path.GetDirectoryName(Path.GetDirectoryName(missingLogDir));
             if (top is not null && Directory.Exists(top))
             {
-                Directory.Delete(top, recursive: true);
+                MainTestStorage.RequestCleanup(top);
             }
         }
     }
@@ -1119,7 +1115,7 @@ public sealed class WorkspacesSettingsViewModelTests
 
     private static string CreateTempConfigPath()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"phantom-wizard-{System.Guid.NewGuid():N}");
+        var directory = MainTestStorage.Path("phantom-wizard");
         return Path.Combine(directory, "config.json");
     }
 
@@ -1128,7 +1124,7 @@ public sealed class WorkspacesSettingsViewModelTests
         var directory = Path.GetDirectoryName(path);
         if (directory is not null && Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 

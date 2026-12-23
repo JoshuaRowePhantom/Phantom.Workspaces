@@ -66,6 +66,54 @@ public class InProcessTransportTests
         await server.DisposeAsync();
     }
 
+    [Fact]
+    public async Task InProcessTransport_CompletedOpen_RetainsRequestAfterCallerDocumentDisposal()
+    {
+        var registry = new TransportRegistry();
+        var listener = new HeldRequestListener();
+        registry.Register(listener);
+        var (server, client) = InProcessTransport.Create(registry);
+        await using var serverOwner = server;
+        await using var clientOwner = client;
+        using var document = JsonDocument.Parse(
+            """{"type":"held-open","nested":{"ordinal":7},"request":"original-request"}""");
+        var expected = document.RootElement.GetRawText();
+        await using var channel = await client.ConnectToMessageChannelAsync(document.RootElement);
+        try
+        {
+            await listener.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            document.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => document.RootElement.GetRawText());
+            listener.Release.TrySetResult();
+            var received = await channel.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(expected, received.GetRawText());
+        }
+        finally
+        {
+            listener.Release.TrySetResult();
+        }
+    }
+
+    private sealed class HeldRequestListener : ITransportListener
+    {
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<IAsyncDisposable?> OnChannelOpenAsync(
+            JsonElement request, IMessageChannel channel, CancellationToken ct = default)
+        {
+            this.Entered.TrySetResult();
+            await this.Release.Task.WaitAsync(ct);
+            await channel.Writer.WriteAsync(request.Clone(), ct);
+            return this;
+        }
+
+        public Task<IAsyncDisposable?> OnStreamOpenAsync(JsonElement request, Stream stream, CancellationToken ct = default)
+            => Task.FromResult<IAsyncDisposable?>(null);
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private class EchoListener : ITransportListener
     {
         private readonly TaskCompletionSource _channelOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);

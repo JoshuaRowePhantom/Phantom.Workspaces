@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Specialized;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using AgentSchema;
+using GitHub.Copilot;
 using Avalonia;
 using Avalonia.Controls;
 using Microsoft.Extensions.AI;
@@ -13,7 +15,10 @@ using Phantom.Workspaces.Agent.Gui.ViewModels;
 using Phantom.Workspaces.Gui.Shared.Controls;
 using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Core.Tests;
+using Phantom.Workspaces.Llm.Copilot;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Interfaces.Access;
+using Phantom.Workspaces.Transport.Tests.Infrastructure;
 using Xunit;
 
 namespace Phantom.Workspaces.Agent.Gui.WebViewTests;
@@ -42,14 +47,41 @@ namespace Phantom.Workspaces.Agent.Gui.WebViewTests;
 public sealed class ChatOutputByokEndToEndWebViewTests
 {
     private readonly WebViewAppFixture fixture;
+    private readonly ITestOutputHelper output;
 
-    public ChatOutputByokEndToEndWebViewTests(WebViewAppFixture fixture) => this.fixture = fixture;
+    public ChatOutputByokEndToEndWebViewTests(WebViewAppFixture fixture, ITestOutputHelper output)
+    {
+        this.fixture = fixture;
+        this.output = output;
+    }
+
+    [Theory]
+    [InlineData("agent ({0}): running")]
+    [InlineData("Agent started in background with agent_id: {0}.")]
+    public void RuntimeAgentIds_UsesBothCapturedToolResultsRatherThanProjectedHistory(string resultFormat)
+    {
+        var request = CapturedRequest.Parse("/chat/completions", $$"""
+            {
+              "messages": [
+                { "role": "assistant", "content": "agent (00000000-0000-0000-0000-000000000003):" },
+                { "role": "tool", "content": "{{string.Format(resultFormat, "00000000-0000-0000-0000-000000000001")}}" },
+                { "role": "tool", "content": "{{string.Format(resultFormat, "00000000-0000-0000-0000-000000000002")}}" },
+                { "role": "tool", "content": "{{string.Format(resultFormat, "00000000-0000-0000-0000-000000000001")}}" }
+              ]
+            }
+            """);
+
+        Assert.Equal(
+            ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"],
+            RuntimeAgentIds(request));
+    }
 
     [Fact]
     public Task AgentChatOutput_ByokTwoSubagents_HelloWorlds_VisibleInParentAndSubagentDoms()
         => this.fixture.InvokeAsync(async () =>
         {
             var timeout = TimeSpan.FromSeconds(90);
+            var completionEvents = new ConcurrentQueue<string>();
             await using var server = new ScriptedByokChatServer();
 
             // ---- Scripted wire exchange (captured-exchange derived) -------------------------
@@ -147,7 +179,9 @@ public sealed class ChatOutputByokEndToEndWebViewTests
 
             var foregroundScheduler = SynchronizationContextTaskScheduler.FromCurrent();
             var store = new InMemoryAgentPersistenceStore();
-            await using var factory = new AgentChatFactory(store, new AgentServices(), foregroundScheduler);
+            await using var credentials = new ByokScenarioCredentials();
+            var credentialServices = credentials.Services with { LoggerFactory = loggerFactory };
+            await using var factory = new AgentChatFactory(store, credentialServices, foregroundScheduler);
 
             // The chat client is resolved from this definition by AgentFactory inside
             // AgentChat.CreateAsync: the openai provider string selects the copilot-sdk BYOK
@@ -163,7 +197,7 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                     "connection": {
                       "kind": "key",
                       "endpoint": "{{server.BaseUrl}}",
-                      "apiKey": "test-key"
+                      "apiKey": "{{ByokScenarioCredentials.Reference}}"
                     },
                     "options": {
                       "additionalProperties": {
@@ -175,7 +209,7 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                 }
                 """);
 
-            var parentServices = new AgentServices
+            var parentServices = credentialServices with
             {
                 LoggerFactory = loggerFactory,
                 RunningAgentChatFactory = factory,
@@ -223,36 +257,26 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                     // Current Copilot CLI releases assign opaque runtime IDs rather than using the
                     // caller's task name as the read_agent key. The task results in the next
                     // request are the authoritative public hand-off of those IDs.
-                    await main.GetRequestAsync(1).WaitAsync(timeout);
-                    string[] RuntimeAgentIds() =>
-                        chat.History
-                            .SelectMany(message => message.Contents.OfType<FunctionResultContent>())
-                            .Concat(main.Client.LastRequestMessages
-                                .SelectMany(message => message.Contents.OfType<FunctionResultContent>()))
-                            .Select(result => result.Result as string)
-                            .Where(result => result is not null)
-                            .Select(result => System.Text.RegularExpressions.Regex.Match(
-                                result!,
-                                @"agent \((?<id>[0-9a-fA-F-]{36})\):"))
-                            .Where(match => match.Success)
-                            .Select(match => match.Groups["id"].Value)
-                            .Distinct(StringComparer.Ordinal)
-                            .ToArray();
-
-                    var firstRuntimeAgentId = Assert.Single(RuntimeAgentIds());
-                    mainTurn1.EnqueueUpdate(new ChatResponseUpdate(
-                        ChatRole.Assistant,
-                        [new FunctionCallContent(
-                            "call_read_1",
-                            "read_agent",
-                            new Dictionary<string, object?>
-                            {
-                                ["agent_id"] = firstRuntimeAgentId,
-                                ["wait"] = true,
-                            })]));
+                    var taskResultsRequest = await main.GetRequestAsync(1).WaitAsync(timeout);
+                    var runtimeAgentIds = RuntimeAgentIds(taskResultsRequest);
+                    this.output.WriteLine($"Captured native task-result IDs: {runtimeAgentIds.Length}.");
+                    Assert.Equal(2, runtimeAgentIds.Length);
+                    foreach (var (agentId, index) in runtimeAgentIds.Select((agentId, index) => (agentId, index)))
+                    {
+                        mainTurn1.EnqueueUpdate(new ChatResponseUpdate(
+                            ChatRole.Assistant,
+                            [new FunctionCallContent(
+                                $"call_read_{index + 1}",
+                                "read_agent",
+                                new Dictionary<string, object?>
+                                {
+                                    ["agent_id"] = agentId,
+                                    ["wait"] = true,
+                                })]));
+                    }
                     mainTurn1.Complete();
 
-                    var subControls = new List<(string AgentId, AgentChat Chat, ControllableWebViewControl Browser)>();
+                    var subControls = new List<(string AgentId, AgentChat Chat, AgentChatOutputControl Control, ControllableWebViewControl Browser)>();
                     foreach (var slot in viewModel.SubAgentsContainer.Slots.ToArray())
                     {
                         var subViewModel = slot.SubAgentViewModel;
@@ -264,12 +288,24 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                         subWindow.Show();
                         await subReady.WaitAsync(timeout);
                         await subControl.HistoryLoaded.WaitAsync(timeout);
-                        subControls.Add((slot.AgentId, subViewModel.LocalAgentChat, subBrowser));
+                        subControls.Add((slot.AgentId, subViewModel.LocalAgentChat, subControl, subBrowser));
                     }
 
                     // Release both sub-agent final replies in a single burst to stress the
                     // conflation windows, then let the main final reply through once the CLI has
                     // finished both read_agent waits and asked for the next main turn.
+                    var provider = Assert.IsType<CopilotSdkChatClient>(chat.GetService(typeof(CopilotSdkChatClient)));
+                    var session = Assert.IsAssignableFrom<ICopilotSession>(typeof(CopilotSdkChatClient)
+                        .GetField("copilotSession", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(provider));
+                    using var completionSubscription = session.Subscribe(value =>
+                    {
+                        if (value is AssistantMessageEvent final)
+                            completionEvents.Enqueue($"{value.Type} agent={value.AgentId ?? "<root>"} " +
+                                System.Text.Json.JsonSerializer.Serialize(final.Data));
+                        else if (value is AssistantUsageEvent or SubagentCompletedEvent or SubagentFailedEvent
+                            or SessionIdleEvent or AssistantTurnEndEvent)
+                            completionEvents.Enqueue($"{value.Type} agent={value.AgentId ?? "<root>"}");
+                    });
                     subOneFinalTurn.MarkReady();
                     subTwoFinalTurn.MarkReady();
 
@@ -277,16 +313,18 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                     mainFinalTurn.MarkReady();
 
                     // Model-layer completion: the final texts are promoted into each chat's
-                    // history. The DOM assertions below then check the rendering layer only. Which
+                    // history. Join retirement and projection before final DOM readback. Which
                     // slot hosts which sub-agent is not observable from the outside, so each sub
                     // chat waits for its own final marker and reports which one it saw.
                     var subMarkers = new List<(string Marker, string ExpectedText, ControllableWebViewControl Browser)>();
                     try
                     {
                         await WaitForHistoryTextAsync(chat, "FINAL-REPLY", timeout);
-                        foreach (var (_, subChat, subBrowser) in subControls)
+                        await ChatOutputControlLifecycleWebViewTests.GetOutputModel(parentControl)!.DrainHistoryAsync().WaitAsync(timeout);
+                        foreach (var (_, subChat, subControl, subBrowser) in subControls)
                         {
                             await WaitForHistoryTextAsync(subChat, "-FINAL: hello world", timeout);
+                            await ChatOutputControlLifecycleWebViewTests.GetOutputModel(subControl)!.DrainHistoryAsync().WaitAsync(timeout);
                             var isSubOne = subChat.History.Any(item => item.Contents.OfType<TextContent>()
                                 .Any(text => text.Text?.Contains("SUB-ONE-FINAL", StringComparison.Ordinal) == true));
                             subMarkers.Add(isSubOne
@@ -303,7 +341,8 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                                 string.Join(" || ", s.Chat.History.Select(item =>
                                     string.Join(" | ", item.Contents.Select(c => c.GetType().Name + ":" + (c as TextContent)?.Text))))));
                         throw new InvalidOperationException(
-                            $"Timed out waiting for final markers. Diagnostics:\n{Diagnostics(server, chat, loggerFactory)}\n{subDiag}");
+                            $"Timed out waiting for final markers. Diagnostics:\n{Diagnostics(server, chat, loggerFactory)}\n{subDiag}\n" +
+                            $"Owned completion events:\n{string.Join("\n", completionEvents)}");
                     }
 
                     // Each sub-agent chat rendered exactly one of the two scripted replies.
@@ -313,8 +352,7 @@ public sealed class ChatOutputByokEndToEndWebViewTests
 
                     // ---- Assert the DOM without any refresh/reload ---------------------------
                     parentBrowser.EndBatch();
-                    await WaitForDomTextAsync(parentBrowser, ["FINAL-REPLY", "hello world 1", "hello world 2"], timeout);
-                    var parentDom = await EvalAsync(parentBrowser, "document.body.innerHTML");
+                    var parentDom = await WaitForDomTextAsync(parentBrowser, ["FINAL-REPLY", "hello world 1", "hello world 2"], timeout);
                     Assert.Contains("FINAL-REPLY", parentDom, StringComparison.Ordinal);
                     Assert.Contains("hello world 1", parentDom, StringComparison.Ordinal);
                     Assert.Contains("hello world 2", parentDom, StringComparison.Ordinal);
@@ -322,16 +360,17 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                     foreach (var (marker, expectedText, subBrowser) in subMarkers)
                     {
                         subBrowser.EndBatch();
-                        await WaitForDomTextAsync(subBrowser, [marker, expectedText], timeout);
-                        var subDom = await EvalAsync(subBrowser, "document.body.innerHTML");
+                        var subDom = await WaitForDomTextAsync(subBrowser, [marker, expectedText], timeout);
                         Assert.Contains(marker, subDom, StringComparison.Ordinal);
                         Assert.Contains(expectedText, subDom, StringComparison.Ordinal);
                     }
 
                     Assert.Empty(server.Failures);
+                    AssertCredentialUse(credentials, server);
                 }
                 finally
                 {
+                    this.output.WriteLine("Owned completion events:\n" + string.Join("\n", completionEvents));
                     foreach (var subWindow in subWindows)
                     {
                         subWindow.Close();
@@ -348,12 +387,11 @@ public sealed class ChatOutputByokEndToEndWebViewTests
 
     /// <summary>
     /// Production-wiring variant closing the coverage gap that let issue #913 slip through: the
-    /// GUI never sets <see cref="AgentServices.RunningAgentChatFactory"/>, so real sub-agents are
-    /// created through the <see cref="ISubAgentChatRegistry"/> path (<c>AgentChat.GetOrCreateAsync</c>),
-    /// not the factory/lease path this class's other test wires up. The original test also called
+    /// caller leaves <see cref="AgentServices.RunningAgentChatFactory"/> unset and the production
+    /// factory injects itself, so real sub-agents use the factory/lease path. The original test called
     /// <c>EndBatch()</c> before reading the DOM, which synchronously flushes the message batch and
     /// masks a dead auto-flush timer. This variant uses production wiring (no
-    /// <c>RunningAgentChatFactory</c>) and asserts the sub-agent DOM content arrives LIVE — via a
+    /// caller-supplied <c>RunningAgentChatFactory</c>) and asserts the sub-agent DOM content arrives LIVE — via a
     /// MutationObserver posting back through the bridge, with no explicit flush — so a sub-agent
     /// chat bound to a non-pumping scheduler fails this test the way the real app failed.
     /// </summary>
@@ -382,14 +420,6 @@ public sealed class ChatOutputByokEndToEndWebViewTests
             mainTurn0.Complete();
 
             var mainTurn1 = main.Client.EnqueueStreamingResponse();
-            mainTurn1.EnqueueUpdate(new ChatResponseUpdate(
-                ChatRole.Assistant,
-                [new FunctionCallContent("call_read_1", "read_agent", new Dictionary<string, object?>
-                {
-                    ["agent_id"] = "sub-one",
-                    ["wait"] = true,
-                })]));
-            mainTurn1.Complete();
 
             var mainFinalTurn = main.Client.EnqueueStreamingResponse(isReady: false);
             mainFinalTurn.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "FINAL-REPLY: hello world 1."));
@@ -424,7 +454,9 @@ public sealed class ChatOutputByokEndToEndWebViewTests
 
             var foregroundScheduler = SynchronizationContextTaskScheduler.FromCurrent();
             var store = new InMemoryAgentPersistenceStore();
-            await using var factory = new AgentChatFactory(store, new AgentServices(), foregroundScheduler);
+            await using var credentials = new ByokScenarioCredentials();
+            var credentialServices = credentials.Services with { LoggerFactory = loggerFactory };
+            await using var factory = new AgentChatFactory(store, credentialServices, foregroundScheduler);
 
             var parentDefinition = AgentDefinitionLoader.LoadAgentFromJson($$"""
                 {
@@ -436,7 +468,7 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                     "connection": {
                       "kind": "key",
                       "endpoint": "{{server.BaseUrl}}",
-                      "apiKey": "test-key"
+                      "apiKey": "{{ByokScenarioCredentials.Reference}}"
                     },
                     "options": {
                       "additionalProperties": {
@@ -451,7 +483,7 @@ public sealed class ChatOutputByokEndToEndWebViewTests
             // Mirrors App.axaml.cs / AgentSessionShortcutContext: callers leave
             // RunningAgentChatFactory unset, but AgentChatFactory.WithSelfAsFactory injects
             // itself unconditionally, so sub-agents use the factory/table path.
-            var parentServices = new AgentServices
+            var parentServices = credentialServices with
             {
                 LoggerFactory = loggerFactory,
             };
@@ -491,6 +523,17 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                         throw new InvalidOperationException(
                             $"Timed out waiting for the sub-agent slot. Diagnostics:\n{Diagnostics(server, chat, loggerFactory)}");
                     }
+
+                    var taskResultsRequest = await main.GetRequestAsync(1).WaitAsync(timeout);
+                    var runtimeAgentId = Assert.Single(RuntimeAgentIds(taskResultsRequest));
+                    mainTurn1.EnqueueUpdate(new ChatResponseUpdate(
+                        ChatRole.Assistant,
+                        [new FunctionCallContent("call_read_1", "read_agent", new Dictionary<string, object?>
+                        {
+                            ["agent_id"] = runtimeAgentId,
+                            ["wait"] = true,
+                        })]));
+                    mainTurn1.Complete();
 
                     // Factory/table-path scheduler assertion (issue #913): the child chat inherits
                     // the parent's UI foreground scheduler instead of a private fallback pair.
@@ -540,6 +583,14 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                     subWindow.Show();
                     await subReady.WaitAsync(timeout);
                     await subControl.HistoryLoaded.WaitAsync(timeout);
+                    Assert.Equal("true", await subBrowser.InvokeScript("""
+                        (() => {
+                            const badges = [...document.querySelectorAll('[data-execution-key] .tool-invocation-status')];
+                            return badges.length > 0 && badges.every(badge =>
+                                badge.querySelector(':scope > .tool-invocation-label') !== null &&
+                                badge.querySelector(':scope > .tool-invocation-dot') !== null);
+                        })()
+                        """));
 
                     subOneFinalTurn.MarkReady();
                     await main.GetRequestAsync(2).WaitAsync(timeout);
@@ -561,7 +612,11 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                             + $"(no EndBatch). Sub history: {subHistory}\nDiagnostics:\n{Diagnostics(server, chat, loggerFactory)}");
                     }
 
+                    await WaitForHistoryTextAsync(chat, "FINAL-REPLY", timeout);
+                    await ChatOutputControlLifecycleWebViewTests.GetOutputModel(parentControl)!.DrainHistoryAsync().WaitAsync(timeout);
+                    await WaitForDomTextAsync(parentBrowser, ["FINAL-REPLY", "hello world 1"], timeout);
                     Assert.Empty(server.Failures);
+                    AssertCredentialUse(credentials, server);
                 }
                 finally
                 {
@@ -574,6 +629,30 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                 await lease.DisposeAsync();
             }
         });
+
+    private static string[] RuntimeAgentIds(CapturedRequest request)
+        => request.Messages
+            .Where(message => string.Equals(message.Role, "tool", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(message => System.Text.RegularExpressions.Regex.Matches(
+                message.Content, @"(?:agent \(|\bagent_id:\s*)(?<id>[0-9a-fA-F-]{36})(?:\):|\.)")
+                .Cast<System.Text.RegularExpressions.Match>())
+            .Select(match => match.Groups["id"].Value)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+    private static void AssertCredentialUse(ByokScenarioCredentials credentials, ScriptedByokChatServer server)
+    {
+        var request = Assert.Single(credentials.Requests);
+        Assert.Equal(ByokScenarioCredentials.KeyName, request.Reference.Name);
+        Assert.Equal(credentials.Services.AccessRequestor, request.Requestor);
+        Assert.Equal(credentials.Services.AccessLineage!.Session, request.Use.Lineage.Session);
+        Assert.Equal(AccessPresentationScope.Bootstrap, request.PresentationScope);
+        Assert.Equal(CredentialSourceKind.Environment, Assert.Single(request.Sources).Kind);
+        Assert.Single(credentials.Results);
+        Assert.True(credentials.Validations > 0);
+        Assert.True(credentials.GenerationChecks > 0);
+        Assert.NotEmpty(server.RecordedRequests);
+    }
 
     private static string Diagnostics(ScriptedByokChatServer server, AgentChat chat, ObservableLoggerFactory loggerFactory)
     {
@@ -595,6 +674,10 @@ public sealed class ChatOutputByokEndToEndWebViewTests
         {
             var text = string.Join(" | ", item.Contents.Select(c => c.GetType().Name + ":" + (c as TextContent)?.Text));
             sb.AppendLine($"  {item.Role}: {Truncate(text, 500)}");
+            foreach (var error in item.Contents.OfType<ErrorContent>())
+            {
+                sb.AppendLine($"  Synthetic provider error: {error.Message}");
+            }
         }
 
         sb.AppendLine($"SubAgents count: {chat.SubAgents.Count}");
@@ -651,22 +734,23 @@ public sealed class ChatOutputByokEndToEndWebViewTests
     {
         var found = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        bool HistoryContainsMarker()
-            => chat.History.Any(item => item.Contents.OfType<TextContent>()
+        bool HasRetiredMarker()
+            => chat.RunningItems.Count == 0 && chat.History.Any(item => item.Contents.OfType<TextContent>()
                 .Any(text => text.Text?.Contains(marker, StringComparison.Ordinal) == true));
 
         void OnChanged(object? sender, NotifyCollectionChangedEventArgs e)
         {
-            if (HistoryContainsMarker())
+            if (HasRetiredMarker())
             {
                 found.TrySetResult();
             }
         }
 
         ((INotifyCollectionChanged)chat.History).CollectionChanged += OnChanged;
+        ((INotifyCollectionChanged)chat.RunningItems).CollectionChanged += OnChanged;
         try
         {
-            if (HistoryContainsMarker())
+            if (HasRetiredMarker())
             {
                 return;
             }
@@ -676,19 +760,20 @@ public sealed class ChatOutputByokEndToEndWebViewTests
         finally
         {
             ((INotifyCollectionChanged)chat.History).CollectionChanged -= OnChanged;
+            ((INotifyCollectionChanged)chat.RunningItems).CollectionChanged -= OnChanged;
         }
     }
 
-    private static async Task WaitForDomTextAsync(
+    private static async Task<string> WaitForDomTextAsync(
         ControllableWebViewControl browser, string[] fragments, TimeSpan timeout)
     {
         var signal = $"dom-ready:{Guid.NewGuid():N}";
-        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         void OnMessage(object? sender, string body)
         {
-            if (body == signal)
+            if (body.StartsWith(signal + "\n", StringComparison.Ordinal))
             {
-                ready.TrySetResult();
+                ready.TrySetResult(body[(signal.Length + 1)..]);
             }
         }
 
@@ -699,8 +784,9 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                 (function () {
                     const fragments = {{System.Text.Json.JsonSerializer.Serialize(fragments)}};
                     function check() {
-                        if (document.body && fragments.every(fragment => document.body.innerHTML.includes(fragment))) {
-                            window.chrome.webview.postMessage({{System.Text.Json.JsonSerializer.Serialize(signal)}});
+                        const snapshot = document.body?.innerHTML;
+                        if (snapshot && fragments.every(fragment => snapshot.includes(fragment))) {
+                            window.chrome.webview.postMessage({{System.Text.Json.JsonSerializer.Serialize(signal + "\n")}} + snapshot);
                             return true;
                         }
                         return false;
@@ -712,7 +798,7 @@ public sealed class ChatOutputByokEndToEndWebViewTests
                     }
                 }());
                 """);
-            await ready.Task.WaitAsync(timeout);
+            return await ready.Task.WaitAsync(timeout);
         }
         finally
         {

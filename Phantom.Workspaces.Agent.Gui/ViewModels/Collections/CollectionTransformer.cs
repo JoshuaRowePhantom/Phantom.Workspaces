@@ -10,6 +10,7 @@ internal abstract class CollectionTransformer<TSource, TTarget> : IDisposable
     private readonly IReadOnlyList<TSource> source;
     private readonly IList<TTarget> target;
     private readonly INotifyCollectionChanged? sourceNotifications;
+    private bool disposed;
 
     protected CollectionTransformer(
         IReadOnlyList<TSource> source,
@@ -56,6 +57,7 @@ internal abstract class CollectionTransformer<TSource, TTarget> : IDisposable
     /// Creates a new target instance from the given source item.
     /// </summary>
     protected abstract TTarget Create(TSource sourceItem);
+    protected virtual TTarget CreateForInsert(int index, TSource sourceItem) => this.Create(sourceItem);
 
     /// <summary>
     /// Updates an existing target instance with the given source item.
@@ -83,6 +85,20 @@ internal abstract class CollectionTransformer<TSource, TTarget> : IDisposable
     /// </summary>
     protected virtual void OnRemoved(TTarget target) { }
 
+    protected virtual void RemoveRange(int start, int count)
+    {
+        for (var offset = count - 1; offset >= 0; offset--)
+        {
+            var index = start + offset;
+            if (index < 0 || index >= this.target.Count) continue;
+            var removed = this.target[index];
+            this.target.RemoveAt(index);
+            this.OnRemoveAt(index, removed);
+            this.OnRemoved(removed);
+            DisposeIfNeeded(removed);
+        }
+    }
+
     protected virtual void ResetTarget()
     {
         for (int index = this.target.Count - 1; index >= 0; index--)
@@ -98,6 +114,8 @@ internal abstract class CollectionTransformer<TSource, TTarget> : IDisposable
     protected IReadOnlyList<TSource> Source => this.source;
 
     protected IList<TTarget> Target => this.target;
+    protected bool IsDisposed => this.disposed;
+    protected virtual bool DeferSourceChange(NotifyCollectionChangedEventArgs change) => false;
 
     /// <summary>
     /// Applies a source collection-changed event through the same logic used by the live
@@ -109,6 +127,12 @@ internal abstract class CollectionTransformer<TSource, TTarget> : IDisposable
 
     public virtual void Dispose()
     {
+        this.disposed = true;
+        this.DetachSourceNotifications();
+    }
+
+    protected void DetachSourceNotifications()
+    {
         if (this.sourceNotifications is not null)
         {
             this.sourceNotifications.CollectionChanged -= this.OnSourceCollectionChanged;
@@ -117,16 +141,26 @@ internal abstract class CollectionTransformer<TSource, TTarget> : IDisposable
 
     private void OnSourceCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        if (this.disposed) return;
+        if (this.DeferSourceChange(e)) return;
+        this.ApplySourceChange(e);
+    }
+
+    protected void ApplySourceChange(NotifyCollectionChangedEventArgs e)
+    {
+        if (this.disposed) return;
         switch (e.Action)
         {
             case NotifyCollectionChangedAction.Add:
                 if (e.NewItems is { Count: > 0 } && e.NewStartingIndex >= 0)
                 {
-                    foreach (TSource item in e.NewItems)
+                    for (var offset = 0; offset < e.NewItems.Count; offset++)
                     {
-                        var target = this.Create(item);
-                        this.target.Insert(e.NewStartingIndex, target);
-                        this.OnInsert(e.NewStartingIndex, target);
+                        var item = (TSource)e.NewItems[offset]!;
+                        var index = e.NewStartingIndex + offset;
+                        var target = this.CreateForInsert(index, item);
+                        this.target.Insert(index, target);
+                        this.OnInsert(index, target);
                     }
                 }
                 break;
@@ -134,18 +168,7 @@ internal abstract class CollectionTransformer<TSource, TTarget> : IDisposable
             case NotifyCollectionChangedAction.Remove:
                 if (e.OldItems is { Count: > 0 } && e.OldStartingIndex >= 0)
                 {
-                    for (int i = e.OldItems.Count - 1; i >= 0; i--)
-                    {
-                        int index = e.OldStartingIndex + i;
-                        if (index >= 0 && index < this.target.Count)
-                        {
-                            var removed = this.target[index];
-                            this.target.RemoveAt(index);
-                            this.OnRemoveAt(index, removed);
-                            this.OnRemoved(removed);
-                           DisposeIfNeeded(removed);
-                       }
-                   }
+                    this.RemoveRange(e.OldStartingIndex, e.OldItems.Count);
                }
                break;
 

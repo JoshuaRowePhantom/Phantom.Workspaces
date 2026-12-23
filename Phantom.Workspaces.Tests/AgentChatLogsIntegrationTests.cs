@@ -13,7 +13,7 @@ public sealed class AgentChatLogsIntegrationTests
     [Fact]
     public async Task AgentChat_McpFailure_LogsOnlySafeCategoryToMemoryAndRollingFile()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "chat-log-view-tests", Guid.NewGuid().ToString("N"));
+        var directory = MainTestStorage.Path("chat-log-view-tests");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -50,14 +50,14 @@ public sealed class AgentChatLogsIntegrationTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
         }
     }
 
     [AvaloniaFact(Timeout = 30_000)]
     public async Task AgentChatEditorControl_SafeSessionEvent_AppearsOnceInUiAndRollingFile()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "chat-log-view-tests", Guid.NewGuid().ToString("N"));
+        var directory = MainTestStorage.Path("chat-log-view-tests");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -110,7 +110,7 @@ public sealed class AgentChatLogsIntegrationTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
         }
     }
 }

@@ -1,3 +1,4 @@
+using AgentSchema;
 using GitHub.Copilot;
 using Microsoft.Extensions.Time.Testing;
 using Phantom.Workspaces.Llm.Copilot;
@@ -5,11 +6,64 @@ using Phantom.Workspaces.Llm.Core.Tests.Infrastructure;
 using Phantom.Workspaces.Llm.Processes;
 using Phantom.Workspaces.Llm.Trust;
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
 public sealed class CopilotRuntimeConnectionFactoryTests
 {
+    [Theory]
+    [InlineData(null, null, CopilotClientMode.CopilotCli)]
+    [InlineData("", null, CopilotClientMode.CopilotCli)]
+    [InlineData(" ", " ", CopilotClientMode.CopilotCli)]
+    [InlineData(null, null, CopilotClientMode.Empty)]
+    [InlineData("explicit-cli.exe", "model-cli.exe", CopilotClientMode.CopilotCli)]
+    [InlineData(null, "model-cli.exe", CopilotClientMode.CopilotCli)]
+    [InlineData(null, "model-cli.exe", CopilotClientMode.Empty)]
+    public async Task CreateClientOptions_NoTrustContext_ExplicitlySelectsPayloadOrIntentionalOverride(
+        string? constructorCli, string? modelCli, CopilotClientMode mode)
+    {
+        await using var client = new CopilotSdkChatClient(
+            "gpt-5", "GitHub Copilot", gitHubToken: null, loggerFactory: null,
+            cliPath: constructorCli,
+            modelOptions: new ModelOptions
+            {
+                AdditionalProperties = new Dictionary<string, object> { ["cliPath"] = modelCli! },
+            },
+            builtinToolPolicy: new CopilotBuiltinToolPolicy(null, null, mode));
+
+        var options = await client.CreateClientOptionsForTestAsync("working-directory");
+        var connection = Assert.IsType<StdioRuntimeConnection>(options.Connection);
+        var expected = !string.IsNullOrWhiteSpace(constructorCli) ? constructorCli
+            : !string.IsNullOrWhiteSpace(modelCli) ? modelCli
+            : Path.Combine(AppContext.BaseDirectory, "runtimes",
+                RuntimeInformation.RuntimeIdentifier, "native", "copilot.exe");
+        Assert.Equal(expected, connection.Path);
+        Assert.Equal(mode, options.Mode);
+        Assert.Equal("working-directory", options.WorkingDirectory);
+        if (mode == CopilotClientMode.Empty)
+            Assert.Equal("working-directory", options.BaseDirectory);
+    }
+
+    [Fact]
+    public async Task CreateClientOptions_TrustSelection_PreservesWrapperInsteadOfDefaultRuntime()
+    {
+        var factory = new RecordingConnectionFactory();
+        factory.Release.TrySetResult();
+        await using var client = new CopilotSdkChatClient(
+            "gpt-5", "GitHub Copilot", gitHubToken: null, loggerFactory: null,
+            executionTrustContext: new AgentExecutionTrustContext(
+                new TrustProfile(), new RecordingCompiler(new(false, null, []))));
+        client.SetRuntimeConnectionFactoryForTest(factory);
+
+        var options = await client.CreateClientOptionsForTestAsync(null);
+
+        var connection = Assert.IsType<StdioRuntimeConnection>(options.Connection);
+        Assert.Equal("wrapper.exe", connection.Path);
+        Assert.Equal(["--policy", "one"], connection.Args);
+        Assert.Equal(1, factory.CallCount);
+    }
+
     [Fact]
     public async Task CreateConnection_UnconstrainedProfile_UsesDirectSdkRuntime()
     {
@@ -307,12 +361,12 @@ public sealed class CopilotRuntimeConnectionFactoryTests
 
     private sealed class RuntimeFiles : IDisposable
     {
+        private readonly Phantom.Workspaces.Testing.TempDirectory directory =
+            Phantom.Workspaces.Testing.TempDirectory.ForTest("runtime");
+
         public RuntimeFiles()
         {
-            BaseDirectory = Path.Combine(
-                Environment.CurrentDirectory,
-                "TestResults",
-                $"copilot-runtime-{Guid.NewGuid():N}");
+            BaseDirectory = this.directory.Path;
             var native = Path.Combine(BaseDirectory, "runtimes", "win-x64", "native");
             Directory.CreateDirectory(native);
             CopilotPath = Path.Combine(native, "copilot.exe");
@@ -327,6 +381,6 @@ public sealed class CopilotRuntimeConnectionFactoryTests
         public string WrapperPath { get; }
         public string LaunchRoot { get; }
 
-        public void Dispose() => Directory.Delete(BaseDirectory, recursive: true);
+        public void Dispose() => this.directory.Dispose();
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using Microsoft.Extensions.Logging;
 using Phantom.Workspaces.Services.Logging;
+using Phantom.Workspaces.Testing;
 
 namespace Phantom.Workspaces.Agent.Cli.Tests;
 
@@ -44,7 +45,7 @@ public sealed class AgentCliFileLoggingTests
     }
 
     private static string CreateTempDirectoryPath()
-        => Path.Combine(Path.GetTempPath(), $"phantom-cli-hostlog-{Guid.NewGuid():N}");
+        => Path.Combine(TempDirectory.ForTest("host-log").Path, "subject");
 
     // The rolling provider keeps its file handle open with write access, so read with a shared handle.
     private static string ReadAllTextShared(string path)
@@ -56,18 +57,6 @@ public sealed class AgentCliFileLoggingTests
 
     private static void DeleteDirectory(string directory)
     {
-        try
-        {
-            if (Directory.Exists(directory))
-            {
-                Directory.Delete(directory, recursive: true);
-            }
-        }
-        catch (IOException)
-        {
-            // The rolling file provider registered on the LoggerFactory keeps its file handle open
-            // (the factory does not own instance-registered providers), so best-effort cleanup of the
-            // temp directory is sufficient for the test.
-        }
+        TempDirectory.RequestCleanup(directory);
     }
 }

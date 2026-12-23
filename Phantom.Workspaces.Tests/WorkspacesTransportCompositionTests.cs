@@ -26,7 +26,7 @@ public sealed class WorkspacesTransportCompositionTests
     [Fact]
     public async Task Composition_DefaultVerboseOn_EmitsMetadataToProductionSinks()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "composition-trace-tests", Guid.NewGuid().ToString("N"));
+        var directory = MainTestStorage.Path("composition-trace-tests");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -71,14 +71,14 @@ public sealed class WorkspacesTransportCompositionTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
         }
     }
 
     [Fact]
     public async Task Composition_VerboseOff_SuppressesFramesButPreservesLifecycle()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "composition-trace-tests", Guid.NewGuid().ToString("N"));
+        var directory = MainTestStorage.Path("composition-trace-tests");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory, verboseTransportMetadataLogging: false);
@@ -108,14 +108,14 @@ public sealed class WorkspacesTransportCompositionTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
         }
     }
 
     [Fact]
     public async Task Composition_RuntimeHostListener_EmitsRepresentativeEventToProcessFile()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "composition-logging-tests", Guid.NewGuid().ToString("N"));
+        var directory = MainTestStorage.Path("composition-logging-tests");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -141,7 +141,7 @@ public sealed class WorkspacesTransportCompositionTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
         }
     }
 
@@ -280,7 +280,7 @@ public sealed class WorkspacesTransportCompositionTests
             localDescriptor.RootElement, Ct());
         var request = AgentSessionProtocolCodec.SerializeOpen(new AgentSessionOpenRequest
         {
-            ProtocolVersion = 1,
+            ProtocolVersion = Phantom.Workspaces.Llm.Remote.AgentSessionProtocol.Version,
             AgentSessionId = "missing",
             ExpectedOwningProfileEntityId = LocalProfileId.ToString(),
             ExpectedOwnershipGeneration = 1,

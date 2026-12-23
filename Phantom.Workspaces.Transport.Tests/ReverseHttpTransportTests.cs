@@ -6,6 +6,49 @@ namespace Phantom.Workspaces.Transport.Tests;
 
 public sealed class ReverseHttpTransportTests
 {
+    [Theory]
+    [InlineData("no-listener")]
+    [InlineData("unauthorized")]
+    [InlineData("listener-error")]
+    public async Task DiscoveryRejection_ReversePreservesExactChannelCorrelationAndCode(string code)
+    {
+        await using var underlying = new UnderlyingChannel();
+        await using var transport = new ReverseHttpTransport(underlying);
+        var correlation = Guid.NewGuid();
+        await using var rejected = await transport.ConnectToMessageChannelAsync(JsonSerializer.SerializeToElement(
+            new Dictionary<string, object?> { [ChannelOpenRejectedException.CorrelationProperty] = correlation }), Ct());
+        var id = (await underlying.Outbound.ReadAsync(Ct())).GetProperty("channelId").GetString();
+        await using var other = await transport.ConnectToMessageChannelAsync(Json("{}"), Ct());
+        await underlying.Outbound.ReadAsync(Ct());
+        await underlying.DeliverInbound(JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["type"] = "channel-open-error", ["channelId"] = id, ["error-code"] = code,
+            ["message"] = "Synthetic precise open rejection.",
+        }));
+        var failure = await Assert.ThrowsAsync<ChannelOpenRejectedException>(() => rejected.Reader.Completion);
+        Assert.Equal(correlation, failure.CorrelationId);
+        Assert.Equal(id, failure.ChannelId);
+        Assert.Equal(code, failure.ErrorCode);
+        Assert.False(other.Reader.Completion.IsCompleted);
+    }
+
+    [Fact]
+    public async Task DiscoveryRejection_MalformedReverseDiagnosticsCannotBecomeUnsupported()
+    {
+        await using var underlying = new UnderlyingChannel();
+        await using var transport = new ReverseHttpTransport(underlying);
+        await using var rejected = await transport.ConnectToMessageChannelAsync(JsonSerializer.SerializeToElement(
+            new Dictionary<string, object?> { [ChannelOpenRejectedException.CorrelationProperty] = Guid.NewGuid() }), Ct());
+        var id = (await underlying.Outbound.ReadAsync(Ct())).GetProperty("channelId").GetString();
+        await underlying.DeliverInbound(JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["type"] = "channel-open-error", ["channelId"] = id, ["error-code"] = "no-listener",
+            ["error-details"] = new { unexpected = true },
+        }));
+        var failure = await Assert.ThrowsAsync<TransportException>(() => rejected.Reader.Completion);
+        Assert.Contains("malformed diagnostics", failure.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ReverseHttpTransport_ChannelOpenErrorWithDetails_PropagatesCauseToMatchingCallerChannel()
     {

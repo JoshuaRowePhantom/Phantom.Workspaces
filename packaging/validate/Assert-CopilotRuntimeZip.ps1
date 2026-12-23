@@ -36,7 +36,10 @@ param(
     [Parameter()]
     [switch] $SkipStartupSmoke,
     [Parameter()]
-    [switch] $SkipSdkStartupSmoke
+    [switch] $SkipSdkStartupSmoke,
+    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY,
+    [object] $ParentScope,
+    [string] $StorageRole = 'zip-c'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,25 +56,21 @@ if (-not (Test-Path -LiteralPath $assertPayload))
     throw "Companion payload assertion script not found: $assertPayload"
 }
 
-$extractRoot = Join-Path $PSScriptRoot "..\..\artifacts\phantom-zip-validate-$([Guid]::NewGuid().ToString('N'))"
-
-try
-{
-    New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
+$repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+& (Join-Path $repositoryRoot 'scripts\Invoke-TestStorageScenario.ps1') `
+    -RepositoryRoot $repositoryRoot -HostBinaryLocation $HostBinaryLocation `
+    -ParentScope $ParentScope -Scenario $(if ($null -ne $ParentScope -or $env:PHANTOM_TEST_STORAGE_SCOPE) {
+        $StorageRole
+    } else { "zip-copilot-$RuntimeIdentifier-$([IO.Path]::GetFileName($ZipPath))" }) -Body {
+    param($storage)
+    $extractRoot = $storage.CreateDirectory('extract')
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
     [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $extractRoot)
 
     Write-Host "Extracted $ZipPath -> $extractRoot"
 
-    & $assertPayload -PayloadDirectory $extractRoot -RuntimeIdentifier $RuntimeIdentifier -SkipStartupSmoke:$SkipStartupSmoke -SkipSdkStartupSmoke:$SkipSdkStartupSmoke
+    & $assertPayload -PayloadDirectory $extractRoot -RuntimeIdentifier $RuntimeIdentifier -SkipStartupSmoke:$SkipStartupSmoke -SkipSdkStartupSmoke:$SkipSdkStartupSmoke -StorageScope $storage
 
     Write-Host "Release zip runtime payload validation passed for $RuntimeIdentifier ($ZipPath)."
-}
-finally
-{
-    if (Test-Path -LiteralPath $extractRoot)
-    {
-        Remove-Item -LiteralPath $extractRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
 }

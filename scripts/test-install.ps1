@@ -8,8 +8,8 @@
     per-user install. The managed install root is redirected to a temporary sandbox via the
     --install-root override, so nothing under %LOCALAPPDATA% is modified.
 
-    Each stage prints PASS/FAIL; the script exits non-zero on the first failure and always cleans
-    up the sandbox (unless -KeepSandbox is given).
+    Each stage prints PASS/FAIL. The central broker precleans the fixed scenario,
+    cleans only after success, and retains/reports the whole workflow on failure.
 
 .PARAMETER RuntimeIdentifier
     The publish runtime identifier. Defaults to the current process architecture.
@@ -18,7 +18,7 @@
     Skip ReadyToRun and single-file compression for quicker iteration.
 
 .PARAMETER Sandbox
-    The managed install root to use. Defaults to a new temporary directory.
+    A relative child of the broker-owned scenario. Defaults to 'install'.
 
 .PARAMETER SkipUpdate
     Stop after the install stage (skip the simulated update).
@@ -32,7 +32,8 @@ param(
     [switch] $FastPublish,
     [string] $Sandbox,
     [switch] $SkipUpdate,
-    [switch] $KeepSandbox
+    [switch] $KeepSandbox,
+    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY
 )
 
 $ErrorActionPreference = 'Stop'
@@ -82,17 +83,21 @@ function Assert-That([bool] $condition, [string] $message)
 
 function Invoke-Exe([string] $exePath, [string[]] $arguments)
 {
-    # Phantom.Workspaces.exe is a GUI-subsystem (WinExe) process, so calling it with the call
-    # operator returns immediately. Start-Process -Wait blocks until the headless management mode
-    # finishes and exposes the real exit code.
-    $process = Start-Process -FilePath $exePath -ArgumentList $arguments -Wait -PassThru -NoNewWindow
-    return $process.ExitCode
+    $result = & (Join-Path $repoRoot 'packaging\validate\Invoke-BoundedProcess.ps1') `
+        -FileName $exePath -ProcessArguments $arguments -StorageScope $installStorage -TimeoutSeconds 240
+    Write-Host $result.StandardOutput
+    Write-Host $result.StandardError
+    return $result.ExitCode
 }
 
 function Invoke-Publish([string] $version, [string] $rid, [string] $outputDirectory)
 {
+    $prepareSeconds = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'cold-publish-test-contract.json') -Raw |
+        ConvertFrom-Json).PrepareSeconds
     $publishArgs = @(
-        'publish', $guiProject,
+        'publish', $guiProject, '--disable-build-servers', '-m:1', '/nodeReuse:false',
+        '-p:UseSharedCompilation=false',
+        '--artifacts-path', $installStorage.CreateDirectory("build-$version"),
         '-c', 'Release',
         '-r', $rid,
         "-p:PhantomReleaseVersion=$version",
@@ -103,8 +108,19 @@ function Invoke-Publish([string] $version, [string] $rid, [string] $outputDirect
         $publishArgs += @('-p:PublishReadyToRun=false', '-p:EnableCompressionInSingleFile=false')
     }
 
-    & dotnet @publishArgs
-    if ($LASTEXITCODE -ne 0)
+    $profile = [Environment]::GetFolderPath('UserProfile')
+    $environment = @{
+        CARGO_HOME = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $profile '.cargo' }
+        RUSTUP_HOME = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $profile '.rustup' }
+        NUGET_PACKAGES = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $profile '.nuget\packages' }
+        CARGO_TARGET_DIR = $installStorage.CreateDirectory("cargo-$version")
+    }
+    $result = & (Join-Path $repoRoot 'packaging\validate\Invoke-BoundedProcess.ps1') `
+        -FileName dotnet -ProcessArguments $publishArgs -StorageScope $installStorage `
+        -EnvironmentVariables $environment -TimeoutSeconds $prepareSeconds
+    Write-Host $result.StandardOutput
+    Write-Host $result.StandardError
+    if ($result.ExitCode -ne 0)
     {
         throw "dotnet publish failed for version $version ($rid)."
     }
@@ -120,20 +136,17 @@ function Get-LinkTargetVersion([string] $linkPath)
 }
 
 $rid = Resolve-Rid
-if (-not $Sandbox)
-{
-    $Sandbox = Join-Path ([System.IO.Path]::GetTempPath()) "phantom-install-test-$([Guid]::NewGuid().ToString('N'))"
-}
-
-$staging = Join-Path ([System.IO.Path]::GetTempPath()) "phantom-install-staging-$([Guid]::NewGuid().ToString('N'))"
+& (Join-Path $PSScriptRoot 'Invoke-TestStorageScenario.ps1') `
+    -RepositoryRoot $repoRoot -HostBinaryLocation $HostBinaryLocation -Scenario "test-install-$rid" -Body {
+param($installStorage)
+$Sandbox = $installStorage.CreateDirectory($(if ($Sandbox) { $Sandbox } else { 'install' }))
+$staging = $installStorage.CreateDirectory('staging')
 $publishA = Join-Path $staging 'publish-A'
 $publishB = Join-Path $staging 'publish-B'
 $packageOut = Join-Path $staging 'packages'
 $versionA = '0.0.1'
 $versionB = '0.0.2'
 
-try
-{
     New-Item -ItemType Directory -Force -Path $staging, $Sandbox | Out-Null
     Write-Host "Sandbox install root: $Sandbox"
     Write-Host "Runtime identifier:   $rid"
@@ -200,25 +213,13 @@ try
     Assert-That (-not (Test-Path -LiteralPath $currentLink)) "managed app tree removed."
 
     Write-Host "`nAll stages passed." -ForegroundColor Green
-}
-finally
-{
-    if (Test-Path -LiteralPath $staging)
-    {
-        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
     if ($KeepSandbox)
     {
+        $installStorage.Retain("Explicit -KeepSandbox: $($installStorage.Path)")
         Write-Host "Sandbox retained at: $Sandbox"
     }
-    elseif (Test-Path -LiteralPath $Sandbox)
-    {
-        Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
 if ($failures -gt 0)
 {
-    exit 1
+    throw 'Install verification failed.'
+}
 }

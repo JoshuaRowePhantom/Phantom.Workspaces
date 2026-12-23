@@ -1,4 +1,6 @@
 using System.Collections.Specialized;
+using System.Collections.ObjectModel;
+using System.Reflection;
 using System.Threading.Channels;
 using AgentSchema;
 using Avalonia.Controls;
@@ -15,6 +17,225 @@ namespace Phantom.Workspaces.Agent.Gui.Tests;
 
 public sealed class AgentViewModelHostedSubAgentTests
 {
+    [AvaloniaFact]
+    public async Task RestoredChild_FailedUiPublicationReleasesLeaseAndRetryReacquiresRuntime()
+    {
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
+        await using var parent = await CreateChatAsync("parent", scheduler);
+        await using var first = await CreateChatAsync("restored-child", scheduler, hosted: true);
+        await using var replacement = await CreateChatAsync("restored-child", scheduler, hosted: true);
+        replacement.History.Add(new() { Role = ChatRole.Assistant, Contents = [new TextContent("restored actual transcript")] });
+        var factory = new RestoredProjectionLeaseFactory(first, replacement);
+        using var logs = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(parent, "parent", "", logs, scheduler);
+        var slots = (INotifyCollectionChanged)view.SubAgentsContainer.Slots;
+        void FailPublication(object? sender, NotifyCollectionChangedEventArgs args)
+        {
+            if (args.Action != NotifyCollectionChangedAction.Add) return;
+            slots.CollectionChanged -= FailPublication;
+            throw new InvalidOperationException("synthetic UI slot publication failure");
+        }
+        slots.CollectionChanged += FailPublication;
+        var stub = new SubAgent(new AgentSessionId(first.AgentSessionId), factory);
+        stub.SetRestoredCompletionState(AgentChatCompletionState.Succeeded);
+        var members = Assert.IsType<ObservableCollection<IRunningSubAgent>>(typeof(AgentChat)
+            .GetField("subAgentItems", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(parent));
+        members.Add(stub);
+        await view.ChildCollectionPublication;
+        await view.WaitForLocalChildAsync(first.AgentSessionId);
+        Assert.Equal(1, factory.Acquisitions);
+        Assert.Equal(1, factory.Releases);
+        Assert.True(first.IsTerminal);
+        Assert.Same(first, stub.AgentChat);
+        Assert.Empty(view.SubAgentsContainer.Slots);
+        Assert.Empty(view.SubAgentDisplays);
+        var failed = Assert.Single(view.AllDetailContents, item => item.Content is AgentChatPlaceholderDetailViewModel);
+        Assert.Contains("UI projection failed", Assert.IsType<AgentChatPlaceholderDetailViewModel>(failed.Content).Description);
+        view.NavigateToAgent(first.AgentSessionId);
+        var document = view.SelectedDetailDocument;
+        await view.WaitForLocalChildAsync(first.AgentSessionId);
+        Assert.Equal(2, factory.Acquisitions);
+        Assert.Equal(1, factory.Releases);
+        Assert.Same(replacement, stub.AgentChat);
+        var slot = Assert.Single(view.SubAgentsContainer.Slots);
+        Assert.Same(replacement, slot.SubAgentViewModel.AgentChat);
+        Assert.Same(replacement.History, slot.SubAgentViewModel.History);
+        Assert.Equal("restored actual transcript", Assert.IsType<TextContent>(Assert.Single(slot.SubAgentViewModel.History).Contents[0]).Text);
+        Assert.Same(document, view.SelectedDetailDocument);
+        view.SubAgentsContainer.RemoveSlot(replacement.AgentId);
+        view.NavigateToAgent(first.AgentSessionId);
+        Assert.Same(slot.SubAgentViewModel, Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel);
+        Assert.Equal(2, factory.Acquisitions);
+        await view.DisposeViewResourcesAsync();
+        Assert.Equal(2, factory.Releases);
+    }
+
+    private sealed class RestoredProjectionLeaseFactory(AgentChat first, AgentChat replacement) : Phantom.Workspaces.Llm.IRunningAgentChatFactory
+    {
+        public int Acquisitions { get; private set; }
+        public int Releases { get; private set; }
+        public ObservableCollection<RunningAgentChat> RunningSessions { get; } = [];
+        public Task<RunningAgentChatLease> GetAsync(AgentSessionId sessionId, bool registerAsRunningAgent = true, CancellationToken ct = default)
+        {
+            Assert.False(registerAsRunningAgent);
+            var chat = ++this.Acquisitions == 1 ? first : replacement;
+            return Task.FromResult(new RunningAgentChatLease(sessionId, chat, async () =>
+            {
+                this.Releases++;
+                await chat.DisposeAsync();
+            }));
+        }
+        public Task<RunningAgentChatLease> CreateAsync(AgentDefinition definition, AgentSessionId sessionId,
+            AgentServices? services = null, string? displayNameOverride = null, string? descriptionOverride = null,
+            string? nameOverride = null, CancellationToken ct = default) => throw new InvalidOperationException("Must not create a child.");
+        public Task<RunningAgentChatLease> GetOrCreateAsync(AgentSessionId sessionId, AgentDefinition? definition = null,
+            AgentServices? services = null, string? displayNameOverride = null, string? descriptionOverride = null,
+            bool registerAsRunningAgent = true, CancellationToken ct = default)
+            => throw new InvalidOperationException("Must not start a child.");
+    }
+
+    [AvaloniaFact]
+    public async Task ExistingChild_EnginePublicationAndMissingSlotReuseStayOnViewerScheduler()
+    {
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
+        await using var parent = await CreateChatAsync("parent", TaskScheduler.Default);
+        await using var child = await CreateChatAsync("existing-child", TaskScheduler.Default, hosted: true);
+        child.History.Add(new() { Role = ChatRole.Assistant, Contents = [new TextContent("existing transcript")] });
+        using var logs = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(parent, "parent", "", logs, scheduler);
+        var publications = new List<bool>();
+        ((INotifyCollectionChanged)view.AllDetailContents).CollectionChanged += (_, _) =>
+            publications.Add(Avalonia.Threading.Dispatcher.UIThread.CheckAccess());
+        await Task.Run(() => RegisterAsync(parent, child));
+        await view.ChildCollectionPublication;
+        view.NavigateToAgent(child.AgentSessionId);
+        var document = view.SelectedDetailDocument;
+        var navigation = view.SelectedEditorItem;
+        var childView = Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel;
+        var display = Assert.Single(view.SubAgentDisplays);
+        view.SubAgentsContainer.RemoveSlot(child.AgentId);
+        Assert.Empty(view.SubAgentsContainer.Slots);
+        view.NavigateToAgent(child.AgentSessionId);
+        Assert.Same(childView, Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel);
+        Assert.Same(display, Assert.Single(view.SubAgentDisplays));
+        Assert.Same(document, view.SelectedDetailDocument);
+        Assert.Same(navigation, view.SelectedEditorItem);
+        Assert.Same(child.History, childView.History);
+        Assert.NotEmpty(publications);
+        Assert.All(publications, value => Assert.True(value));
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExistingChild_RemovalOrViewerDisposalFencesPendingProjection(bool dispose)
+    {
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
+        await using var parent = await CreateChatAsync("parent", TaskScheduler.Default);
+        await using var child = await CreateChatAsync("existing-child", TaskScheduler.Default, hosted: true);
+        using var logs = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(parent, "parent", "", logs, scheduler);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        view.BeforeLocalChildProjection = _ => { entered.TrySetResult(); return release.Task; };
+        await RegisterAsync(parent, child);
+        await view.ChildCollectionPublication;
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        view.NavigateToAgent(child.AgentId);
+        var document = view.SelectedDetailDocument!;
+        var projection = view.WaitForLocalChildAsync(child.AgentId);
+        if (dispose) await view.DisposeViewResourcesAsync();
+        else
+        {
+            var members = Assert.IsType<ObservableCollection<IRunningSubAgent>>(typeof(AgentChat)
+                .GetField("subAgentItems", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(parent));
+            var member = Assert.Single(parent.SubAgents);
+            await Task.Run(() => members.Remove(member));
+            await view.ChildCollectionPublication;
+            Assert.DoesNotContain(view.AllDetailContents, item => ReferenceEquals(item.Content, document.DetailContent));
+            view.NavigateToAgent(parent.AgentId);
+        }
+        var selection = view.SelectedEditorItem;
+        release.TrySetResult();
+        await projection;
+        Assert.Empty(view.SubAgentsContainer.Slots);
+        Assert.Empty(view.SubAgentDisplays);
+        Assert.Same(selection, view.SelectedEditorItem);
+        Assert.IsType<AgentChatPlaceholderDetailViewModel>(document.DetailContent);
+        child.History.Add(new() { Role = ChatRole.Assistant, Contents = [new TextContent("runtime remains owned")] });
+        Assert.Single(child.History);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExistingChild_PendingProjectionKeepsOneDocumentAndDoesNotStealNewSelection(bool moveAway)
+    {
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
+        await using var parent = await CreateChatAsync("parent", TaskScheduler.Default);
+        await using var child = await CreateChatAsync("existing-child", TaskScheduler.Default, hosted: true);
+        child.History.Add(new() { Role = ChatRole.Assistant, Contents = [new TextContent("actual child history")] });
+        using var logs = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(parent, "parent", "", logs, scheduler);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        view.BeforeLocalChildProjection = _ => { entered.TrySetResult(); return release.Task; };
+        await RegisterAsync(parent, child);
+        await view.ChildCollectionPublication;
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        view.NavigateToAgent(child.AgentSessionId);
+        var navigation = view.SelectedEditorItem;
+        var document = view.SelectedDetailDocument;
+        Assert.IsType<AgentChatPlaceholderDetailViewModel>(document!.DetailContent);
+        Assert.Empty(view.SubAgentsContainer.Slots);
+        view.NavigateToAgent(child.AgentId);
+        Assert.Same(navigation, view.SelectedEditorItem);
+        Assert.Same(document, view.SelectedDetailDocument);
+        if (moveAway) view.NavigateToAgent(parent.AgentId);
+        var selected = view.SelectedEditorItem;
+        release.TrySetResult();
+        await view.WaitForLocalChildAsync(child.AgentId);
+        var slot = Assert.Single(view.SubAgentsContainer.Slots);
+        Assert.Same(child, slot.SubAgentViewModel.AgentChat);
+        Assert.Same(child.History, slot.SubAgentViewModel.History);
+        Assert.Single(view.SubAgentDisplays);
+        Assert.Single(view.AllDetailContents, item => ReferenceEquals(item.Content, slot.SubAgentViewModel.ConversationDetail));
+        Assert.Same(selected, view.SelectedEditorItem);
+        if (!moveAway)
+        {
+            Assert.Same(document, view.SelectedDetailDocument);
+            Assert.Same(slot.SubAgentViewModel.ConversationDetail, document.DetailContent);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ExistingChild_ProjectionFailureRetriesSameEmptyAvailableConversation()
+    {
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
+        await using var parent = await CreateChatAsync("parent", TaskScheduler.Default);
+        await using var child = await CreateChatAsync("empty-child", TaskScheduler.Default, hosted: true);
+        using var logs = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(parent, "parent", "", logs, scheduler);
+        var failure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        view.BeforeLocalChildProjection = _ => failure.Task;
+        await RegisterAsync(parent, child);
+        await view.ChildCollectionPublication;
+        view.NavigateToAgent(child.AgentId);
+        var document = view.SelectedDetailDocument;
+        failure.SetException(new InvalidOperationException("synthetic UI construction failure"));
+        await view.WaitForLocalChildAsync(child.AgentId);
+        Assert.Contains("UI projection failed",
+            Assert.IsType<AgentChatPlaceholderDetailViewModel>(document!.DetailContent).Description);
+        Assert.Empty(view.SubAgentDisplays);
+        view.BeforeLocalChildProjection = null;
+        view.NavigateToAgent(child.AgentId);
+        var slot = Assert.Single(view.SubAgentsContainer.Slots);
+        Assert.Same(child, slot.SubAgentViewModel.AgentChat);
+        Assert.Empty(slot.SubAgentViewModel.History);
+        Assert.Same(document, view.SelectedDetailDocument);
+        Assert.Single(parent.SubAgents);
+    }
+
     [AvaloniaFact]
     public async Task UnresolvedChildLink_ShowsExplicitFailureInsteadOfGenericBrowser()
     {
@@ -173,6 +394,14 @@ public sealed class AgentViewModelHostedSubAgentTests
         nested.SetCompletionState(AgentChatCompletionState.Succeeded);
         view.NavigateToAgentHandler!(nested.AgentSessionId);
         Assert.Same(nestedView.ConversationDetail, view.SelectedDetailDocument!.DetailContent);
+        var document = view.SelectedDetailDocument;
+        var navigation = view.SelectedEditorItem;
+        childView.SubAgentsContainer.RemoveSlot(nested.AgentId);
+        view.NavigateToAgentHandler!(nested.AgentSessionId);
+        Assert.Same(nestedView, Assert.Single(childView.SubAgentsContainer.Slots).SubAgentViewModel);
+        Assert.Same(document, view.SelectedDetailDocument);
+        Assert.Same(navigation, view.SelectedEditorItem);
+        Assert.Single(childView.SubAgentDisplays);
     }
 
     [AvaloniaFact]

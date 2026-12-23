@@ -7,4 +7,5 @@
   <ItemGroup>
     <PackageReference Include="ModelContextProtocol.AspNetCore" />
   </ItemGroup>
+  <Import Project="..\scripts\TestHelperOutputProducer.targets" />
 </Project>

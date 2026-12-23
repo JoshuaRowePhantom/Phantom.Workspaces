@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using System.ComponentModel;
@@ -9,6 +10,50 @@ namespace Phantom.Workspaces.Agent.Gui.Controls;
 
 public partial class AgentChatEditorControl : UserControl
 {
+    public static readonly StyledProperty<AgentStartupProgress?> StartupProgressProperty =
+        AvaloniaProperty.Register<AgentChatEditorControl, AgentStartupProgress?>(nameof(StartupProgress));
+    public static readonly DirectProperty<AgentChatEditorControl, object?> DisplayContextProperty =
+        AvaloniaProperty.RegisterDirect<AgentChatEditorControl, object?>(
+            nameof(DisplayContext), control => control.DisplayContext);
+
+    public AgentStartupProgress? StartupProgress
+    {
+        get => this.GetValue(StartupProgressProperty);
+        set => this.SetValue(StartupProgressProperty, value);
+    }
+
+    public object? DisplayContext => (object?)this.StartupProgress?.ReadyAgent ??
+        this.StartupProgress ?? this.DataContext;
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == StartupProgressProperty)
+        {
+            if (change.OldValue is AgentStartupProgress previous) previous.Ready -= this.OnStartupReady;
+            if (this.surfaceAttached && change.NewValue is AgentStartupProgress current) current.Ready += this.OnStartupReady;
+            this.UpdateDisplayContext();
+        }
+    }
+
+    private void OnStartupReady(object? sender, System.EventArgs args) => this.UpdateDisplayContext();
+    private void UpdateDisplayContext() => this.RaisePropertyChanged(DisplayContextProperty, null, this.DisplayContext);
+    private bool surfaceAttached;
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs args)
+    {
+        base.OnAttachedToVisualTree(args);
+        this.surfaceAttached = true;
+        if (this.StartupProgress is { } startup) startup.Ready += this.OnStartupReady;
+        this.UpdateDisplayContext();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs args)
+    {
+        this.surfaceAttached = false;
+        if (this.StartupProgress is { } startup) startup.Ready -= this.OnStartupReady;
+        base.OnDetachedFromVisualTree(args);
+    }
     private static readonly GridLength DefaultExpandedTreeWidth = new(280);
     private static readonly GridLength ExpandedSplitterWidth = new(24);
     private static readonly GridLength CollapsedWidth = new(0);
@@ -55,6 +100,7 @@ public partial class AgentChatEditorControl : UserControl
 
     private void OnDataContextChanged(object? sender, System.EventArgs e)
     {
+        this.UpdateDisplayContext();
         if (this.subscribedViewModel is not null)
         {
             this.subscribedViewModel.OpenLogWindowRequested -= this.OnOpenLogWindowRequested;
@@ -222,4 +268,3 @@ public partial class AgentChatEditorControl : UserControl
     }
 
 }
-

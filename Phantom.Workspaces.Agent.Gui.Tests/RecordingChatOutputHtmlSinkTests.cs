@@ -9,6 +9,44 @@ public sealed class RecordingChatOutputHtmlSinkTests
     private readonly RecordingChatOutputHtmlSink sink = new();
 
     [Fact]
+    public void RetainedOperations_RecordAndPrepareWithoutDegradingToReplacementOrRemoval()
+    {
+        var patch = new ChatOutputToolContentPatch("result", "occurrence", 3, "summary", "body", null);
+        var move = new ChatOutputContentMove("pair", "pair-occurrence", "body", "body-occurrence");
+        sink.PatchToolContent(patch);
+        sink.MoveContent(move);
+        var replay = new RecordingChatOutputHtmlSink();
+        foreach (var command in sink.Commands) command.Prepare(replay)();
+        Assert.Equal(sink.Commands, replay.Commands);
+        Assert.Equal(patch, replay.Commands[0].ToolPatch);
+        Assert.Equal(move, replay.Commands[1].Move);
+        Assert.All(replay.Commands, command => Assert.True(command.EstimatedBytes > 0));
+        Assert.Null(replay.Commands[0].Location);
+        Assert.Null(replay.Commands[1].Content);
+    }
+
+    [Fact]
+    public void RetiredGeneration_DiscardsAlreadyPreparedPatchAndMove()
+    {
+        var active = true;
+        var guarded = new GenerationBoundChatOutputSink(sink, null, () => active);
+        var patch = new ChatOutputToolContentPatch("result", "occurrence", 3, "summary", "body", null);
+        var move = new ChatOutputContentMove("pair", "pair-occurrence", "body", "body-occurrence");
+        var applyPatch = guarded.PreparePatchToolContent(patch);
+        var applyMove = guarded.PrepareMoveContent(move);
+        active = false;
+        applyPatch();
+        applyMove();
+        guarded.PatchToolContent(patch);
+        guarded.MoveContent(move);
+        Assert.Empty(sink.Commands);
+        active = true;
+        guarded.PatchToolContent(patch);
+        guarded.MoveContent(move);
+        Assert.Equal(2, sink.Commands.Count);
+    }
+
+    [Fact]
     public void UpdateContent_RecordsCommandWithCorrectPathLocationAndContent()
     {
         sink.UpdateContent("elem-1", ChatOutputUpdateLocation.Replace, "<p>hello</p>");

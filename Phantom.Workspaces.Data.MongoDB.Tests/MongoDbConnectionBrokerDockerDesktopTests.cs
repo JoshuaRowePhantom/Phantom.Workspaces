@@ -13,6 +13,7 @@ using MongoDB.Driver;
 using Moq;
 using Phantom.Workspaces;
 using Phantom.Workspaces.Containers;
+using Phantom.Workspaces.Testing;
 
 namespace Phantom.Workspaces.Data.MongoDB.Tests;
 
@@ -26,7 +27,7 @@ public sealed class MongoDbConnectionBrokerDockerDesktopTests
     private static MongoDbContainerConnectionDefinition SampleConnection() => new()
     {
         ContainerName = "phantom-mongo-test",
-        DataDirectory = Path.Combine(Path.GetTempPath(), "phantom-mongo-test-data"),
+        DataDirectory = TempDirectory.ForTest("mongo").Path,
         DatabaseName = "test",
         CollectionName = "test",
         HostPort = 27017,
@@ -89,7 +90,8 @@ public sealed class MongoDbConnectionBrokerDockerDesktopTests
     [Fact]
     public async Task EnsureContainerStarted_WhenCreatingContainer_CreatesBothBindMountSources()
     {
-        var dataDirectory = Path.Combine(AppContext.BaseDirectory, "mongo-bind-mount-" + Guid.NewGuid().ToString("N"));
+        using var storage = TempDirectory.ForTest("mongo");
+        var dataDirectory = Path.Combine(storage.Path, "data");
         var connection = new MongoDbContainerConnectionDefinition
         {
             ContainerName = "phantom-mongo-test",
@@ -101,20 +103,9 @@ public sealed class MongoDbConnectionBrokerDockerDesktopTests
         var engine = new FakeDockerEngine { UsableResult = true, FailFirstStart = true };
         var broker = CreateBroker(engine, new FakeDockerDesktopLauncher(null), new FakeTimeProvider());
 
-        try
-        {
-            _ = await InvokeGetClientAndCatchAsync(broker, connection);
-
-            var definition = Assert.Single(engine.CreatedDefinitions);
-            Assert.All(definition.Mounts, mount => Assert.True(Directory.Exists(mount.Source), mount.Source));
-        }
-        finally
-        {
-            if (Directory.Exists(dataDirectory))
-            {
-                Directory.Delete(dataDirectory, recursive: true);
-            }
-        }
+        _ = await InvokeGetClientAndCatchAsync(broker, connection);
+        var definition = Assert.Single(engine.CreatedDefinitions);
+        Assert.All(definition.Mounts, mount => Assert.True(Directory.Exists(mount.Source), mount.Source));
     }
 
     [Fact]

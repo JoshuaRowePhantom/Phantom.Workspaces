@@ -13,7 +13,8 @@ namespace Phantom.Workspaces.Transport.Logging;
 /// and error events, by wrapping the inner <see cref="ChannelWriter{T}"/>/<see cref="ChannelReader{T}"/>.
 /// The concrete channel contains no logging.
 /// </summary>
-internal sealed class LoggingMessageChannel : IMessageChannel
+internal sealed class LoggingMessageChannel : IMessageChannel, IMessageChannelRecoveryServer, IMessageChannelRecoveryClient,
+    IChannelRecoveryControlClient
 {
     private readonly IMessageChannel inner;
     private readonly ILogger logger;
@@ -33,6 +34,24 @@ internal sealed class LoggingMessageChannel : IMessageChannel
     public ChannelReader<JsonElement> Reader { get; }
 
     internal IMessageChannel Inner => this.inner;
+    public object AdmissionIdentity => this.inner.AdmissionIdentity;
+    public MessageChannelRecoveryRegistry? RecoveryRegistry
+        => (this.inner as IMessageChannelRecoveryServer)?.RecoveryRegistry;
+    public bool SupportsRecoveryControl => (this.inner as IMessageChannelRecoveryServer)?.SupportsRecoveryControl == true;
+    bool IChannelRecoveryControlClient.SupportsRecoveryControl =>
+        this.inner is IChannelRecoveryControlClient { SupportsRecoveryControl: true };
+    public Task<JsonElement> RecoverAsync(Guid operationId, JsonElement request, CancellationToken cancellationToken)
+        => this.inner is IChannelRecoveryControlClient { SupportsRecoveryControl: true } control
+            ? control.RecoverAsync(operationId, request, cancellationToken)
+            : throw new TransportException("The wrapped channel has no recovery control lane.");
+    public Task<Exception?>? CarrierEnded => (this.inner as IChannelRecoveryControlClient)?.CarrierEnded;
+    public void MaskRetiringMessages()
+        => this.RequireRecoveryClient().MaskRetiringMessages();
+    public void ConfirmRetirement(MessageChannelRecoveryTicket ticket, MessageChannelRecoveryReceipt receipt)
+        => this.RequireRecoveryClient().ConfirmRetirement(ticket, receipt);
+    private IMessageChannelRecoveryClient RequireRecoveryClient()
+        => this.inner as IMessageChannelRecoveryClient
+            ?? throw new TransportException("The wrapped channel does not support recovery ownership.");
 
     public async ValueTask DisposeAsync()
     {
@@ -142,7 +161,7 @@ internal sealed class LoggingMessageChannel : IMessageChannel
                 this.LogTerminal("closed");
                 throw;
             }
-            catch (Exception error) when (error is InvalidOperationException or IOException)
+            catch (Exception error) when (error is InvalidOperationException or IOException or TransportException)
             {
                 this.LogTerminal("failure");
                 throw;

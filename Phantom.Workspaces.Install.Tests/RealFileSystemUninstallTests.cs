@@ -18,7 +18,8 @@ public sealed class RealFileSystemUninstallTests
             return;
         }
 
-        var sandbox = Path.Combine(Path.GetTempPath(), "phantom-uninstall-" + Guid.NewGuid().ToString("N"));
+        var directory = Phantom.Workspaces.Testing.TempDirectory.ForTest("uninstall");
+        var sandbox = directory.Path;
         var payload = Path.Combine(sandbox, "payload");
         var appRoot = Path.Combine(sandbox, "app");
         try
@@ -56,10 +57,7 @@ public sealed class RealFileSystemUninstallTests
         }
         finally
         {
-            if (Directory.Exists(sandbox))
-            {
-                Directory.Delete(sandbox, recursive: true);
-            }
+            directory.Dispose();
         }
     }
 }

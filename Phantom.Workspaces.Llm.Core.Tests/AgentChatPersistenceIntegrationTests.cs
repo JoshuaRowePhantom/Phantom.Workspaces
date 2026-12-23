@@ -116,7 +116,7 @@ public class AgentChatPersistenceIntegrationTests
             new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new FunctionCallContent("c0", "tool", null)] });
         stream.EnqueueUpdate(
             new ChatResponseUpdate { Role = ChatRole.Tool, Contents = [new FunctionResultContent("c0", "r0")] });
-        stream.EnqueueUpdate(
+        var following = stream.EnqueueUpdate(
             new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new TextContent("after")], FinishReason = ChatFinishReason.Stop },
             isReady: false);
         stream.Complete(isReady: false);
@@ -129,10 +129,23 @@ public class AgentChatPersistenceIntegrationTests
             DisplayNameOverride = "test",
         });
 
+        var resultPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, change) =>
+        {
+            if (change.NewItems is null) return;
+            foreach (AgentChatRunningItem item in change.NewItems)
+                item.OwnedItems.DeltasApplied += (_, envelope) =>
+                {
+                    if (envelope.Changes.Any(delta => delta.Item?.Contents
+                        .OfType<FunctionResultContent>()
+                        .Any(result => result.CallId == "c0" && Equals(result.Result, "r0")) == true))
+                        resultPublished.TrySetResult();
+                };
+        };
         chat.EnqueueUserMessage("hi");
-
-        // Wait until FC and FR are both promoted to History (user + FC + FR = 3 items).
-        await WaitForHistoryCountAsync(chat.History, 3, "user + FC + FR promoted");
+        await following.WaitForClaimedAsync();
+        // FR remains running until sealed; FC is already checkpointed before this acknowledgement.
+        await resultPublished.Task;
 
         await chat.InterruptAsync(CancellationToken.None);
 
@@ -188,9 +201,23 @@ public class AgentChatPersistenceIntegrationTests
             TimeProvider = frozenDomainTime,
             DisposalTimeProvider = frozenDisposalTime,
         });
+        var resultPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, change) =>
+        {
+            if (change.NewItems is null) return;
+            foreach (AgentChatRunningItem item in change.NewItems)
+                item.OwnedItems.DeltasApplied += (_, envelope) =>
+                {
+                    if (envelope.Changes.Any(delta => delta.Item?.Contents
+                        .OfType<FunctionResultContent>()
+                        .Any(result => result.CallId == "call-shell-1" && Equals(result.Result, "shell-ok")) == true))
+                        resultPublished.TrySetResult();
+                };
+        };
         chat.EnqueueUserMessage("hi");
         await terminal.WaitForClaimedAsync();
-        await WaitForHistoryCountAsync(chat.History, 3, "user + function call + function result");
+        // The current result is published in RunningItems, not sealed History, until Stop arrives.
+        await resultPublished.Task;
 
         var disposal = chat.DisposeAsync().AsTask();
         Assert.False(disposal.IsCompleted);

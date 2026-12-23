@@ -12,6 +12,16 @@ public sealed class SubAgent : IRunningSubAgent, IAgentChatSubagentsSnapshotProv
 {
     private readonly IRunningAgentChatFactory? _factory;
     private AgentChatCompletionState? _restoredCompletionState;
+    internal Action<string>? PersistLifecycleState { get; set; }
+    internal string? LifecycleState { get; private set; }
+    internal DateTimeOffset? LifecycleObservedAt { get; set; }
+
+    internal void SetRestoredLifecycleState(string state)
+    {
+        if (this.LifecycleState != state) this.PersistLifecycleState?.Invoke(state);
+        this.LifecycleState = state;
+        this.SetRestoredCompletionState(CopilotSubAgentLifecycleStore.ToCompletionState(state));
+    }
 
     /// <summary>The session ID of the child agent chat.</summary>
     public AgentSessionId SessionId { get; }
@@ -22,6 +32,7 @@ public sealed class SubAgent : IRunningSubAgent, IAgentChatSubagentsSnapshotProv
     /// null on the lazy path until <see cref="AcquireLeaseAsync"/> is called.
     /// </summary>
     internal AgentChat? AgentChat { get; private set; }
+    internal bool RequiresProjectionLease { get; }
 
     /// <summary>Eager path — AgentChat already in hand (from <see cref="ISubAgentTable.Add"/>).</summary>
     internal SubAgent(AgentSessionId sessionId, AgentChat agentChat, IRunningAgentChatFactory? factory)
@@ -35,6 +46,7 @@ public sealed class SubAgent : IRunningSubAgent, IAgentChatSubagentsSnapshotProv
     /// <summary>Lazy path — AgentChat not yet loaded (from RestoreSubAgentsAsync).</summary>
     internal SubAgent(AgentSessionId sessionId, IRunningAgentChatFactory? factory)
     {
+        RequiresProjectionLease = true;
         SessionId = sessionId;
         AgentChat = null;
         _factory = factory;
@@ -94,6 +106,8 @@ public sealed class SubAgent : IRunningSubAgent, IAgentChatSubagentsSnapshotProv
             {
                 if (!ReferenceEquals(this.AgentChat, agentChat))
                 {
+                    if (this.AgentChat is { } previous)
+                        previous.CompletionStateChanged -= this.OnChatCompletionStateChanged;
                     this.AgentChat = agentChat;
                     agentChat.CompletionStateChanged += this.OnChatCompletionStateChanged;
                 }

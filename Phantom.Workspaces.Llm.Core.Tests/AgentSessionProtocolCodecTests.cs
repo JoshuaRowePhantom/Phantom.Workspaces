@@ -6,12 +6,355 @@ using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using AgentSchema;
 using Phantom.Workspaces.Llm.Remote;
+using Phantom.Workspaces.Llm.Interfaces;
 using Phantom.Workspaces.Transport;
 
 namespace Phantom.Workspaces.Llm.Tests;
 
 public sealed class AgentSessionProtocolCodecTests
 {
+    [Fact]
+    public void BodyOriginGrant_RoundTripsCurrentMainEnvelopeAndRejectsCrossedOrIncompleteAuthority()
+    {
+        var epoch = new RuntimeEpoch { Value = Guid.NewGuid() };
+        var generation = Guid.NewGuid();
+        var binding = new RemoteToolBodyOriginBinding(epoch, new("attachment", "tool-body:synthetic", 1,
+            Guid.NewGuid(), Guid.NewGuid(), new(generation, new(1, "synthetic-read")),
+            new(generation, new(2, "synthetic-query"))));
+        var frame = AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(epoch, 1, Guid.NewGuid(),
+            new ProjectionCheckpointEvent()) with { ToolBodyGrant = binding };
+        var encoded = AgentSessionProtocolCodec.SerializeFrame(frame);
+        Assert.True(encoded.TryGetProperty("tool-body-grant", out _));
+        Assert.Equal(binding, AgentSessionProtocolCodec.DeserializeFrame(encoded).ToolBodyGrant);
+        Assert.False(AgentSessionProtocolCodec.SerializeFrame(frame with { ToolBodyGrant = null })
+            .TryGetProperty("tool-body-grant", out _));
+        foreach (var invalid in new[]
+        {
+            binding with { RuntimeEpoch = new() { Value = Guid.NewGuid() } },
+            binding with { ReadOrigin = binding.ReadOrigin with { AttachmentToken = "" } },
+            binding with { ReadOrigin = binding.ReadOrigin with { SnapshotId = "ordinary-root" } },
+            binding with { ReadOrigin = binding.ReadOrigin with { Generation = 2 } },
+            binding with { ReadOrigin = binding.ReadOrigin with { AllocationId = Guid.Empty } },
+            binding with { ReadOrigin = binding.ReadOrigin with { RecoveryScopeId = Guid.Empty } },
+            binding with { ReadOrigin = binding.ReadOrigin with { RecoveryAuthority = null } },
+            binding with { ReadOrigin = binding.ReadOrigin with { QueryRecoveryAuthority = new(Guid.NewGuid(), new(1, "other")) } },
+        })
+            Assert.Throws<RemoteAgentProtocolException>(() =>
+                AgentSessionProtocolCodec.SerializeFrame(frame with { ToolBodyGrant = invalid }));
+        var unknown = JsonNode.Parse(encoded.GetRawText())!;
+        unknown["tool-body-grant"]!["unadmitted"] = true;
+        Assert.Throws<JsonException>(() => AgentSessionProtocolCodec.DeserializeFrame(JsonSerializer.SerializeToElement(unknown)));
+    }
+
+    [Fact]
+    public void CanonicalResume_RoundTripsItsExactCutAndRejectsCrossSessionOrUnacknowledgedOrigins()
+    {
+        var cursor = new AgentCanonicalHistoryCursor(Guid.NewGuid(), 7);
+        var snapshot = new AgentDisplayHistorySnapshot
+        {
+            AgentSessionId = "session", SnapshotId = "retained-root", Count = 2,
+            LastPosition = new() { Sequence = 1, Occurrence = "explicit-occurrence" }, CanonicalCursor = cursor,
+        };
+        var request = Open() with
+        {
+            Capabilities = ["bounded-history", "replay"],
+            CanonicalDisplayResume = new(snapshot, cursor with { Version = 11 }),
+        };
+        var restored = AgentSessionProtocolCodec.DeserializeOpen(AgentSessionProtocolCodec.SerializeOpen(request));
+        Assert.Equal(request.CanonicalDisplayResume, restored.CanonicalDisplayResume);
+        foreach (var invalid in new[]
+        {
+            request with { Capabilities = ["replay"] },
+            request with { CanonicalDisplayResume = new(snapshot with { AgentSessionId = "different" }, cursor) },
+            request with { CanonicalDisplayResume = new(snapshot, cursor with { StreamId = Guid.NewGuid() }) },
+            request with { CanonicalDisplayResume = new(snapshot, cursor with { Version = 6 }) },
+            request with { CanonicalDisplayResume = new(snapshot with { Count = 0 }, cursor) },
+            request with { CanonicalDisplayResume = new(snapshot with { LastPosition = null }, cursor) },
+        })
+            Assert.Throws<RemoteAgentProtocolException>(() => AgentSessionProtocolCodec.SerializeOpen(invalid));
+        var missing = JsonNode.Parse(AgentSessionProtocolCodec.SerializeOpen(request).GetRawText())!;
+        missing["canonical-display-resume"]!["snapshot"] = null;
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.DeserializeOpen(JsonSerializer.SerializeToElement(missing)));
+    }
+
+    [Fact]
+    public void DisplayRootCommands_PreserveAllocationIdentityAndRejectIncompleteTickets()
+    {
+        var acquire = new AcquireHistoryProjectionCommand
+        {
+            CommandId = Guid.NewGuid(), CorrelationId = Guid.NewGuid(),
+            RuntimeEpoch = new() { Value = Guid.NewGuid() }, BoundedHistory = true,
+            DisplayGeneration = 3, AllocationId = Guid.NewGuid(),
+        };
+        Assert.Equal(acquire, AgentSessionProtocolCodec.DeserializeCommand(AgentSessionProtocolCodec.SerializeCommand(acquire)));
+        var release = new ReleaseDisplayRootCommand
+        {
+            CommandId = Guid.NewGuid(), CorrelationId = Guid.NewGuid(), RuntimeEpoch = acquire.RuntimeEpoch,
+            DisplayGeneration = acquire.DisplayGeneration, AllocationId = acquire.AllocationId,
+        };
+        Assert.Equal(release, AgentSessionProtocolCodec.DeserializeCommand(AgentSessionProtocolCodec.SerializeCommand(release)));
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.SerializeCommand(acquire with { AllocationId = Guid.Empty }));
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.SerializeCommand(release with { DisplayGeneration = -1 }));
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.SerializeCommand(release with { AllocationId = Guid.Empty }));
+        var initial = release with { DisplayGeneration = 0, AllocationId = Guid.Empty };
+        Assert.Equal(initial, AgentSessionProtocolCodec.DeserializeCommand(AgentSessionProtocolCodec.SerializeCommand(initial)));
+    }
+
+    [Fact]
+    public void DisplayReadCancellation_PreservesTheAddressedReadAndRejectsAnEmptyIdentity()
+    {
+        var command = new CancelDisplayReadCommand
+        {
+            CommandId = Guid.NewGuid(),
+            CorrelationId = Guid.NewGuid(),
+            RuntimeEpoch = Epoch(),
+            SnapshotId = "immutable-view",
+            ReadCommandId = Guid.NewGuid(),
+        };
+        var serialized = AgentSessionProtocolCodec.SerializeCommand(command);
+        Assert.Equal(command, AgentSessionProtocolCodec.DeserializeCommand(serialized));
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.SerializeCommand(command with { ReadCommandId = Guid.Empty }));
+        var invalid = JsonNode.Parse(serialized.GetRawText())!;
+        invalid["read-command-id"] = Guid.Empty;
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.DeserializeCommand(JsonSerializer.SerializeToElement(invalid)));
+    }
+
+    [Theory]
+    [InlineData("correlation", "Correlation id cannot be empty.")]
+    [InlineData("version", "Unsupported protocol version.")]
+    [InlineData("zero-sequence", "Server frame sequence must be positive.")]
+    [InlineData("negative-sequence", "Server frame sequence must be positive.")]
+    [InlineData("payload", "Server frame payload must be an object.")]
+    [InlineData("reset-on-history", "Replay reset metadata is invalid.")]
+    public void ServerFrame_InvalidEnvelope_RejectsBothCodecDirections(string invalid, string diagnostic)
+    {
+        using var expected = JsonDocument.Parse("""{"role":"assistant","contents":[{"$type":"reasoning","text":"","protectedData":"opaque Ω"}]}""");
+        var baseline = AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+            Epoch(), 2, Guid.Parse("cd873e9c-9e45-48ca-bac1-3368bd12c173"),
+            new HistoryAppendedEvent { Item = expected.RootElement });
+        var validWire = AgentSessionProtocolCodec.SerializeFrame(baseline);
+        var validReadback = AgentSessionProtocolCodec.DeserializeFrame(validWire);
+        JsonPayloadAssert.Equal(expected.RootElement.GetRawText(), Assert.IsType<HistoryAppendedEvent>(
+            AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(validReadback)).Item);
+        var frame = invalid switch
+        {
+            "correlation" => baseline with { CorrelationId = Guid.Empty },
+            "version" => baseline with { ProtocolVersion = 1 },
+            "zero-sequence" => baseline with { Sequence = 0 },
+            "negative-sequence" => baseline with { Sequence = -1 },
+            "payload" => baseline with { Payload = JsonSerializer.SerializeToElement(new[] { 1 }) },
+            "reset-on-history" => baseline with { ReplayResetCursor = new ReplayCursor { Epoch = baseline.RuntimeEpoch, Sequence = 1 } },
+            _ => throw new ArgumentOutOfRangeException(nameof(invalid)),
+        };
+        var channel = Channel.CreateUnbounded<JsonElement>();
+        Assert.Equal(diagnostic, Assert.Throws<RemoteAgentProtocolException>(() =>
+        {
+            var value = AgentSessionProtocolCodec.SerializeFrame(frame);
+            Assert.True(channel.Writer.TryWrite(value));
+        }).Message);
+        Assert.False(channel.Reader.TryRead(out _));
+        var inbound = JsonNode.Parse(validWire.GetRawText())!;
+        switch (invalid)
+        {
+            case "correlation": inbound["correlation-id"] = Guid.Empty; break;
+            case "version": inbound["protocol-version"] = 1; break;
+            case "zero-sequence": inbound["sequence"] = 0; break;
+            case "negative-sequence": inbound["sequence"] = -1; break;
+            case "payload": inbound["payload"] = new JsonArray(1); break;
+            case "reset-on-history":
+                inbound["replay-reset-cursor"] = JsonNode.Parse(
+                    $$"""{"epoch":{"value":"{{baseline.RuntimeEpoch.Value}}"},"sequence":1}""");
+                break;
+        }
+        Assert.Equal(diagnostic, Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.DeserializeFrame(JsonSerializer.SerializeToElement(inbound))).Message);
+        channel.Writer.Complete();
+    }
+
+    [Theory]
+    [InlineData("unknown-type", "Unknown server frame discriminator 'not-registered'.")]
+    [InlineData("unknown-member", "Unknown member 'extra'.")]
+    public void ServerFrame_UnknownInboundEnvelope_RejectsExactDiagnostic(string invalid, string diagnostic)
+    {
+        var frame = AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+            Epoch(), 1, Guid.Parse("cd873e9c-9e45-48ca-bac1-3368bd12c173"),
+            new HistoryAppendedEvent { Item = JsonSerializer.SerializeToElement(new { complete = "payload" }) });
+        var inbound = JsonNode.Parse(AgentSessionProtocolCodec.SerializeFrame(frame).GetRawText())!;
+        if (invalid == "unknown-type") inbound["type"] = "not-registered";
+        else inbound["extra"] = true;
+        Assert.Equal(diagnostic, Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.DeserializeFrame(JsonSerializer.SerializeToElement(inbound))).Message);
+    }
+
+    [Fact]
+    public void ServerFrame_DefaultEpochAndMissingHistoryItem_RejectAtTheirOwnLayers()
+    {
+        var baseline = AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+            Epoch(), 1, Guid.Parse("cd873e9c-9e45-48ca-bac1-3368bd12c173"),
+            new HistoryAppendedEvent { Item = JsonSerializer.SerializeToElement(new { complete = "payload" }) });
+        var validWire = AgentSessionProtocolCodec.SerializeFrame(baseline);
+        Assert.Equal("Runtime epoch cannot be empty.", Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.SerializeFrame(baseline with { RuntimeEpoch = default })).Message);
+        var inbound = JsonNode.Parse(validWire.GetRawText())!;
+        inbound["payload"] = new JsonObject();
+        Assert.Throws<JsonException>(() => AgentSessionProtocolCodec.DeserializeFrame(
+            JsonSerializer.SerializeToElement(inbound)));
+        Assert.Throws<InvalidOperationException>(() =>
+            AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+                Epoch(), 1, baseline.CorrelationId, new HistoryAppendedEvent { Item = default }));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" \t")]
+    public void StreamingCompleted_InvalidOutboundFrame_RejectsBeforeChannelWrite(string runId)
+    {
+        var channel = System.Threading.Channels.Channel.CreateUnbounded<JsonElement>();
+        var frame = AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+            Epoch(), 2, Guid.NewGuid(), new StreamingCompletedEvent
+            {
+                RunId = "complete",
+                Item = JsonSerializer.SerializeToElement(new { }),
+            });
+        using var payload = JsonDocument.Parse(
+            $$"""{"run-id":{{JsonSerializer.Serialize(runId)}},"item":{},"items":[]}""");
+        var error = Assert.Throws<ArgumentException>(() =>
+        {
+            var wire = AgentSessionProtocolCodec.SerializeFrame(frame with { Payload = payload.RootElement });
+            Assert.True(channel.Writer.TryWrite(wire));
+        });
+        Assert.Equal("RunId", error.ParamName);
+        Assert.False(channel.Reader.TryRead(out _));
+        channel.Writer.Complete();
+    }
+
+    [Theory]
+    [InlineData("absent")]
+    [InlineData("null")]
+    [InlineData("empty")]
+    [InlineData("nonempty")]
+    public void StreamingCompleted_WireItems_PreservesPresenceAndOrderedOccurrences(string listKind)
+    {
+        var fallback = JsonSerializer.SerializeToElement(new { marker = "legacy" });
+        var typed = AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+            Epoch(), 1, Guid.NewGuid(), new StreamingCompletedEvent
+            {
+                RunId = "completion",
+                Item = fallback,
+            });
+        Assert.False(typed.Payload.TryGetProperty("items", out _));
+        var payload = JsonNode.Parse("""{"run-id":"completion","item":{"marker":"legacy"}}""")!;
+        if (listKind == "null")
+            payload["items"] = null;
+        else if (listKind == "empty")
+            payload["items"] = new JsonArray();
+        else if (listKind == "nonempty")
+            payload["items"] = JsonNode.Parse(
+                """[{"marker":"first"},{"marker":"last"},{"marker":"first"},{"marker":"first"}]""");
+        var frame = typed with { Payload = JsonSerializer.SerializeToElement(payload) };
+        var wire = AgentSessionProtocolCodec.SerializeFrame(frame);
+        var wirePayload = wire.GetProperty("payload");
+        var present = wirePayload.TryGetProperty("items", out var items);
+        Assert.Equal(listKind != "absent", present);
+        if (present)
+            Assert.Equal(listKind == "null" ? JsonValueKind.Null : JsonValueKind.Array, items.ValueKind);
+        var readback = AgentSessionProtocolCodec.DeserializeFrame(wire);
+        var decoded = Assert.IsType<StreamingCompletedEvent>(
+            AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(readback));
+        Assert.Equal("completion", decoded.RunId);
+        Assert.Equal(typed.RuntimeEpoch, readback.RuntimeEpoch);
+        Assert.Equal(typed.Sequence, readback.Sequence);
+        Assert.Equal(typed.CorrelationId, readback.CorrelationId);
+        JsonPayloadAssert.Equal("""{"marker":"legacy"}""", decoded.Item);
+        if (listKind is "absent" or "null")
+            Assert.Null(decoded.Items);
+        else
+        {
+            Assert.NotNull(decoded.Items);
+            JsonPayloadAssert.Equal(listKind == "empty" ? "[]" :
+                """[{"marker":"first"},{"marker":"last"},{"marker":"first"},{"marker":"first"}]""",
+                JsonSerializer.SerializeToElement(decoded.Items));
+            Assert.Equal(listKind == "empty" ? Array.Empty<string>() : ["first", "last", "first", "first"],
+                decoded.Items.Select(item => item.GetProperty("marker").GetString()));
+        }
+    }
+
+    [Fact]
+    public void StreamingCompleted_JsonFormattingAndEscapes_PreservesCompletePayload()
+    {
+        const string expected = """
+            {"run-id":"complete","item":{"text":"A\nΩ \"quoted\"","present":null,"flag":true,
+            "integer":9007199254740993,"fraction":1.25,"ordered":[{"role":"diag"},{"role":"assistant"},{"role":"diag"}]},
+            "items":[{"text":"first"},{"text":"last"},{"text":"first"},{"text":"first"}]}
+            """;
+        const string formatted = """
+            {
+              "items": [ { "text": "first" }, { "text": "last" }, { "text": "first" }, { "text": "first" } ],
+              "item": {
+                "ordered": [ { "role": "diag" }, { "role": "assistant" }, { "role": "diag" } ],
+                "fraction": 1.25, "integer": 9007199254740993, "flag": true,
+                "present": null, "text": "\u0041\n\u03a9 \u0022quoted\u0022"
+              },
+              "run-id": "complete"
+            }
+            """;
+        using var input = JsonDocument.Parse(formatted);
+        var original = AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+            Epoch(), 7, Guid.NewGuid(), new StreamingCompletedEvent
+            {
+                RunId = "complete",
+                Item = input.RootElement.GetProperty("item"),
+                Items = input.RootElement.GetProperty("items").EnumerateArray().ToArray(),
+            });
+        var wire = AgentSessionProtocolCodec.SerializeFrame(original);
+        JsonPayloadAssert.Equal(expected, wire.GetProperty("payload"));
+        var readback = AgentSessionProtocolCodec.DeserializeFrame(wire);
+        Assert.Equal(original.RuntimeEpoch, readback.RuntimeEpoch);
+        Assert.Equal(original.Sequence, readback.Sequence);
+        Assert.Equal(original.CorrelationId, readback.CorrelationId);
+        var decoded = Assert.IsType<StreamingCompletedEvent>(
+            AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(readback));
+        using var independent = JsonDocument.Parse(expected);
+        Assert.Equal("complete", decoded.RunId);
+        JsonPayloadAssert.Equal(independent.RootElement.GetProperty("item").GetRawText(), decoded.Item);
+        Assert.NotNull(decoded.Items);
+        JsonPayloadAssert.Equal(independent.RootElement.GetProperty("items").GetRawText(),
+            JsonSerializer.SerializeToElement(decoded.Items));
+    }
+
+    [Theory]
+    [InlineData("""{"value":null}""", """{}""")]
+    [InlineData("""{"value":1}""", """{"value":1,"extra":null}""")]
+    [InlineData("""{"value":1}""", """{"Value":1}""")]
+    [InlineData("""{"value":"A"}""", """{"value":"a"}""")]
+    [InlineData("""{"value":"a b"}""", """{"value":"ab"}""")]
+    [InlineData("""{"value":"a\nb"}""", """{"value":"a b"}""")]
+    [InlineData("""{"value":1}""", """{"value":"1"}""")]
+    [InlineData("""{"value":9007199254740993}""", """{"value":9007199254740992}""")]
+    [InlineData("""{"value":1.25}""", """{"value":1.26}""")]
+    [InlineData("""{"value":true}""", """{"value":false}""")]
+    [InlineData("""{"role":"diag"}""", """{"role":"assistant"}""")]
+    [InlineData("""[1,2,1]""", """[1,1,2]""")]
+    [InlineData("""[1,2,1]""", """[1,2]""")]
+    [InlineData("""[1,2,1]""", """[1,2,1,1]""")]
+    [InlineData("""{"value":1,"value":2}""", """{"value":2}""")]
+    [InlineData("""{"value":1,"value":2}""", """{"value":2,"value":1}""")]
+    public void StreamingCompleted_JsonComparison_RejectsMeaningfulPayloadDifferences(
+        string expected, string actual)
+    {
+        using var document = JsonDocument.Parse(actual);
+        var error = Assert.ThrowsAny<Xunit.Sdk.XunitException>(
+            () => JsonPayloadAssert.Equal(expected, document.RootElement));
+        Assert.Contains(expected, error.Message);
+        Assert.Contains(actual, error.Message);
+    }
+
     [Fact]
     public void RuntimeEpoch_EmptyValue_RejectsInitialization()
         => Assert.Throws<ArgumentException>(() => new RuntimeEpoch { Value = Guid.Empty });
@@ -204,21 +547,81 @@ public sealed class AgentSessionProtocolCodecTests
     [InlineData(AgentSessionOpenIntent.Attach, "attach")]
     [InlineData(AgentSessionOpenIntent.StartOrAttach, "start-or-attach")]
     [InlineData(AgentSessionOpenIntent.Resume, "resume")]
-    public void Serialize_AllOpenIntents_UsesVersionOneDiscriminators(
+    public void Serialize_AllOpenIntents_UsesVersionThreeDiscriminators(
         AgentSessionOpenIntent intent, string expected)
     {
         var json = AgentSessionProtocolCodec.SerializeOpen(Open() with { OpenIntent = intent });
         Assert.Equal("attach-agent-session", json.GetProperty("type").GetString());
-        Assert.Equal(1, json.GetProperty("protocol-version").GetInt32());
+        Assert.Equal(3, json.GetProperty("protocol-version").GetInt32());
         Assert.Equal(expected, json.GetProperty("open-intent").GetString());
         Assert.Equal(intent, AgentSessionProtocolCodec.DeserializeOpen(json).OpenIntent);
+    }
+
+    [Fact]
+    public void VersionTwoPeerCannotOpenVersionThreeSession()
+    {
+        var current = AgentSessionProtocolCodec.SerializeOpen(Open());
+        var members = current.EnumerateObject().ToDictionary(property => property.Name,
+            property => (object?)property.Value);
+        members["protocol-version"] = 2;
+        var legacy = JsonSerializer.SerializeToElement(members);
+        Assert.Equal(2, legacy.GetProperty("protocol-version").GetInt32());
+        Assert.Equal("Unsupported protocol version.", Assert.Throws<RemoteAgentProtocolException>(
+            () => AgentSessionProtocolCodec.DeserializeOpen(legacy)).Message);
+    }
+
+    [Fact]
+    public void AgentSessionOpenRequest_DiagnosticAttempt_IsOptionalAndValidated()
+    {
+        var attempt = Guid.NewGuid().ToString("N");
+        var withAttempt = AgentSessionProtocolCodec.SerializeOpen(
+            Open() with { DiagnosticAttempt = attempt });
+        Assert.Equal(attempt, withAttempt.GetProperty("diagnostic-attempt").GetString());
+        Assert.Equal(attempt, AgentSessionProtocolCodec.DeserializeOpen(withAttempt).DiagnosticAttempt);
+
+        var withoutAttempt = AgentSessionProtocolCodec.SerializeOpen(
+            Open() with { DiagnosticAttempt = null });
+        Assert.False(withoutAttempt.TryGetProperty("diagnostic-attempt", out _));
+        Assert.Null(AgentSessionProtocolCodec.DeserializeOpen(withoutAttempt).DiagnosticAttempt);
+
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.SerializeOpen(Open() with { DiagnosticAttempt = "not-a-guid" }));
+    }
+
+    [Fact]
+    public void AgentSessionProtocolCodec_DiagnosticMetadata_IsValidatedAndOptional()
+    {
+        // Valid bounded correlation metadata round-trips through serialize/deserialize unchanged.
+        var attempt = Guid.NewGuid().ToString("N");
+        var wire = AgentSessionProtocolCodec.SerializeOpen(Open() with { DiagnosticAttempt = attempt });
+        Assert.Equal(attempt, wire.GetProperty("diagnostic-attempt").GetString());
+        Assert.Equal(attempt, AgentSessionProtocolCodec.DeserializeOpen(wire).DiagnosticAttempt);
+
+        // Metadata-free old peers stay compatible: the property is omitted on the wire and a payload
+        // that never carries it still deserializes.
+        var withoutMetadata = AgentSessionProtocolCodec.SerializeOpen(Open());
+        Assert.False(withoutMetadata.TryGetProperty("diagnostic-attempt", out _));
+        Assert.Null(AgentSessionProtocolCodec.DeserializeOpen(withoutMetadata).DiagnosticAttempt);
+
+        // Malformed and oversized values follow a safe codec policy on both the write and read paths,
+        // never flowing an unbounded or ill-formed correlation token into routing.
+        var oversized = new string('a', 1024);
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.SerializeOpen(Open() with { DiagnosticAttempt = oversized }));
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.SerializeOpen(Open() with { DiagnosticAttempt = "not-a-guid" }));
+
+        var malformedWire = JsonDocument.Parse(
+            withoutMetadata.GetRawText().TrimEnd('}') + $",\"diagnostic-attempt\":\"{oversized}\"}}").RootElement;
+        Assert.Throws<RemoteAgentProtocolException>(() =>
+            AgentSessionProtocolCodec.DeserializeOpen(malformedWire));
     }
 
     [Fact]
     public void AgentSessionOpenRequest_InvalidVersionOrGeneration_RejectsInitialization()
     {
         Assert.Throws<RemoteAgentProtocolException>(() =>
-            AgentSessionProtocolCodec.SerializeOpen(Open() with { ProtocolVersion = 2 }));
+            AgentSessionProtocolCodec.SerializeOpen(Open() with { ProtocolVersion = 1 }));
         Assert.Throws<RemoteAgentProtocolException>(() =>
             AgentSessionProtocolCodec.SerializeOpen(Open() with { ExpectedOwnershipGeneration = -1 }));
     }
@@ -435,7 +838,7 @@ public sealed class AgentSessionProtocolCodecTests
             Assert.Equal(correlation, copy.CorrelationId);
             Assert.IsType(value.GetType(), AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(copy));
         }
-        Assert.Equal(21, sequence);
+        Assert.Equal(22, sequence);
     }
 
     [Fact]
@@ -526,7 +929,7 @@ public sealed class AgentSessionProtocolCodecTests
 
     internal static AgentSessionOpenRequest Open() => new()
     {
-        ProtocolVersion = 1,
+        ProtocolVersion = AgentSessionProtocol.Version,
         AgentSessionId = "session",
         ExpectedOwningProfileEntityId = "profile",
         ExpectedOwnershipGeneration = 2,
@@ -598,6 +1001,7 @@ public sealed class AgentSessionProtocolCodecTests
         yield return new QueueChangedEvent { Revision = 2, Queues = Snapshot().InputQueues.Queues, RemovedQueueIds = [] };
         yield return new StreamingStartedEvent { RunId = "run", Item = json };
         yield return new StreamingUpdatedEvent { RunId = "run", Update = json };
+        yield return new StreamingDeltaEvent { RunId = "run", BaseRevision = 0, Revision = 1, Changes = [] };
         yield return new StreamingCompletedEvent { RunId = "run", Item = json };
         yield return new BusyChangedEvent { IsBusy = true };
         yield return new ToolsSnapshotEvent { Tools = [json] };

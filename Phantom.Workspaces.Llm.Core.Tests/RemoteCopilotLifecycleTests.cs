@@ -12,6 +12,8 @@ using Phantom.Workspaces.Transport;
 using Phantom.Workspaces.Transport.Local;
 using Phantom.Workspaces.Transport.ReverseHttp;
 using Phantom.Workspaces.Llm.Core.Manifest;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
@@ -184,11 +186,7 @@ public sealed class RemoteCopilotLifecycleTests
         await using var session = await client.CreateSessionAsync(
             new SessionConfig { Model = "safe-model" }, TestToken());
 
-        AssertLifecycleOrder(caller, "open-start", "open-complete", "create-write-start",
-            "create-written", "ack-received");
-        AssertLifecycleOrder(worker, "request-received", "listener-entered", "cli-start-started",
-            "cli-start-succeeded", "create-received", "sdk-create-started", "sdk-created",
-            "ack-write-started", "ack-written");
+        await AssertStartupLifecycleOrderAsync(caller, worker);
         AssertSeparateInfoAttempts(caller, worker, "create");
         Assert.Equal("create-written",
             Assert.Single(caller.Entries, entry => entry.Stage == "create-written").LastConfirmedStage);
@@ -215,11 +213,7 @@ public sealed class RemoteCopilotLifecycleTests
             "private-resume-session-id",
             new ResumeSessionConfig { Model = "safe-model" }, TestToken());
 
-        AssertLifecycleOrder(caller, "open-start", "open-complete", "create-write-start",
-            "create-written", "ack-received");
-        AssertLifecycleOrder(worker, "request-received", "listener-entered", "cli-start-started",
-            "cli-start-succeeded", "create-received", "sdk-create-started", "sdk-created",
-            "ack-write-started", "ack-written");
+        await AssertStartupLifecycleOrderAsync(caller, worker);
         AssertSeparateInfoAttempts(caller, worker, "resume");
         Assert.All(caller.Entries, entry => Assert.Equal("resume", entry.Operation));
         Assert.All(worker.Entries.Where(entry => entry.Stage is "create-received" or "sdk-create-started"
@@ -545,6 +539,123 @@ public sealed class RemoteCopilotLifecycleTests
         AssertSanitized(caller, "private-sdk-session-id", "private-sdk-kind", "private-sdk-message");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoteCopilotLifecycle_TerminalDisposalDistinguishesPrewriteFromAmbiguousSteering(bool wroteA)
+    {
+        var transport = new BlackHoleTransport();
+        var channel = transport.Channel;
+        var remote = new CopilotClientOverTransport(transport);
+        var queues = new AgentInputQueueManager();
+        await using var client = new CopilotSdkChatClient("gpt-5", "Copilot", null, null, queueManager: queues);
+        client.SetCopilotClientFactoryForTest(new RemoteSteeringClientFactory(remote));
+        client.SetSubAgentDependencies(new SubAgentTestFakes.FakeRunningAgentChatFactory(),
+            new SubAgentTestFakes.FakeSubAgentTable());
+        var a = new AgentInputItem { Messages = [new(ChatRole.User, "A")] };
+        var b = new AgentInputItem { Messages = [new(ChatRole.User, "B")] };
+        var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receipts = new List<string?>();
+        client.SteeringMessageForwarded += message => receipts.Add(message.Text);
+        queues.QueueStateChanged += (_, args) =>
+        {
+            if (args.Queue != queues.ImmediateQueue) return;
+            var items = args.Queue.Items;
+            if (items.FirstOrDefault(item => item.ItemId == a.ItemId)?.DeliveryState is { } state)
+            {
+                if (state == AgentInputDeliveryState.Sending && sending.TrySetResult() && !wroteA)
+                    release.Task.GetAwaiter().GetResult();
+                else if (sending.Task.IsCompleted && state != AgentInputDeliveryState.Sending)
+                    settled.TrySetResult();
+            }
+        };
+        channel.AfterWrite = frame =>
+        {
+            if (frame.GetProperty("type").GetString() == "send"
+                && frame.GetProperty("options").GetProperty("prompt").GetString() == "A")
+            {
+                release.Task.GetAwaiter().GetResult();
+                return Task.FromException(new ObjectDisposedException("writer after accepting frame"));
+            }
+            return Task.CompletedTask;
+        };
+
+        var live = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turn = Record.ExceptionAsync(async () =>
+        {
+            await foreach (var update in client.GetStreamingResponseAsync([new(ChatRole.User, "initial")],
+                cancellationToken: TestToken()))
+                if (update.Text == "live") live.TrySetResult();
+        });
+        Task? enqueue = null;
+        try
+        {
+            var create = await channel.Outbound.Reader.ReadAsync(TestToken());
+            Assert.Equal(CopilotSessionTransportFrames.CreateSessionType, create.GetProperty("type").GetString());
+            using var ack = JsonDocument.Parse("""{"type":"session-created","session-id":"remote-session"}""");
+            await channel.Inbound.Writer.WriteAsync(ack.RootElement.Clone(), TestToken());
+            var initial = await channel.Outbound.Reader.ReadAsync(TestToken());
+            Assert.Equal("initial", initial.GetProperty("options").GetProperty("prompt").GetString());
+            await EmitAsync(new AssistantMessageDeltaEvent
+            {
+                Id = Guid.NewGuid(),
+                Data = new() { MessageId = "live-message", DeltaContent = "live" },
+            });
+            await live.Task.WaitAsync(TestToken());
+            enqueue = Task.Run(() => queues.Enqueue(queues.ImmediateQueue, [a, b]));
+            await sending.Task.WaitAsync(TestToken());
+            if (wroteA)
+            {
+                var written = await channel.Outbound.Reader.ReadAsync(TestToken());
+                Assert.Equal("A", written.GetProperty("options").GetProperty("prompt").GetString());
+            }
+            var sdkError = new SessionErrorEvent
+            {
+                Id = Guid.NewGuid(),
+                Data = new() { ErrorType = "fatal", Message = "terminal failure" },
+            };
+            await EmitAsync(sdkError);
+            var dispose = await channel.Outbound.Reader.ReadAsync(TestToken());
+            Assert.Equal(CopilotSessionTransportFrames.DisposeType, dispose.GetProperty("type").GetString());
+            Assert.Equal("GitHub Copilot session error: Remote Copilot session failed.",
+                Assert.IsType<InvalidOperationException>(await turn.WaitAsync(TestToken())).Message);
+            release.SetResult();
+            await enqueue.WaitAsync(TestToken());
+            await settled.Task.WaitAsync(TestToken());
+            await client.WaitForImmediateSteeringAsync().WaitAsync(TestToken());
+            Assert.Equal(new[] { a with { DeliveryState = wroteA ? AgentInputDeliveryState.DeliveryUncertain
+                : AgentInputDeliveryState.Pending }, b }, queues.ImmediateQueue.Items);
+            Assert.Empty(receipts);
+            Assert.False(channel.Outbound.Reader.TryRead(out _));
+            if (wroteA)
+            {
+                Assert.True(queues.TryDequeueNextImmediate(out var next));
+                Assert.Same(b, next);
+                Assert.False(queues.TryDequeueNextImmediate(out _));
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (enqueue is not null) await enqueue.WaitAsync(TestToken());
+            await turn.WaitAsync(TestToken());
+        }
+
+        ValueTask EmitAsync(SessionEvent sdkEvent) => channel.Inbound.Writer.WriteAsync(
+            CopilotSessionTransportFrames.BuildFrame(new JsonObject
+            {
+                [CopilotSessionTransportFrames.TypeProperty] = CopilotSessionTransportFrames.SessionEventType,
+                [CopilotSessionTransportFrames.EventJsonProperty] = sdkEvent.ToJson(),
+            }), TestToken());
+    }
+
+    private sealed class RemoteSteeringClientFactory(ICopilotClient client) : ICopilotClientFactory
+    {
+        public ICopilotClient Create(CopilotClientOptions options) => client;
+    }
+
     [Fact]
     public void RemoteCopilotLifecycle_UntrustedDirectFields_AreNotRendered()
     {
@@ -572,23 +683,25 @@ public sealed class RemoteCopilotLifecycleTests
         const string providerReference = "worker-byok";
         const string endpoint = "http://private-endpoint.invalid/v1";
         const string apiKey = "private-api-key";
-        var provider = new ProviderConfig
+        var provider = new RemoteCopilotProviderMetadata
         {
             Type = "openai",
             WireApi = "chat-completions",
             BaseUrl = endpoint,
-            ApiKey = apiKey,
-            ModelId = "gpt-test",
-            Headers = new Dictionary<string, string> { ["private-header"] = "private-value" },
+            EnvironmentKeyName = "WORKER_KEY",
         };
-        var resolver = new RecordingProviderResolver(provider);
+        var resolver = new RecordingProviderCatalog(provider);
+        await using var broker = new StoredSecretAccessTestBroker(apiKey);
         var sdkFactory = new ExecutorRoutingTestHarness.RecordingClientFactory();
         var logs = new LifecycleLoggerFactory();
         var listeners = new TransportRegistry();
         listeners.Register(new CopilotClientTransportListener(new AgentServices
         {
             CopilotClientFactory = sdkFactory,
-            RemoteCopilotProviderResolver = resolver,
+            RemoteCopilotProviderCatalog = resolver,
+            AccessBroker = broker,
+            AccessRequestor = broker.Requestor,
+            AccessLineage = broker.Lineage,
             LoggerFactory = logs,
         }));
         await using var transport = new LocalTransport(listeners);
@@ -611,8 +724,15 @@ public sealed class RemoteCopilotLifecycleTests
             TestToken());
 
         Assert.Equal(providerReference, resolver.Reference);
-        Assert.Equal("gpt-test", resolver.ModelId);
-        Assert.Same(provider, sdkFactory.Client.LastConfig!.Provider);
+        Assert.Equal("gpt-test", sdkFactory.Client.LastConfig!.Model);
+        Assert.Equal(endpoint, sdkFactory.Client.LastConfig!.Provider!.BaseUrl);
+        Assert.Equal(apiKey, sdkFactory.Client.LastConfig.Provider.ApiKey);
+        var acquisition = Assert.Single(broker.Requests);
+        Assert.Equal("WORKER_KEY", acquisition.Reference.Name);
+        Assert.Equal(CredentialSourceKind.Environment, Assert.Single(acquisition.Sources).Kind);
+        Assert.NotNull(acquisition.Use.Lineage.Session);
+        Assert.NotNull(acquisition.Use.Lineage.Key);
+        Assert.NotNull(acquisition.Use.Lineage.ProviderConfiguration);
         AssertLifecycleOrder(
             logs,
             "open-start",
@@ -624,9 +744,9 @@ public sealed class RemoteCopilotLifecycleTests
             logs,
             "request-received",
             "listener-entered",
+            "create-received",
             "cli-start-started",
             "cli-start-succeeded",
-            "create-received",
             "sdk-create-started",
             "sdk-created",
             "ack-write-started",
@@ -638,20 +758,23 @@ public sealed class RemoteCopilotLifecycleTests
     [Fact]
     public async Task RemoteSplitSession_ProviderReference_ResumeResolvesOnlyOnWorker()
     {
-        var provider = new ProviderConfig
+        var provider = new RemoteCopilotProviderMetadata
         {
             Type = "openai",
             BaseUrl = "http://worker-only.invalid",
-            ApiKey = "worker-only-key",
-            ModelId = "gpt-test",
+            EnvironmentKeyName = "WORKER_KEY",
         };
-        var resolver = new RecordingProviderResolver(provider);
+        var resolver = new RecordingProviderCatalog(provider);
+        await using var broker = new StoredSecretAccessTestBroker("worker-only-key");
         var sdkFactory = new ToolCapturingClientFactory();
         var listeners = new TransportRegistry();
         listeners.Register(new CopilotClientTransportListener(new AgentServices
         {
             CopilotClientFactory = sdkFactory,
-            RemoteCopilotProviderResolver = resolver,
+            RemoteCopilotProviderCatalog = resolver,
+            AccessBroker = broker,
+            AccessRequestor = broker.Requestor,
+            AccessLineage = broker.Lineage,
         }));
         await using var transport = new LocalTransport(listeners);
         await using var client = new CopilotClientOverTransport(
@@ -681,7 +804,8 @@ public sealed class RemoteCopilotLifecycleTests
             TestToken());
 
         Assert.Equal("resume-session", session.SessionId);
-        Assert.Same(provider, sdkFactory.Client.ResumeConfig!.Provider);
+        Assert.Equal(provider.BaseUrl, sdkFactory.Client.ResumeConfig!.Provider!.BaseUrl);
+        Assert.Equal("worker-only-key", sdkFactory.Client.ResumeConfig.Provider.ApiKey);
         Assert.Equal(
             "resume instructions",
             sdkFactory.Client.ResumeConfig.SystemMessage?.Content);
@@ -696,15 +820,19 @@ public sealed class RemoteCopilotLifecycleTests
     {
         const string resolverSecret =
             @"C:\private\provider.json https://private.example token=super-secret";
-        var resolver = new RecordingProviderResolver(
+        var resolver = new RecordingProviderCatalog(
             new InvalidOperationException(resolverSecret));
+        var broker = new StoredSecretAccessTestBroker("unused");
         var sdkFactory = new ExecutorRoutingTestHarness.RecordingClientFactory();
         var logs = new LifecycleLoggerFactory();
         var listeners = new TransportRegistry();
         listeners.Register(new CopilotClientTransportListener(new AgentServices
         {
             CopilotClientFactory = sdkFactory,
-            RemoteCopilotProviderResolver = resolver,
+            RemoteCopilotProviderCatalog = resolver,
+            AccessBroker = broker,
+            AccessRequestor = broker.Requestor,
+            AccessLineage = broker.Lineage,
             LoggerFactory = logs,
         }));
         await using var transport = new LocalTransport(listeners);
@@ -786,23 +914,26 @@ public sealed class RemoteCopilotLifecycleTests
     {
         const string secret =
             @"C:\private\provider.json https://private.example bearer-secret prompt-secret";
-        var provider = new ProviderConfig
+        var provider = new RemoteCopilotProviderMetadata
         {
             Type = "openai",
             BaseUrl = "http://worker-only.invalid",
-            ApiKey = "worker-only-key",
-            ModelId = "gpt-test",
+            EnvironmentKeyName = "WORKER_KEY",
         };
-        var resolver = new SequencedProviderResolver(
+        var resolver = new SequencedProviderCatalog(
             new InvalidOperationException(secret),
             provider);
+        var broker = new StoredSecretAccessTestBroker("worker-only-key");
         var sdkFactory = new ExecutorRoutingTestHarness.RecordingClientFactory();
         var logs = new LifecycleLoggerFactory();
         var listeners = new TransportRegistry();
         listeners.Register(new CopilotClientTransportListener(new AgentServices
         {
             CopilotClientFactory = sdkFactory,
-            RemoteCopilotProviderResolver = resolver,
+            RemoteCopilotProviderCatalog = resolver,
+            AccessBroker = broker,
+            AccessRequestor = broker.Requestor,
+            AccessLineage = broker.Lineage,
             LoggerFactory = logs,
         }));
         await using var transport = new LocalTransport(listeners);
@@ -839,8 +970,8 @@ public sealed class RemoteCopilotLifecycleTests
         }
         AssertOrdered("caller", "open-start", "open-complete", "create-write-start",
             "create-written", "ack-received");
-        AssertOrdered("worker", "request-received", "listener-entered", "cli-start-started",
-            "cli-start-succeeded", "create-received", "sdk-create-started", "sdk-created",
+        AssertOrdered("worker", "request-received", "listener-entered", "create-received", "cli-start-started",
+            "cli-start-succeeded", "sdk-create-started", "sdk-created",
             "ack-write-started", "ack-written");
         Assert.Contains(snapshot, entry => entry.CorrelationId == attempts[0]
             && entry.Role == "caller" && entry.Stage == "open-start");
@@ -868,17 +999,20 @@ public sealed class RemoteCopilotLifecycleTests
             if (!releaseWorkerLog.Wait(TimeSpan.FromSeconds(30)))
                 throw new TimeoutException("Worker acknowledgement logger was not released.");
         });
+        var broker = new StoredSecretAccessTestBroker(secret);
         var listeners = new TransportRegistry();
         listeners.Register(new CopilotClientTransportListener(new AgentServices
         {
             CopilotClientFactory = new ExecutorRoutingTestHarness.RecordingClientFactory(),
-            RemoteCopilotProviderResolver = new StaticProviderResolver(new ProviderConfig
+            RemoteCopilotProviderCatalog = new StaticProviderCatalog(new RemoteCopilotProviderMetadata
             {
                 Type = "openai",
                 BaseUrl = "http://worker-only.invalid",
-                ApiKey = secret,
-                ModelId = "gpt-test",
+                EnvironmentKeyName = "WORKER_KEY",
             }),
+            AccessBroker = broker,
+            AccessRequestor = broker.Requestor,
+            AccessLineage = broker.Lineage,
             LoggerFactory = logs,
         }));
         await using var transport = new LocalTransport(listeners);
@@ -911,6 +1045,51 @@ public sealed class RemoteCopilotLifecycleTests
         Assert.Contains(snapshot, entry => entry.CorrelationId == id
             && entry.Role == "caller" && entry.Stage == "ack-received");
         AssertSanitized(logs, secret, "worker-only.invalid");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoteSplitSession_AcknowledgementReceivedBeforeCallerWriteLog_IsAccepted(bool resume)
+    {
+        var enteredCallerLog = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseCallerLog = new ManualResetEventSlim();
+        using var caller = new LifecycleLoggerFactory(entry =>
+        {
+            if (entry.Role != "caller" || entry.Stage != "create-written")
+                return;
+            enteredCallerLog.TrySetResult();
+            if (!releaseCallerLog.Wait(TimeSpan.FromSeconds(30)))
+                throw new TimeoutException("Caller frame writer logger was not released.");
+        });
+        using var worker = new LifecycleLoggerFactory();
+        var listeners = new TransportRegistry();
+        listeners.Register(new CopilotClientTransportListener(new AgentServices
+        {
+            CopilotClientFactory = new ToolCapturingClientFactory(),
+            LoggerFactory = worker,
+        }));
+        await using var transport = new LocalTransport(listeners);
+        await using var client = new CopilotClientOverTransport(transport, loggerFactory: caller);
+        var creating = Task.Run(async () => resume
+            ? await client.ResumeSessionAsync("safe-session", new ResumeSessionConfig { Model = "safe-model" }, TestToken())
+            : await client.CreateSessionAsync(new SessionConfig { Model = "safe-model" }, TestToken()));
+        try
+        {
+            await enteredCallerLog.Task.WaitAsync(TestToken());
+            var correlation = Assert.Single(caller.Entries, entry => entry.Stage == "open-start").CorrelationId!;
+            await caller.WaitForAsync(correlation, "ack-received").WaitAsync(TestToken());
+            Assert.DoesNotContain(caller.Entries, entry => entry.Stage == "create-written");
+            Assert.False(creating.IsCompleted);
+        }
+        finally
+        {
+            releaseCallerLog.Set();
+        }
+
+        await using var session = await creating.WaitAsync(TestToken());
+        await AssertStartupLifecycleOrderAsync(caller, worker);
+        Assert.True(caller.IndexOf("ack-received") < caller.IndexOf("create-written"));
     }
 
     [Fact]
@@ -1112,6 +1291,7 @@ public sealed class RemoteCopilotLifecycleTests
         {
             AdditionalProperties = additionalProperties,
         };
+        await using var callerCredential = AgentAccessTestBroker.CreateLease("caller-key");
         await using var client = new CopilotSdkChatClient(
             "gpt-test",
             "remote BYOK",
@@ -1121,7 +1301,7 @@ public sealed class RemoteCopilotLifecycleTests
             {
                 Provider = "openai",
                 BaseUrl = "http://caller-only.invalid",
-                ApiKey = "caller-key",
+                ApiKeyLease = callerCredential,
             },
             modelOptions: options);
         var registry = new NeverConnectingRegistry();
@@ -1148,7 +1328,7 @@ public sealed class RemoteCopilotLifecycleTests
     }
 
     [Fact]
-    public async Task EnvironmentRemoteCopilotProviderResolver_ValidWorkerLocalReference_ResolvesAllowlistedFields()
+    public async Task EnvironmentRemoteCopilotProviderCatalog_ValidWorkerLocalReference_ReadsOnlyMetadata()
     {
         var variables = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -1159,22 +1339,27 @@ public sealed class RemoteCopilotLifecycleTests
             ["PHANTOM_COPILOT_PROVIDER_WORKER_BYOK_WIRE_MODEL"] = "wire-model",
             ["PHANTOM_COPILOT_PROVIDER_WORKER_BYOK_HEADERS"] = "must-not-be-read",
         };
-        var resolver = new EnvironmentRemoteCopilotProviderResolver(
-            name => variables.GetValueOrDefault(name));
+        var reads = new List<string>();
+        var resolver = new EnvironmentRemoteCopilotProviderCatalog(name =>
+        {
+            reads.Add(name);
+            Assert.DoesNotContain("API_KEY", name, StringComparison.Ordinal);
+            return variables.GetValueOrDefault(name);
+        });
 
-        var provider = await resolver.ResolveAsync(
+        var provider = await resolver.GetMetadataAsync(
             "worker-byok",
-            "gpt-test",
             TestToken());
 
         Assert.NotNull(provider);
         Assert.Equal("openai", provider!.Type);
         Assert.Equal("http://127.0.0.1:4242/", provider.BaseUrl);
-        Assert.Equal("worker-secret", provider.ApiKey);
+        Assert.Equal("PHANTOM_COPILOT_PROVIDER_WORKER_BYOK_API_KEY", provider.EnvironmentKeyName);
         Assert.Equal("responses", provider.WireApi);
         Assert.Equal("wire-model", provider.WireModel);
-        Assert.Equal("gpt-test", provider.ModelId);
-        Assert.Null(provider.Headers);
+        Assert.Equal(4, reads.Count);
+        Assert.DoesNotContain("worker-secret", provider.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(provider.BaseUrl, provider.ToString(), StringComparison.Ordinal);
     }
 
     [Theory]
@@ -1183,7 +1368,7 @@ public sealed class RemoteCopilotLifecycleTests
     [InlineData("openai", null)]
     [InlineData("openai", "file:///private/provider")]
     [InlineData("openai", "not-an-endpoint")]
-    public async Task EnvironmentRemoteCopilotProviderResolver_InvalidWorkerConfiguration_FailsClosed(
+    public async Task EnvironmentRemoteCopilotProviderCatalog_InvalidWorkerConfiguration_FailsClosed(
         string? providerType,
         string? baseUrl)
     {
@@ -1192,23 +1377,22 @@ public sealed class RemoteCopilotLifecycleTests
             ["PHANTOM_COPILOT_PROVIDER_WORKER_TYPE"] = providerType,
             ["PHANTOM_COPILOT_PROVIDER_WORKER_BASE_URL"] = baseUrl,
         };
-        var resolver = new EnvironmentRemoteCopilotProviderResolver(
+        var resolver = new EnvironmentRemoteCopilotProviderCatalog(
             name => variables.GetValueOrDefault(name));
 
-        var provider = await resolver.ResolveAsync("worker", "gpt-test", TestToken());
+        var provider = await resolver.GetMetadataAsync("worker", TestToken());
 
         Assert.Null(provider);
     }
 
     [Fact]
-    public async Task EnvironmentRemoteCopilotProviderResolver_InvalidReferenceFailsBeforeEnvironmentRead()
+    public async Task EnvironmentRemoteCopilotProviderCatalog_InvalidReferenceFailsBeforeEnvironmentRead()
     {
-        var resolver = new EnvironmentRemoteCopilotProviderResolver(
+        var resolver = new EnvironmentRemoteCopilotProviderCatalog(
             _ => throw new InvalidOperationException("Environment must not be read."));
 
-        var provider = await resolver.ResolveAsync(
+        var provider = await resolver.GetMetadataAsync(
             "../private",
-            "gpt-test",
             TestToken());
 
         Assert.Null(provider);
@@ -1336,6 +1520,22 @@ public sealed class RemoteCopilotLifecycleTests
     private static CancellationToken TestToken()
         => new CancellationTokenSource(TimeSpan.FromSeconds(10)).Token;
 
+    private static async Task AssertStartupLifecycleOrderAsync(
+        LifecycleLoggerFactory caller,
+        LifecycleLoggerFactory worker)
+    {
+        var correlation = Assert.Single(caller.Entries, entry => entry.Stage == "open-start").CorrelationId!;
+        await Task.WhenAll(
+            caller.WaitForAsync(correlation, "create-written"),
+            caller.WaitForAsync(correlation, "ack-received"),
+            worker.WaitForAsync(correlation, "ack-written")).WaitAsync(TestToken());
+        AssertLifecycleOrder(caller, "open-start", "open-complete", "create-write-start", "create-written");
+        AssertLifecycleOrder(caller, "create-write-start", "ack-received");
+        AssertLifecycleOrder(worker, "request-received", "listener-entered", "cli-start-started",
+            "cli-start-succeeded", "create-received", "sdk-create-started", "sdk-created",
+            "ack-write-started", "ack-written");
+    }
+
     private static void AssertLifecycleOrder(
         LifecycleLoggerFactory logs,
         params string[] stages)
@@ -1394,55 +1594,49 @@ public sealed class RemoteCopilotLifecycleTests
         }
     }
 
-    private sealed class RecordingProviderResolver : IRemoteCopilotProviderResolver
+    private sealed class RecordingProviderCatalog : IRemoteCopilotProviderCatalog
     {
-        private readonly ProviderConfig? provider;
+        private readonly RemoteCopilotProviderMetadata? provider;
         private readonly Exception? exception;
 
-        public RecordingProviderResolver(ProviderConfig provider) => this.provider = provider;
+        public RecordingProviderCatalog(RemoteCopilotProviderMetadata provider) => this.provider = provider;
 
-        public RecordingProviderResolver(Exception exception) => this.exception = exception;
+        public RecordingProviderCatalog(Exception exception) => this.exception = exception;
 
         public string? Reference { get; private set; }
 
-        public string? ModelId { get; private set; }
-
-        public Task<ProviderConfig?> ResolveAsync(
+        public Task<RemoteCopilotProviderMetadata?> GetMetadataAsync(
             string providerReference,
-            string modelId,
             CancellationToken cancellationToken)
         {
             this.Reference = providerReference;
-            this.ModelId = modelId;
             return this.exception is null
                 ? Task.FromResult(this.provider)
-                : Task.FromException<ProviderConfig?>(this.exception);
+                : Task.FromException<RemoteCopilotProviderMetadata?>(this.exception);
         }
     }
 
-    private sealed class StaticProviderResolver(ProviderConfig provider)
-        : IRemoteCopilotProviderResolver
+    private sealed class StaticProviderCatalog(RemoteCopilotProviderMetadata provider)
+        : IRemoteCopilotProviderCatalog
     {
-        public Task<ProviderConfig?> ResolveAsync(
+        public Task<RemoteCopilotProviderMetadata?> GetMetadataAsync(
             string providerReference,
-            string modelId,
             CancellationToken cancellationToken)
-            => Task.FromResult<ProviderConfig?>(provider);
+            => Task.FromResult<RemoteCopilotProviderMetadata?>(provider);
     }
 
-    private sealed class SequencedProviderResolver(
+    private sealed class SequencedProviderCatalog(
         Exception firstFailure,
-        ProviderConfig provider) : IRemoteCopilotProviderResolver
+        RemoteCopilotProviderMetadata provider) : IRemoteCopilotProviderCatalog
     {
         private int attempt;
 
-        public Task<ProviderConfig?> ResolveAsync(
+        public Task<RemoteCopilotProviderMetadata?> GetMetadataAsync(
             string providerReference,
-            string modelId,
             CancellationToken cancellationToken)
             => Interlocked.Increment(ref this.attempt) == 1
-                ? Task.FromException<ProviderConfig?>(firstFailure)
-                : Task.FromResult<ProviderConfig?>(provider);
+                ? Task.FromException<RemoteCopilotProviderMetadata?>(firstFailure)
+                : Task.FromResult<RemoteCopilotProviderMetadata?>(provider);
     }
 
     private sealed class ToolCapturingClientFactory : Phantom.Workspaces.Llm.Copilot.ICopilotClientFactory
@@ -1701,7 +1895,11 @@ public sealed class RemoteCopilotLifecycleTests
 
         public Channel<JsonElement> Inbound => this.inbound;
 
-        public ChannelWriter<JsonElement> Writer => this.outbound.Writer;
+        public Func<JsonElement, Task>? AfterWrite { get; set; }
+
+        public ChannelWriter<JsonElement> Writer => this.AfterWrite is { } afterWrite
+            ? new ObservedWriter(this.outbound.Writer, afterWrite)
+            : this.outbound.Writer;
 
         public ChannelReader<JsonElement> Reader => this.inbound.Reader;
 
@@ -1710,6 +1908,20 @@ public sealed class RemoteCopilotLifecycleTests
             this.outbound.Writer.TryComplete();
             this.inbound.Writer.TryComplete();
             return ValueTask.CompletedTask;
+        }
+
+        private sealed class ObservedWriter(ChannelWriter<JsonElement> writer, Func<JsonElement, Task> afterWrite)
+            : ChannelWriter<JsonElement>
+        {
+            public override async ValueTask WriteAsync(JsonElement item, CancellationToken cancellationToken = default)
+            {
+                await writer.WriteAsync(item, cancellationToken);
+                await afterWrite(item);
+            }
+
+            public override bool TryWrite(JsonElement item) => writer.TryWrite(item);
+            public override ValueTask<bool> WaitToWriteAsync(CancellationToken cancellationToken = default) =>
+                writer.WaitToWriteAsync(cancellationToken);
         }
     }
 

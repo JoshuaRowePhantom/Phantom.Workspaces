@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory)]
     [string] $ProjectDirectory,
     [Parameter(Mandatory)]
-    [string] $BaseIntermediateOutputPath
+    [string] $BaseIntermediateOutputPath,
+    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY
 )
 
 $ErrorActionPreference = 'Stop'
@@ -160,6 +161,7 @@ function Test-CompletedCache {
             'prepared/phantom-copilot-wrapper.exe'
             'prepared/phantom-copilot-wrapper.dll'
             'prepared/plm.exe'
+            'prepared/runtime.node'
         )
         $artifacts = @($manifest.Artifacts)
         if ($artifacts.Count -ne $expectedArtifacts.Count -or
@@ -172,6 +174,7 @@ function Test-CompletedCache {
 
         foreach ($artifact in $artifacts)
         {
+            Write-Verbose "Prerequisite artifact: $($artifact.RelativePath)"
             if ($artifact.Sha256 -notmatch '^[0-9a-f]{64}$' -or
                 [IO.Path]::IsPathRooted($artifact.RelativePath) -or
                 $artifact.RelativePath -match '(^|[\\/])\.\.([\\/]|$)')
@@ -208,23 +211,27 @@ function Test-CompletedCache {
     }
 }
 
+Write-Verbose 'Prerequisite stage: toolchain rustc'
 $rustcIdentity = (& rustc -vV 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0)
 {
     throw "rustc -vV failed while identifying the MXC prerequisite toolchain."
 }
 
+Write-Verbose 'Prerequisite stage: toolchain cargo'
 $cargoIdentity = (& cargo --version 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0)
 {
     throw "cargo --version failed while identifying the MXC prerequisite toolchain."
 }
 
+Write-Verbose 'Prerequisite stage: toolchain dotnet SDK'
 $dotnetSdkIdentity = (& dotnet --version 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0)
 {
     throw "dotnet --version failed while identifying the wrapper prerequisite toolchain."
 }
+Write-Verbose 'Prerequisite stage: toolchain MSBuild'
 $msbuildIdentity = (& dotnet msbuild -version -nologo 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0)
 {
@@ -244,6 +251,7 @@ if ($copilotSdkPackageNodes.Count -ne 1)
 }
 $copilotSdkPackageVersion = [string] $copilotSdkPackageNodes[0].Version
 
+Write-Verbose 'Prerequisite stage: SDK package provenance'
 $globalPackagesOutput = (& dotnet nuget locals global-packages --list 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or
     $globalPackagesOutput -notmatch '(?m)^global-packages:\s*(?<path>.+?)\s*$')
@@ -296,6 +304,7 @@ else
     $env:COPILOT_CLI_DOWNLOAD_BASE_URL.TrimEnd('/')
 }
 
+Write-Verbose 'Prerequisite stage: source enumeration'
 $trackedFiles = @(
     & git -C $RepositoryRoot ls-files --recurse-submodules
 )
@@ -318,6 +327,7 @@ $sourceFiles = @(
     [IO.Path]::GetRelativePath($RepositoryRoot, $PSCommandPath)
 ) | Sort-Object -Unique
 
+Write-Verbose "Prerequisite stage: source fingerprint ($($sourceFiles.Count) files)"
 $hasher = [Security.Cryptography.IncrementalHash]::CreateHash(
     [Security.Cryptography.HashAlgorithmName]::SHA256)
 try
@@ -361,6 +371,7 @@ finally
     $hasher.Dispose()
 }
 
+Write-Verbose 'Prerequisite stage: root lease'
 $rootLease = Open-PrerequisiteRootLease $ProjectDirectory $CacheRoot -Shared
 $rootIdentity = [Convert]::ToHexString(
     [Security.Cryptography.SHA256]::HashData(
@@ -371,10 +382,14 @@ $mutex = [System.Threading.Mutex]::new(
 $ownsMutex = $false
 $stagingDirectory = $null
 $productionIntermediateDirectory = $null
+$workingStorage = $null
+$workingParent = $null
+$preparationFailure = $null
 try
 {
     try
     {
+        Write-Verbose 'Prerequisite stage: cache mutex'
         $ownsMutex = $mutex.WaitOne()
     }
     catch [Threading.AbandonedMutexException]
@@ -382,6 +397,7 @@ try
         $ownsMutex = $true
     }
 
+    Write-Verbose 'Prerequisite stage: completed-cache validation'
     $cacheDirectory = $null
     if (Test-Path -LiteralPath $CacheRoot)
     {
@@ -407,19 +423,36 @@ try
 
     if ($null -eq $cacheDirectory)
     {
+        if ([string]::IsNullOrWhiteSpace($HostBinaryLocation) -or
+            -not [IO.File]::Exists($HostBinaryLocation))
+        {
+            throw 'The actual test target binary must exist before cold prerequisite preparation.'
+        }
         New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
-        Get-ChildItem `
-                -LiteralPath $CacheRoot `
-                -Directory `
-                -Filter "$($sourceFingerprint.Substring(0, 16)).staging-*" |
-            Remove-Item -Recurse -Force
-
+        # A nested preparation borrows its caller's issued namespace, not a new
+        # namespace attributed to the synthetic project that was just built.
+        $storageBinary = if ($env:PHANTOM_TEST_STORAGE_SCOPE) {
+            $env:PHANTOM_TEST_STORAGE_BINARY
+        } else { $HostBinaryLocation }
+        $broker = & (Join-Path $PSScriptRoot 'Import-TestStorageBroker.ps1') `
+            -RepositoryRoot $RepositoryRoot -HostBinaryLocation $storageBinary
+        if ($env:PHANTOM_TEST_STORAGE_SCOPE)
+        {
+            $workingParent = [Phantom.Workspaces.Testing.Storage.TestStorageBroker]::BorrowIssuedScope()
+            $workingStorage = $workingParent.CreateChildScopeForParentOutcome('c')
+        }
+        else { $workingStorage = $broker.CreateScope('copilot-prerequisite') }
+        # Cache publication and pointer replacement stay on the destination volume,
+        # under the existing cache mutex/lease, as durable asset transactions.
         $stagingDirectory = Join-Path `
             $CacheRoot `
-            "$($sourceFingerprint.Substring(0, 16)).staging-$PID"
-        $productionIntermediateDirectory = Join-Path `
-            $RepositoryRoot `
-            "artifacts\cw-$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+            "$($sourceFingerprint.Substring(0, 16)).staging"
+        if (Test-Path -LiteralPath $stagingDirectory)
+        {
+            Assert-PrerequisiteTreeSafe $stagingDirectory
+            Remove-Item -LiteralPath $stagingDirectory -Recurse -Force
+        }
+        $productionIntermediateDirectory = $workingStorage.CreateDirectory('build')
         $cargoTargetDirectory = Join-Path $productionIntermediateDirectory 'cargo'
         $dotnetArtifactsDirectory = Join-Path $productionIntermediateDirectory 'dotnet'
         $publishDirectory = Join-Path $productionIntermediateDirectory 'publish'
@@ -452,9 +485,21 @@ try
                 "-p:ArtifactsPath=$dotnetArtifactsDirectory"
                 "-p:CopilotWrapperPublishIntermediateRoot=$productionIntermediateDirectory\"
             )
-            $publishResult = & (Join-Path $PSScriptRoot 'Invoke-StreamingNativeProcess.ps1') `
-                -FileName dotnet -ProcessArguments $publishArguments
-            $publishLog = $publishResult.Output
+            $profile = [Environment]::GetFolderPath('UserProfile')
+            $publishEnvironment = @{
+                CARGO_TARGET_DIR = $cargoTargetDirectory
+                CARGO_HOME = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $profile '.cargo' }
+                RUSTUP_HOME = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $profile '.rustup' }
+                NUGET_PACKAGES = $globalPackagesDirectory
+            }
+            $publishResult = & (Join-Path $RepositoryRoot 'packaging\validate\Invoke-BoundedProcess.ps1') `
+                -FileName dotnet -ProcessArguments $publishArguments -StorageScope $workingStorage `
+                -EnvironmentVariables $publishEnvironment -TimeoutSeconds (
+                    (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'cold-publish-test-contract.json') -Raw |
+                        ConvertFrom-Json).PrepareSeconds)
+            $publishLog = $publishResult.StandardOutput -split '\r?\n'
+            Write-Host $publishResult.StandardOutput
+            Write-Host $publishResult.StandardError
             if ($publishResult.ExitCode -ne 0)
             {
                 throw "The real production Release publish failed with exit code $($publishResult.ExitCode)."
@@ -523,7 +568,7 @@ try
 
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-CopilotRuntimePayload.ps1') `
                 -PayloadDirectory $publishDirectory `
-                -RuntimeIdentifier $runtimeIdentifier
+                -RuntimeIdentifier $runtimeIdentifier -StorageScope $workingStorage
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-MxcRuntimePayload.ps1') `
                 -PayloadDirectory $publishDirectory `
                 -RuntimeIdentifier $runtimeIdentifier `
@@ -540,11 +585,11 @@ try
                 $releaseArchiveName
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-CopilotRuntimeZip.ps1') `
                 -ZipPath $zipPath `
-                -RuntimeIdentifier $runtimeIdentifier
+                -RuntimeIdentifier $runtimeIdentifier -ParentScope $workingStorage
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-MxcRuntimeZip.ps1') `
                 -ZipPath $zipPath `
                 -RuntimeIdentifier $runtimeIdentifier `
-                -ManagedOutputPath $dotnetArtifactsDirectory
+                -ManagedOutputPath $dotnetArtifactsDirectory -ParentScope $workingStorage
         }
         finally
         {
@@ -839,12 +884,6 @@ try
             -Value $cacheKey `
             -Encoding utf8NoBOM
 
-        Remove-Item -LiteralPath $cargoTargetDirectory -Recurse -Force
-        Remove-Item -LiteralPath $dotnetArtifactsDirectory -Recurse -Force
-        Remove-Item -LiteralPath $publishDirectory -Recurse -Force
-        Remove-Item -LiteralPath $releaseAssetsDirectory -Recurse -Force
-        Remove-Item -LiteralPath $productionIntermediateDirectory -Recurse -Force
-
         $cacheDirectory = Join-Path $CacheRoot $cacheKey.Substring(0, 16)
         if (Test-CompletedCache $cacheDirectory $CacheRoot $sourceFingerprint)
         {
@@ -859,6 +898,10 @@ try
             [IO.Directory]::Move($stagingDirectory, $cacheDirectory)
         }
         $stagingDirectory = $null
+        if (-not (Test-CompletedCache $cacheDirectory $CacheRoot $sourceFingerprint))
+        {
+            throw "The newly prepared Copilot wrapper prerequisite failed completed-cache validation."
+        }
         Write-Host "Prepared Copilot wrapper prerequisite $cacheKey."
     }
     else
@@ -868,25 +911,40 @@ try
 
     $pathOutputDirectory = Split-Path -Parent $PathOutputFile
     New-Item -ItemType Directory -Path $pathOutputDirectory -Force | Out-Null
-    $temporaryPathOutput = "$PathOutputFile.$PID.$([Guid]::NewGuid().ToString('N'))"
+    $temporaryPathOutput = "$PathOutputFile.pending"
+    Assert-PrerequisiteOwnedPath $temporaryPathOutput $ProjectDirectory | Out-Null
     Set-Content -LiteralPath $temporaryPathOutput -Value $cacheDirectory -Encoding utf8NoBOM
     [IO.File]::Move($temporaryPathOutput, $PathOutputFile, $true)
+    if ($null -ne $workingStorage) { $workingStorage.Complete() }
+}
+catch
+{
+    $preparationFailure = $_.Exception
+    if ($null -ne $workingStorage)
+    {
+        $workingStorage.Retain("Prerequisite failure preserved at $($workingStorage.Path); cache transaction $stagingDirectory; pointer $PathOutputFile.pending")
+    }
+    throw
 }
 finally
 {
-    if ($stagingDirectory -and (Test-Path -LiteralPath $stagingDirectory))
+    $retirementFailures = [Collections.Generic.List[Exception]]::new()
+    foreach ($resource in @($workingStorage, $workingParent))
     {
-        Remove-Item -LiteralPath $stagingDirectory -Recurse -Force
-    }
-    if ($productionIntermediateDirectory -and
-        (Test-Path -LiteralPath $productionIntermediateDirectory))
-    {
-        Remove-Item -LiteralPath $productionIntermediateDirectory -Recurse -Force
+        if ($null -eq $resource) { continue }
+        try { $resource.Dispose() } catch { $retirementFailures.Add($_.Exception) }
     }
     if ($ownsMutex)
     {
-        $mutex.ReleaseMutex()
+        try { $mutex.ReleaseMutex() } catch { $retirementFailures.Add($_.Exception) }
     }
-    $mutex.Dispose()
-    $rootLease.Dispose()
+    foreach ($resource in @($mutex, $rootLease))
+    {
+        try { $resource.Dispose() } catch { $retirementFailures.Add($_.Exception) }
+    }
+    if ($retirementFailures.Count)
+    {
+        if ($null -ne $preparationFailure) { $retirementFailures.Insert(0, $preparationFailure) }
+        throw [AggregateException]::new('Prerequisite preparation and/or retirement failed.', $retirementFailures)
+    }
 }

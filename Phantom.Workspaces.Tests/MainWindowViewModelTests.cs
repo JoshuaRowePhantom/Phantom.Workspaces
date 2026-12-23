@@ -159,7 +159,7 @@ public sealed class MainWindowViewModelTests
         return new MainWindowViewModel(
             source,
             new WorkspacesConfiguration { SkipStartupWorkspace = true },
-            new ProfileStore(Path.Combine(Path.GetTempPath(), "Phantom.Workspaces.Tests", Guid.NewGuid().ToString("N"), "profile.json")));
+            new ProfileStore(MainTestStorage.Path("profile", "profile.json")));
     }
 
     private static EntityBroker GetEntityBroker(MainWindowViewModel viewModel)

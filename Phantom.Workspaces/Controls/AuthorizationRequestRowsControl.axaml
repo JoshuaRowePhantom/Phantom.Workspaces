@@ -1,0 +1,60 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:Phantom.Workspaces.ViewModels"
+             xmlns:access="using:Phantom.Workspaces.Llm.Interfaces.Access"
+             xmlns:copy="using:Phantom.Workspaces.Services.Access"
+             x:Class="Phantom.Workspaces.Controls.AuthorizationRequestRowsControl"
+             x:DataType="vm:AuthorizationRequestRowsViewModel">
+    <Grid RowDefinitions="Auto,*">
+        <Grid ColumnDefinitions="2*,*,*,2*" Margin="4">
+            <TextBlock Text="Use" FontWeight="Bold" />
+            <TextBlock Grid.Column="1" Text="Approval" FontWeight="Bold" />
+            <TextBlock Grid.Column="2" Text="Source" FontWeight="Bold" />
+            <TextBlock Grid.Column="3" Text="Actions" FontWeight="Bold" />
+        </Grid>
+        <ScrollViewer x:Name="RowsScroller" Grid.Row="1" MaxHeight="360">
+            <ItemsControl ItemsSource="{Binding Rows}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:AuthorizationRequestRowViewModel">
+                        <Grid ColumnDefinitions="2*,*,*,2*" Margin="4,8">
+                            <StackPanel>
+                                <TextBlock Text="{Binding UseDisplayName}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding SafeStatus}" TextWrapping="Wrap"
+                                           AutomationProperties.LiveSetting="Polite" />
+                            </StackPanel>
+                            <ComboBox Grid.Column="1" ItemsSource="{Binding MemoryOptions}"
+                                      Tag="{x:Static vm:AuthorizationRowFocusTarget.Memory}"
+                                      SelectedItem="{Binding SelectedMemoryOption, Mode=TwoWay}"
+                                      IsEnabled="{Binding CanAct}" AutomationProperties.Name="{x:Static copy:CredentialAccessText.ApprovalScope}">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate x:DataType="access:ReleaseMemoryOptionDescriptor">
+                                        <TextBlock Text="{Binding SafeDisplayName}" />
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                            <ComboBox Grid.Column="2" ItemsSource="{Binding SourceOptions}"
+                                      Tag="{x:Static vm:AuthorizationRowFocusTarget.Source}"
+                                      SelectedItem="{Binding SelectedSourceOption, Mode=TwoWay}"
+                                      IsEnabled="{Binding CanAct}" AutomationProperties.Name="Credential source">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate x:DataType="access:CredentialSourceChoiceDescriptor">
+                                        <TextBlock Text="{Binding SafeDisplayName}" />
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                            <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="4">
+                                <Button Content="{Binding PrimaryActionLabel}" Command="{Binding ApplyCommand}"
+                                        Tag="{x:Static vm:AuthorizationRowFocusTarget.PrimaryAction}"
+                                        AutomationProperties.Name="{Binding PrimaryActionLabel}" />
+                                <Button Content="Deny" Command="{Binding DenyCommand}"
+                                        Tag="{x:Static vm:AuthorizationRowFocusTarget.Deny}" />
+                                <Button Content="Cancel" Command="{Binding CancelCommand}"
+                                        Tag="{x:Static vm:AuthorizationRowFocusTarget.Cancel}" />
+                            </StackPanel>
+                        </Grid>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

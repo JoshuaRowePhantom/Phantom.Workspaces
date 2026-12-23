@@ -29,6 +29,13 @@ public static class AgentPersistenceEndpointRouteBuilderExtensions
     {
         ArgumentNullException.ThrowIfNull(endpointRouteBuilder);
 
+        endpointRouteBuilder.MapGet("/agent/persistence/display/capabilities",
+            (Func<HttpContext, Task<IResult>>)(async context =>
+                Results.Json(context.RequestServices.GetService(typeof(IAgentPersistenceStore))
+                    is IAgentDisplayHistoryWriter writer &&
+                        await writer.SupportsDisplayHistoryWritesAsync(context.RequestAborted).ConfigureAwait(false),
+                    SerializerOptions)));
+
         endpointRouteBuilder.MapPost("/agent/persistence/store", async (HttpContext httpContext) =>
         {
             var cancellationToken = httpContext.RequestAborted;
@@ -59,6 +66,17 @@ public static class AgentPersistenceEndpointRouteBuilderExtensions
             }
 
             var domainAgent = FromDto(request.Agent);
+            if (request.IncludeDisplayCommit)
+            {
+                if (store is not IAgentDisplayHistoryWriter writer)
+                    return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                var commit = await writer.StoreDisplayHistoryAsync(new()
+                {
+                    Agent = domainAgent,
+                    NewMessages = request.NewMessages,
+                }, cancellationToken).ConfigureAwait(false);
+                return Results.Json(commit, SerializerOptions);
+            }
             await store.StoreAsync(
                 new StoreRequestAgent
                 {
@@ -189,7 +207,48 @@ public static class AgentPersistenceEndpointRouteBuilderExtensions
                 SerializerOptions);
         });
 
+        endpointRouteBuilder.MapPost("/agent/persistence/display/open", (Func<HttpContext, Task<IResult>>)(context =>
+            HandleDisplayRequestAsync<ReadMessagesRequest, AgentDisplayHistorySnapshot>(
+                context, static (store, request, token) => store.OpenDisplayHistoryAsync(request, token))));
+        endpointRouteBuilder.MapPost("/agent/persistence/display/page", (Func<HttpContext, Task<IResult>>)(context =>
+            HandleDisplayRequestAsync<ReadAgentDisplayHistoryRequest, AgentDisplayHistoryPage>(
+                context, static (store, request, token) => store.ReadDisplayHistoryAsync(request, token))));
+        endpointRouteBuilder.MapPost("/agent/persistence/display/tool", (Func<HttpContext, Task<IResult>>)(context =>
+            HandleDisplayRequestAsync<ReadAgentDisplayToolPayloadRequest, AIContent>(
+                context, static (store, request, token) => store.ReadDisplayToolPayloadAsync(request, token))));
+        endpointRouteBuilder.MapPost("/agent/persistence/display/release", (Func<HttpContext, Task<IResult>>)(context =>
+            HandleDisplayRequestAsync<AgentDisplayHistorySnapshot, bool>(
+                context, static async (store, snapshot, token) =>
+                {
+                    await store.ReleaseDisplayHistoryAsync(snapshot, token).ConfigureAwait(false);
+                    return true;
+                })));
         return endpointRouteBuilder;
+    }
+
+    private static async Task<IResult> HandleDisplayRequestAsync<TRequest, TResponse>(
+        HttpContext context,
+        Func<IAgentDisplayHistoryStore, TRequest, CancellationToken, ValueTask<TResponse>> execute)
+    {
+        if (context.RequestServices.GetService(typeof(IAgentPersistenceStore)) is not IAgentDisplayHistoryStore store)
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        TRequest? request;
+        try
+        {
+            request = await JsonSerializer.DeserializeAsync<TRequest>(
+                context.Request.Body, SerializerOptions, context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (JsonException) { return Results.BadRequest("Malformed display history request."); }
+        if (request is null) return Results.BadRequest("Empty display history request.");
+        if (request is ReadAgentDisplayHistoryRequest { MaximumMessages: <= 0 } or
+            ReadAgentDisplayHistoryRequest { MaximumBytes: <= 0 })
+            return Results.BadRequest("Display page limits must be positive.");
+        try
+        {
+            var response = await execute(store, request, context.RequestAborted).ConfigureAwait(false);
+            return Results.Json(response, SerializerOptions);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound("Display snapshot or payload is unavailable."); }
     }
 
     private static PersistedAgentDto ToDto(PersistedAgent agent) => new()
@@ -199,6 +258,7 @@ public static class AgentPersistenceEndpointRouteBuilderExtensions
         AgentDefinitionJson = agent.AgentDefinitionJson.ToJsonElement(),
         CopilotSdkSessionId = agent.CopilotSdkSessionId,
         LastUpdatedUtc = agent.LastUpdatedUtc,
+        SubAgentLifecycleState = agent.SubAgentLifecycleState,
     };
 
     private static PersistedAgent FromDto(PersistedAgentDto dto) => new()
@@ -208,5 +268,6 @@ public static class AgentPersistenceEndpointRouteBuilderExtensions
         AgentDefinitionJson = dto.AgentDefinitionJson.ToBsonDocument(),
         CopilotSdkSessionId = dto.CopilotSdkSessionId,
         LastUpdatedUtc = dto.LastUpdatedUtc,
+        SubAgentLifecycleState = dto.SubAgentLifecycleState,
     };
 }

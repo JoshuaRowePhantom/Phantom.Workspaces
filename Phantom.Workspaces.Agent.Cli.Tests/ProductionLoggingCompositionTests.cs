@@ -9,6 +9,7 @@ using Phantom.Workspaces.Services.Logging;
 using Phantom.Workspaces.Transport.ReverseHttp;
 using Phantom.Workspaces.Web.Server;
 using Microsoft.AspNetCore.Builder;
+using Phantom.Workspaces.Testing;
 
 namespace Phantom.Workspaces.Agent.Cli.Tests;
 
@@ -17,7 +18,7 @@ public sealed class ProductionLoggingCompositionTests
     [Fact]
     public async Task ProductionLoggingComposition_WebServerAndCliEnabled_RouteEventsToFile()
     {
-        var root = Path.Combine(AppContext.BaseDirectory, "production-logging-tests", Guid.NewGuid().ToString("N"));
+        var root = Path.Combine(TempDirectory.ForTest("host-logs").Path, "subject");
         var webDirectory = Path.Combine(root, "web");
         var cliDirectory = Path.Combine(root, "cli");
         try
@@ -64,7 +65,7 @@ public sealed class ProductionLoggingCompositionTests
         finally
         {
             if (Directory.Exists(root))
-                Directory.Delete(root, recursive: true);
+                TempDirectory.RequestCleanup(root);
         }
     }
 
@@ -89,7 +90,7 @@ public sealed class ProductionLoggingCompositionTests
     [Fact]
     public async Task ProductionLoggingComposition_CliWithoutLogFlags_StillWritesAgentLifecycleToFile()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "cli-logging-tests", Guid.NewGuid().ToString("N"));
+        var directory = Path.Combine(TempDirectory.ForTest("cli-logs").Path, "subject");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -122,7 +123,7 @@ public sealed class ProductionLoggingCompositionTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                TempDirectory.RequestCleanup(directory);
         }
     }
 }

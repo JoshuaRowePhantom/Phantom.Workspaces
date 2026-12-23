@@ -9,10 +9,6 @@ public sealed class MongoDbConnectionBroker
 {
     private const int DefaultMongoPort = 27017;
 
-    // Atlas Local initialises its single-node replica set as "rs0"; used only when reconciling a
-    // set that was never configured (existing data reuses its own persisted set name).
-    private const string DefaultReplicaSetName = "rs0";
-
     private readonly ContainerEngine _containerEngine;
 
     internal ContainerEngine ContainerEngine => _containerEngine;
@@ -161,8 +157,14 @@ public sealed class MongoDbConnectionBroker
 
         var connectionString = $"mongodb://localhost:{resolvedConnectionDefinition.HostPort ?? DefaultMongoPort}/?directConnection=true";
         var client = CreateClient(connectionString);
-        await VerifyConnectionAsync(client, cancellationToken).ConfigureAwait(false);
-        return client;
+        var verified = false;
+        try
+        {
+            await VerifyConnectionAsync(client, cancellationToken).ConfigureAwait(false);
+            verified = true;
+            return client;
+        }
+        finally { if (!verified) client.Dispose(); }
     }
 
     private async ValueTask<IMongoClient> ConnectExternalAsync(
@@ -170,8 +172,14 @@ public sealed class MongoDbConnectionBroker
         CancellationToken cancellationToken)
     {
         var client = CreateClient(connectionDefinition.ConnectionString);
-        await VerifyConnectionAsync(client, cancellationToken).ConfigureAwait(false);
-        return client;
+        var verified = false;
+        try
+        {
+            await VerifyConnectionAsync(client, cancellationToken).ConfigureAwait(false);
+            verified = true;
+            return client;
+        }
+        finally { if (!verified) client.Dispose(); }
     }
 
     private IMongoClient CreateClient(
@@ -240,7 +248,8 @@ public sealed class MongoDbConnectionBroker
         CancellationToken cancellationToken)
     {
         var connectionString = $"mongodb://localhost:{connectionDefinition.HostPort ?? DefaultMongoPort}/?directConnection=true";
-        var adminDatabase = CreateClient(connectionString).GetDatabase("admin");
+        using var adminClient = CreateClient(connectionString);
+        var adminDatabase = adminClient.GetDatabase("admin");
 
         // Wait until the node accepts admin commands, giving a healthy set a brief chance to elect a
         // primary on its own. If it never becomes reachable there is nothing to reconcile here —
@@ -353,11 +362,18 @@ public sealed class MongoDbConnectionBroker
     /// Forces the single-node replica set onto the stable host so an election can succeed even when
     /// the persisted config named a stale hostname; initiates the set when it was never configured.
     /// </summary>
-    private static async ValueTask ForceReconfigureSingleNodeReplicaSetAsync(
+    internal static async ValueTask ForceReconfigureSingleNodeReplicaSetAsync(
         IMongoDatabase adminDatabase,
         CancellationToken cancellationToken)
     {
         var stableHost = $"{MongoDbContainerDefinitionGenerator.ReplicaSetHostname}:{DefaultMongoPort}";
+        var options = await adminDatabase.RunCommandAsync<BsonDocument>(
+            new BsonDocument("getCmdLineOpts", 1), cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (!options.TryGetValue("parsed", out var parsed) || !parsed.IsBsonDocument ||
+            !parsed.AsBsonDocument.TryGetValue("replication", out var replication) || !replication.IsBsonDocument ||
+            !replication.AsBsonDocument.TryGetValue("replSet", out var configuredName) ||
+            !configuredName.IsString || string.IsNullOrWhiteSpace(configuredName.AsString))
+            throw new InvalidOperationException("The running MongoDB node does not declare a replica-set name; no identity was modified.");
 
         BsonDocument currentConfig;
         try
@@ -365,33 +381,59 @@ public sealed class MongoDbConnectionBroker
             var configResponse = await adminDatabase
                 .RunCommandAsync<BsonDocument>(new BsonDocument("replSetGetConfig", 1), cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            currentConfig = configResponse["config"].AsBsonDocument;
+            currentConfig = configResponse["config"].DeepClone().AsBsonDocument;
         }
         catch (MongoCommandException ex) when (IsReplicaSetUninitialized(ex))
         {
-            // The replica set was never initialised (fresh /data/db): initiate a single-node set on
-            // the stable host.
+            // MongoDB can accept hello before its persisted config has finished loading.
+            // AlreadyInitialized is that explicit state transition, not permission to reset identity.
             var initialConfig = new BsonDocument
             {
-                { "_id", DefaultReplicaSetName },
+                { "_id", configuredName },
                 {
                     "members",
                     new BsonArray { new BsonDocument { { "_id", 0 }, { "host", stableHost } } }
                 },
             };
 
-            await adminDatabase
-                .RunCommandAsync<BsonDocument>(new BsonDocument { { "replSetInitiate", initialConfig } }, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-            return;
+            try
+            {
+                await adminDatabase.RunCommandAsync<BsonDocument>(
+                    new BsonDocument("replSetInitiate", initialConfig), cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (Exception initialization) when (initialization is MongoConnectionException ||
+                initialization is MongoCommandException initialized && (initialized.Code == 23 ||
+                    string.Equals(initialized.CodeName, "AlreadyInitialized", StringComparison.Ordinal)))
+            {
+                // Loading a persisted config can close the initiating connection before its
+                // AlreadyInitialized acknowledgement arrives. Read identity once; never repeat initiation.
+                try
+                {
+                    var loaded = await adminDatabase.RunCommandAsync<BsonDocument>(
+                        new BsonDocument("replSetGetConfig", 1), cancellationToken: cancellationToken).ConfigureAwait(false);
+                    currentConfig = loaded["config"].DeepClone().AsBsonDocument;
+                }
+                catch (Exception readback)
+                {
+                    throw new AggregateException("MongoDB initialization outcome could not be reconciled; no initialization was repeated.",
+                        initialization, readback);
+                }
+            }
         }
+
+        if (currentConfig["_id"] != configuredName)
+            throw new InvalidOperationException(
+                $"Persisted MongoDB replica-set name '{currentConfig["_id"]}' differs from configured '{configuredName}'. " +
+                "Restore the original mongod replica-set configuration; no identity or data was reset.");
+        if (!currentConfig.TryGetValue("members", out var members) || !members.IsBsonArray ||
+            members.AsBsonArray.Count != 1 || !members[0].IsBsonDocument)
+            throw new InvalidOperationException("Only a single-node MongoDB replica set can be reconciled; no configuration was modified.");
 
         // Repoint the single member at the stable host and bump the version, then force the reconfig
         // so the node accepts it without a current primary.
-        currentConfig["members"] = new BsonArray
-        {
-            new BsonDocument { { "_id", 0 }, { "host", stableHost } },
-        };
+        currentConfig["members"][0]["host"] = stableHost;
         currentConfig["version"] = currentConfig.TryGetValue("version", out var version) && version.IsInt32
             ? version.AsInt32 + 1
             : 1;

@@ -270,7 +270,6 @@ public sealed class CopilotLaunchPolicyEnvelopeTests
         {
             if (Directory.Exists(stagedJunction))
                 Directory.Delete(stagedJunction);
-            Directory.Delete(target.FullName, recursive: true);
         }
     }
 
@@ -424,7 +423,6 @@ public sealed class CopilotLaunchPolicyEnvelopeTests
         finally
         {
             Directory.Delete(link);
-            Directory.Delete(target.FullName, recursive: true);
         }
     }
 
@@ -454,7 +452,6 @@ public sealed class CopilotLaunchPolicyEnvelopeTests
         finally
         {
             Directory.Delete(link);
-            Directory.Delete(target.FullName, recursive: true);
         }
     }
 
@@ -617,20 +614,16 @@ public sealed class CopilotLaunchPolicyEnvelopeTests
 
     private sealed class TestDirectory : IDisposable
     {
+        private readonly Phantom.Workspaces.Testing.TempDirectory directory =
+            Phantom.Workspaces.Testing.TempDirectory.ForTest("policy");
+
         public TestDirectory()
         {
-            Path = System.IO.Path.Combine(
-                Environment.CurrentDirectory,
-                "TestResults",
-                $"copilot-policy-{Guid.NewGuid():N}");
+            Path = System.IO.Path.Combine(this.directory.Path, "launch");
         }
 
         public string Path { get; }
 
-        public void Dispose()
-        {
-            if (Directory.Exists(Path))
-                Directory.Delete(Path, recursive: true);
-        }
+        public void Dispose() => this.directory.Dispose();
     }
 }

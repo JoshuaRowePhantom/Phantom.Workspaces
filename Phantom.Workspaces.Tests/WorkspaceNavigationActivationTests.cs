@@ -12,7 +12,7 @@ using System.Reflection;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class WorkspaceNavigationActivationTests
+public sealed class WorkspaceNavigationActivationTests : MainGuiTest
 {
     [AvaloniaTheory(Timeout = 20_000)]
     [InlineData(false)]

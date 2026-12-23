@@ -3,9 +3,9 @@ using System.Threading.Tasks;
 using Phantom.Workspaces.Agent.Gui;
 using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Llm.Processes;
 using Phantom.Workspaces.Llm.Trust;
-using Phantom.Workspaces.Llm.Core.Transport.Chat;
 using Phantom.Workspaces.Tools;
 using Phantom.Workspaces.ViewModels;
 using Microsoft.Extensions.Logging;
@@ -14,36 +14,39 @@ namespace Phantom.Workspaces.Services;
 
 /// <summary>
 /// The single composition root that produces the complete <see cref="AgentServices"/> bundle for a
-/// launch (issue #1403). Previously each launch site (the app-level <c>App.axaml.cs</c> and the GUI
-/// session-launch <c>AgentSessionShortcutContext</c>) hand-assembled its own bundle, so services
-/// silently drifted between paths — the direct root cause of #1401 (dropped <c>SecretProvider</c>
-/// materialization) and #1402 (dropped <c>McpOAuthOptions</c>). Routing every path through this one
-/// method makes those omissions structurally impossible: there is exactly one place that can forget
-/// a service, and it forgets it for everyone (caught by one test) rather than silently for one path.
+/// launch. Every replacement session bundle forwards the host-owned broker and typed metadata
+/// services rather than retaining caller-owned OAuth configuration.
 /// </summary>
 public static class AgentServicesComposition
 {
     /// <summary>
-    /// Composes the process-wide host services (<see cref="AgentServices.SecretProvider"/> and
-    /// <see cref="AgentServices.McpOAuthOptions"/>) that every launch path must carry. Used by
+    /// Composes the process-wide host services that every launch path must carry. Used by
     /// <c>App.axaml.cs</c> for the app-level <c>AgentChatFactory</c> seed and reused by
     /// <see cref="ComposeSessionServicesAsync"/> so the session path shares the same instances.
     /// </summary>
-    public static AgentServices ComposeHostServices(
-        object? secretProvider, object? mcpOAuthOptions, ILoggerFactory loggerFactory)
-        => new()
+    internal static AgentServices ComposeHostServices(
+        IAccessBroker accessBroker,
+        ILoggerFactory loggerFactory,
+        IMcpOAuthCredentialRequestCatalog? mcpOAuthCredentials = null,
+        IRemoteCopilotProviderCatalog? remoteCopilotProviderCatalog = null,
+        Func<AccessPresentationScope>? accessPresentationScopeProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(accessBroker);
+        return new()
         {
-            SecretProvider = secretProvider,
-            McpOAuthOptions = mcpOAuthOptions,
+            AccessBroker = accessBroker ?? throw new ArgumentNullException(nameof(accessBroker)),
+            McpOAuthCredentials = mcpOAuthCredentials,
+            AccessPresentationScopeProvider = accessPresentationScopeProvider,
             LoggerFactory = loggerFactory,
             ProcessExecutor = new ProcessExecutor(),
             TrustProfilePolicyCompiler = new MxcTrustProfilePolicyCompiler(),
-            RemoteCopilotProviderResolver = new EnvironmentRemoteCopilotProviderResolver(),
+            RemoteCopilotProviderCatalog = remoteCopilotProviderCatalog,
         };
+    }
 
     /// <summary>
-    /// Composes the complete session-launch bundle: the process-wide host services (secret provider
-    /// + MCP OAuth options taken from <see cref="ApplicationServices"/>) plus the toolset-factory
+    /// Composes the complete session-launch bundle: the process-wide host services
+    /// taken from <see cref="ApplicationServices"/> plus the toolset-factory
     /// chain, the MCP tool-resource factory, the GitHub account-upsert service, the resolved current
     /// session context, the persistence-store override, and the logger factory.
     /// </summary>
@@ -133,14 +136,15 @@ public static class AgentServicesComposition
 
         var applicationServices = mainWindowViewModel.ApplicationServices;
 
-        // Reuse ComposeHostServices so SecretProvider (#1401) and McpOAuthOptions (#1402) come from
-        // exactly one place, guaranteeing the session path carries the same instances the app-level
-        // path does.
         return ComposeHostServices(
-            applicationServices.SecretProvider,
-            applicationServices.McpOAuthOptions,
-            loggerFactory) with
+            applicationServices.AccessBroker,
+            loggerFactory,
+            mcpOAuthCredentials: applicationServices.McpOAuthCredentials,
+            remoteCopilotProviderCatalog: applicationServices.RemoteCopilotProviderCatalog,
+            accessPresentationScopeProvider: applicationServices.AccessPresentationScopeProvider) with
         {
+            AccessBroker = applicationServices.AccessBroker,
+            RemoteCopilotProviderCatalog = applicationServices.RemoteCopilotProviderCatalog,
             AgentPersistenceStoreOverride = agentPersistenceStore,
             ToolsetFactory = toolsetFactory,
             ToolResourceFactory = toolResourceFactory,

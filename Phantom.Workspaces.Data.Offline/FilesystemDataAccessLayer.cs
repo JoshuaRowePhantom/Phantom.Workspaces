@@ -14,10 +14,7 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
     private const string EntitiesDirectoryName = "entities";
     private const string EntityNamesIndexDirectoryName = "entityNames";
     private const string EntityNamePrefixesIndexDirectoryName = "entityNamePrefixes";
-    private readonly object updateLock = new();
-    private readonly Dictionary<EntityId, EntitySnapshot> deletedEntities = new();
     private readonly TimeProvider timeProvider;
-    private long nextSequenceNumber;
 
     public FilesystemDataAccessLayer(
         string path,
@@ -26,14 +23,19 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
         this.Path = path;
         this.timeProvider = timeProvider ?? TimeProvider.System;
         Directory.CreateDirectory(this.Path);
-        this.nextSequenceNumber = this.LoadNextSequenceNumber();
     }
 
     public string Path { get; }
+    internal Action? WaitingForSnapshot { get; set; }
+    internal Action? SnapshotDataRead { get; set; }
+    internal Func<EntityId, EntitySnapshot?>? DeletedSnapshotSource { get; set; }
 
     public Task<ExportResult> ExportAsync(
         ExportRequest request,
         CancellationToken cancellationToken = default)
+        => RepositorySnapshotLock.RunAsync(this.Path, () => this.ExportCore(request, cancellationToken), cancellationToken);
+
+    private ExportResult ExportCore(ExportRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -48,8 +50,7 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
             .FirstOrDefault();
         var finalSnapshotTime = latest?.ModifiedTime ?? new Timestamp(DateTimeOffset.UnixEpoch, "0");
 
-        return Task.FromResult(
-            new ExportResult
+        return new ExportResult
             {
                 ChangeBatches = entities
                     .Select(
@@ -71,12 +72,15 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
                         })
                     .ToArray(),
                 FinalSnapshotTime = finalSnapshotTime,
-            });
+            };
     }
 
     public Task<GetResult> GetAsync(
         GetRequest request,
         CancellationToken cancellationToken = default)
+        => RepositorySnapshotLock.RunAsync(this.Path, () => this.GetCore(request, cancellationToken), cancellationToken);
+
+    private GetResult GetCore(GetRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -123,16 +127,18 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
                 });
         }
 
-        return Task.FromResult(
-            new GetResult
+        return new GetResult
             {
                 Batches = batches,
-            });
+            };
     }
 
     public Task<GetChangedEntitiesResult> GetChangedEntitiesAsync(
         GetChangedEntitiesRequest request,
         CancellationToken cancellationToken = default)
+        => RepositorySnapshotLock.RunAsync(this.Path, () => this.GetChangedCore(request, cancellationToken), cancellationToken);
+
+    private GetChangedEntitiesResult GetChangedCore(GetChangedEntitiesRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -145,7 +151,8 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
                 continue;
             }
 
-            if (this.CompareTimestamp(snapshot.ModifiedTime, entry.Timestamp) > 0)
+            if (snapshot.ModifiedTime.DateTime > entry.Timestamp.DateTime ||
+                snapshot.ModifiedTime.DateTime == entry.Timestamp.DateTime && snapshot.ModifiedTime != entry.Timestamp)
             {
                 changed.Add(
                     new ChangedEntitySnapshot
@@ -155,11 +162,10 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
             }
         }
 
-        return Task.FromResult(
-            new GetChangedEntitiesResult
+        return new GetChangedEntitiesResult
             {
                 Entities = changed,
-            });
+            };
     }
 
     public Task<GetHistoryResult> GetHistoryAsync(
@@ -192,15 +198,12 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
 
         // The filesystem stores authoritative snapshots, while the in-memory DAL supplies the
         // shared query evaluator. Restore disk concurrency tags before returning query results.
-        EntitySnapshot[] snapshots;
-        lock (this.updateLock)
-        {
-            snapshots = this.EnumerateEntityIdsFromFiles()
+        var snapshots = await RepositorySnapshotLock.RunAsync(this.Path, () =>
+            this.EnumerateEntityIdsFromFiles()
                 .Select(this.TryLoadEntitySnapshot)
                 .OfType<EntitySnapshot>()
                 .Where(static snapshot => snapshot.Data is not null)
-                .ToArray();
-        }
+                .ToArray(), cancellationToken).ConfigureAwait(false);
         var evaluator = new InMemoryDataAccessLayer(timeProvider: this.timeProvider);
         if (snapshots.Length > 0)
         {
@@ -242,12 +245,12 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
         UpdateRequest request,
         CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        return RepositorySnapshotLock.RunAsync(this.Path, () => this.UpdateLocked(request), cancellationToken, this.WaitingForSnapshot);
+    }
 
-        lock (this.updateLock)
-        {
-            return Task.FromResult(this.UpdateCore(request));
-        }
+    internal UpdateResult UpdateLocked(UpdateRequest request)
+    {
+        return this.UpdateCore(request);
     }
 
     private UpdateResult UpdateCore(
@@ -325,9 +328,20 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
                 continue;
             }
 
-            var nextSequenceNumber = this.nextSequenceNumber + 1;
-            var modifiedTime = new Timestamp(this.timeProvider.GetUtcNow(), nextSequenceNumber.ToString());
-            var nextTag = new ConcurrencyTag(nextSequenceNumber.ToString());
+            if (current is not null && (current.Data is null && change.Data is null ||
+                current.Data is not null && change.Data is not null && JsonElement.DeepEquals(current.Data.Value, change.Data.Value)))
+            {
+                results.Add(new EntityUpdateResult
+                {
+                    UpdateState = current.Data is null ? UpdateState.Removed : UpdateState.Updated,
+                    RequestedEntityId = entityId.Value, ResultingEntityId = entityId.Value,
+                    ConcurrencyTag = current.ConcurrencyTag, CurrentEntity = current,
+                    ConcurrencyMatchState = ConcurrencyMatchState.Matched, Errors = Array.Empty<UpdateError>(),
+                });
+                continue;
+            }
+            var modifiedTime = new Timestamp(this.timeProvider.GetUtcNow(), Guid.NewGuid().ToString("N"));
+            var nextTag = new ConcurrencyTag(Guid.NewGuid().ToString("N"));
             var nextSnapshot = new EntitySnapshot
             {
                 EntityId = entityId.Value,
@@ -370,20 +384,11 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
             }
 
             var previousData = pendingPreviousData.GetValueOrDefault(entityId);
-            this.nextSequenceNumber++;
             this.WriteEntityFile(entityId, data);
             this.WriteEntityMetadata(entityId, entityResult.ConcurrencyTag!.Value, entityResult.CurrentEntity!.ModifiedTime);
             this.UpdateEntityNameIndexes(entityId, previousData, data);
             this.RemoveRelationshipMarkerFiles(entityId);
             this.WriteRelationshipMarkerFiles(entityId, data);
-            if (data is null)
-            {
-                this.deletedEntities[entityId] = entityResult.CurrentEntity!;
-            }
-            else
-            {
-                this.deletedEntities.Remove(entityId);
-            }
         }
 
         return new UpdateResult
@@ -622,10 +627,22 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
         var entityPath = GetEntityPath(this.Path, entityId);
         if (!File.Exists(entityPath))
         {
-            return this.deletedEntities.GetValueOrDefault(entityId);
+            if (File.Exists(GetMetadataPath(this.Path, entityId)))
+            {
+                var deleted = this.ReadEntityMetadata(entityId);
+                if (deleted.Deleted)
+                    return new EntitySnapshot
+                    {
+                        EntityId = entityId, ConcurrencyTag = new ConcurrencyTag(deleted.ConcurrencyTag),
+                        ModifiedTime = new Timestamp(deleted.ModifiedTimeUtc, deleted.ChangeId),
+                        Data = null, Relationships = Array.Empty<EntitySnapshot>(),
+                    };
+            }
+            return this.DeletedSnapshotSource?.Invoke(entityId);
         }
 
-        using var document = JsonDocument.Parse(File.ReadAllText(entityPath));
+        using var document = JsonDocument.Parse(ReadSnapshotText(entityPath));
+        this.SnapshotDataRead?.Invoke();
         var metadata = this.ReadEntityMetadata(entityId);
         return new EntitySnapshot
         {
@@ -683,7 +700,7 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
             return;
         }
 
-        File.WriteAllText(filePath, data.Value.GetRawText());
+        PublishSnapshot(filePath, data.Value.GetRawText());
     }
 
     private void WriteEntityMetadata(
@@ -691,25 +708,8 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
         ConcurrencyTag concurrencyTag,
         Timestamp modifiedTime)
     {
-        if (modifiedTime.ChangeId.Length > 0
-            && long.TryParse(modifiedTime.ChangeId, out var sequence)
-            && sequence > this.nextSequenceNumber)
-        {
-            this.nextSequenceNumber = sequence;
-        }
-
         var metadataPath = GetMetadataPath(this.Path, entityId);
-        if (!File.Exists(GetEntityPath(this.Path, entityId)))
-        {
-            if (File.Exists(metadataPath))
-            {
-                File.Delete(metadataPath);
-            }
-
-            return;
-        }
-
-        File.WriteAllText(
+        PublishSnapshot(
             metadataPath,
             JsonSerializer.Serialize(
                 new EntityMetadata
@@ -717,7 +717,8 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
                     ConcurrencyTag = concurrencyTag.Value,
                     ModifiedTimeUtc = modifiedTime.DateTime,
                     ChangeId = modifiedTime.ChangeId,
-                }));
+                    Deleted = !File.Exists(GetEntityPath(this.Path, entityId)),
+                }), "entity-metadata");
     }
 
     private EntityMetadata ReadEntityMetadata(
@@ -726,7 +727,7 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
         var metadataPath = GetMetadataPath(this.Path, entityId);
         if (File.Exists(metadataPath))
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(metadataPath));
+            using var document = JsonDocument.Parse(ReadSnapshotText(metadataPath));
             var root = document.RootElement;
             if (root.TryGetProperty("concurrencyTag", out var concurrencyTagElement)
                 && concurrencyTagElement.ValueKind == JsonValueKind.String
@@ -741,13 +742,14 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
                     ConcurrencyTag = concurrencyTagElement.GetString()!,
                     ModifiedTimeUtc = modifiedTime,
                     ChangeId = changeIdElement.GetString()!,
+                    Deleted = root.TryGetProperty("deleted", out var deleted) && deleted.ValueKind == JsonValueKind.True,
                 };
             }
         }
 
         var filePath = GetEntityPath(this.Path, entityId);
         var fileTime = File.Exists(filePath) ? File.GetLastWriteTimeUtc(filePath) : DateTime.UnixEpoch;
-        var fallback = this.nextSequenceNumber.ToString();
+        var fallback = File.Exists(filePath) ? ContentToken(ReadSnapshotText(filePath)) : "";
         return new EntityMetadata
         {
             ConcurrencyTag = fallback,
@@ -756,28 +758,56 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
         };
     }
 
-    private long LoadNextSequenceNumber()
-    {
-        var maxSequence = 0L;
-        foreach (var metadataPath in Directory.EnumerateFiles(this.Path, "*.meta", SearchOption.AllDirectories))
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(File.ReadAllText(metadataPath));
-                if (document.RootElement.TryGetProperty("changeId", out var changeIdElement)
-                    && changeIdElement.ValueKind == JsonValueKind.String
-                    && long.TryParse(changeIdElement.GetString(), out var sequence)
-                    && sequence > maxSequence)
-                {
-                    maxSequence = sequence;
-                }
-            }
-            catch (JsonException)
-            {
-            }
-        }
+    internal static string ContentToken(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
-        return maxSequence;
+    private static string ReadSnapshotText(string path)
+    {
+        using var lifetime = OwnedSnapshotFileObservation.BeginFile(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        lifetime?.Opened(stream.SafeFileHandle);
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    private static void PublishSnapshot(string path, string content, string kind = "entity-data")
+    {
+        var staging = path + "." + Guid.NewGuid().ToString("N") + ".staging";
+        using var publication = OwnedSnapshotFileObservation.BeginPublication(path, staging, kind);
+        try
+        {
+            publication?.Enter("staging-create");
+            using (var lifetime = OwnedSnapshotFileObservation.BeginFile(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var stream = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                lifetime?.Opened(stream.SafeFileHandle);
+                publication?.Enter("staging-write");
+                using (var writer = new StreamWriter(stream, leaveOpen: true))
+                {
+                    writer.Write(content);
+                    writer.Flush();
+                }
+                publication?.Enter("durable-flush");
+                stream.Flush(flushToDisk: true);
+            }
+            publication?.Enter("writer-closed");
+            if (File.Exists(path))
+            {
+                publication?.Enter("replace");
+                File.Replace(staging, path, destinationBackupFileName: null);
+            }
+            else
+            {
+                publication?.Enter("move");
+                File.Move(staging, path);
+            }
+            publication?.Enter("published");
+        }
+        finally
+        {
+            publication?.Enter("staging-cleanup");
+            File.Delete(staging);
+            publication?.Enter("retired");
+        }
     }
 
     private void WriteRelationshipMarkerFiles(
@@ -920,9 +950,12 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
             yield break;
         }
 
-        foreach (var entityFilePath in Directory.EnumerateFiles(entitiesRootPath, "*.json", SearchOption.AllDirectories))
+        var included = new HashSet<EntityId>();
+        foreach (var entityFilePath in Directory.EnumerateFiles(entitiesRootPath, "*", SearchOption.AllDirectories)
+            .Where(file => System.IO.Path.GetExtension(file) is ".json" or ".meta"))
         {
-            if (TryGetEntityIdFromDalPath(entitiesRootPath, entityFilePath, out var entityId))
+            if (TryGetEntityIdFromDalPath(entitiesRootPath, System.IO.Path.ChangeExtension(entityFilePath, ".json"), out var entityId)
+                && included.Add(entityId))
             {
                 yield return entityId;
             }
@@ -939,7 +972,7 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
             return dateTimeComparison;
         }
 
-        return string.CompareOrdinal(left.ChangeId, right.ChangeId);
+        return left == right ? 0 : 1;
     }
 
     private static IReadOnlyCollection<string> ExtractStringArrayProperty(
@@ -1237,5 +1270,8 @@ public sealed class FilesystemDataAccessLayer : IDataAccessLayer
 
         [JsonPropertyName("changeId")]
         public required string ChangeId { get; init; }
+
+        [JsonPropertyName("deleted")]
+        public bool Deleted { get; init; }
     }
 }

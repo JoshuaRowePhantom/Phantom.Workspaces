@@ -25,7 +25,7 @@ public sealed class WorkspacesWebHostTests
     [Fact]
     public async Task WorkspacesWebHost_ProductionComposition_UsesExplicitLoggerWithoutDuplicateFileLines()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "web-host-logging-tests", Guid.NewGuid().ToString("N"));
+        var directory = MainTestStorage.Path("web-host-logging-tests");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -40,7 +40,7 @@ public sealed class WorkspacesWebHostTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
         }
     }
 

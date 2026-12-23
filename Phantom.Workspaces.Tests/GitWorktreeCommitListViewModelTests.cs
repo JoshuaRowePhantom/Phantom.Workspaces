@@ -11,7 +11,7 @@ namespace Phantom.Workspaces.Tests;
 
 public sealed class GitWorktreeCommitListViewModelTests : IDisposable
 {
-    private readonly TempDirectory temp = new("pw-commit-list-");
+    private readonly TempDirectory temp = TempDirectory.ForGit("pw-commit-list-");
     private string repoDir => this.temp.Path;
 
     public void Dispose()
@@ -239,5 +239,4 @@ public sealed class GitWorktreeCommitListViewModelTests : IDisposable
         Assert.All(observedThreadIds, id => Assert.Equal(pumpThreadId, id));
     }
 }
-
 

@@ -30,4 +30,7 @@ public sealed record AgentViewModelOptions
 
     /// <summary>Authorized remote child attachment, scoped to this tab.</summary>
     public Func<IAgentChat, string, CancellationToken, Task<IAgentChat>>? RemoteChildResolver { get; init; }
+
+    /// <summary>The startup conversation and dock adopted without recreating its native surface.</summary>
+    public AgentStartupProgress? StartupProgress { get; init; }
 }

@@ -301,79 +301,136 @@ public sealed class InputQueueViewModelTests
         Assert.True(viewModel.Queues[1].ShowName);
     }
     [Fact]
-    public async Task QueueItem_CanBeEditedInPlace()
+    public Task QueueItem_CanBeEditedInPlace() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue();
         chat.QueueManager.SetQueueHeld(queue, held: true);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
 
         var queueItem = Assert.Single(viewModel.Queues[1].Items);
         var editStarted = false;
         queueItem.EditStarted += (_, _) => editStarted = true;
         queueItem.EditCommand.Execute(null);
         queueItem.EditText = "edited";
-        queueItem.SaveEditCommand.Execute(null);
+        await fixture.ChangeAsync(
+            () => queueItem.SaveEditCommand.Execute(null),
+            snapshot => InputQueueForegroundFixture.ReadText(snapshot.Queues.Single(q => q.QueueId == queue.Queue.QueueId).Items.Single()) == "edited");
+        await InputQueueForegroundFixture.WaitForEditCompletionAsync(queueItem);
 
         Assert.True(editStarted);
         Assert.Equal("edited", viewModel.Queues[1].Items[0].Text);
         Assert.Equal("edited", chat.InputQueues[1].Items[0].Text);
         Assert.Empty(chat.History);
-    }
+    });
 
     [Fact]
-    public async Task SaveAndSendImmediately_MovesEditedMessageToDefaultQueue()
+    public Task Refresh_DuringBeginEdit_DoesNotOverwriteDraft() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var model = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(model, queue.Queue.QueueId, "original");
+        var entry = Assert.Single(model.Queues.Single(q => q.QueueId == queue.Queue.QueueId).Items);
+        var before = fixture.Queues.Snapshot;
+        var source = before.Queues.Single(q => q.QueueId == queue.Queue.QueueId);
+        var ownerThread = Environment.CurrentManagedThreadId;
+        var mutations = new List<int>();
+        entry.PropertyChanged += (_, _) => mutations.Add(Environment.CurrentManagedThreadId);
+        AgentInputQueueCommandResult applied = default;
+        var notification = fixture.ChangeAsync(
+            () => applied = fixture.Queues.Configure(new ConfigureAgentInputQueueRequest
+            {
+                QueueId = source.QueueId,
+                CommandId = Guid.NewGuid(),
+                ExpectedRevision = before.Revision,
+                Configuration = new AgentInputQueueConfiguration
+                {
+                    Name = "renamed while editing",
+                    Immediacy = source.Immediacy,
+                    Priority = source.Priority,
+                },
+            }),
+            snapshot => snapshot.Revision == before.Revision + 1
+                && snapshot.Queues.Single(q => q.QueueId == source.QueueId).Name == "renamed while editing");
+
+        Assert.False(notification.IsCompleted);
+        entry.EditCommand.Execute(null);
+        entry.EditText = "edited";
+        var published = await notification;
+
+        Assert.Equal(AgentInputQueueCommandStatus.Applied, applied.Status);
+        Assert.Equal(applied.Revision, published.Revision);
+        Assert.Same(entry, Assert.Single(model.Queues.Single(q => q.QueueId == source.QueueId).Items));
+        Assert.Equal("edited", entry.EditText);
+        Assert.True(entry.IsEditing);
+        Assert.Equal("original", Assert.Single(queue.Items).Text);
+        Assert.NotEmpty(mutations);
+        Assert.All(mutations, thread => Assert.Equal(ownerThread, thread));
+        Assert.Empty(chat.History);
+    });
+
+    [Fact]
+    public Task SaveAndSendImmediately_MovesEditedMessageToDefaultQueue() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
+    {
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
+        var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "edited";
 
-        entry.SaveAndSendImmediately();
+        await fixture.ChangeAsync(
+            entry.SaveAndSendImmediately,
+            snapshot => snapshot.Queues.Single(q => q.QueueId == queue.Queue.QueueId).Items.IsEmpty);
+        await InputQueueForegroundFixture.WaitForEditCompletionAsync(entry);
         await WaitForConditionAsync(chat.History, () => chat.History.Count >= 2, "edited queue item submission to complete");
 
         Assert.Empty(queue.Items);
         Assert.False(entry.IsEditing);
         Assert.Equal("edited", string.Concat(chat.History[0].Contents.OfType<TextContent>().Select(static content => content.Text)));
-    }
+    });
 
     [Fact]
-    public async Task SaveAndSendImmediately_PreservesNonTextAttachments()
+    public Task SaveAndSendImmediately_PreservesNonTextAttachments() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, [new TextContent("original"), new DataContent(TinyPng, "image/png")]);
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, [new TextContent("original"), new DataContent(TinyPng, "image/png")]);
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "edited with image";
 
-        entry.SaveAndSendImmediately();
+        await fixture.ChangeAsync(
+            entry.SaveAndSendImmediately,
+            snapshot => snapshot.Queues.Single(q => q.QueueId == queue.Queue.QueueId).Items.IsEmpty);
+        await InputQueueForegroundFixture.WaitForEditCompletionAsync(entry);
         await WaitForConditionAsync(chat.History, () => chat.History.Count >= 2, "edited attachment submission to complete");
 
         Assert.Empty(queue.Items);
         Assert.Equal("edited with image", Assert.IsType<TextContent>(chat.History[0].Contents[0]).Text);
         Assert.Equal("image/png", Assert.IsType<DataContent>(chat.History[0].Contents[1]).MediaType);
-    }
+        Assert.Equal(TinyPng, Assert.IsType<DataContent>(chat.History[0].Contents[1]).Data.ToArray());
+    });
 
     [Fact]
-    public async Task SaveAndSendImmediately_MoveRejected_PreservesEditedSourceItem()
+    public Task SaveAndSendImmediately_MoveRejected_PreservesEditedSourceItem() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
+        var chat = fixture.Chat;
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
         var wrappedChat = new InputQueuesOverrideAgentChat(
             chat,
             new RejectingMoveInputQueues(((IAgentChat)chat).InputQueues));
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions
-        {
-            AgentChat = wrappedChat,
-        });
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        var viewModel = fixture.CreateViewModel(wrappedChat);
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues.Single(group => group.QueueId == queue.Queue.QueueId).Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "edited";
@@ -384,30 +441,27 @@ public sealed class InputQueueViewModelTests
 
         Assert.True(entry.IsEditing);
         Assert.Equal("edited", Assert.Single(queue.Items).Text);
+        Assert.Equal(entry.ItemId, Assert.Single(queue.Items).ItemId);
+        Assert.Empty(chat.DefaultInputQueue.Items);
         Assert.Contains(chat.History, item =>
             item.Contents.OfType<TextContent>().Any(content =>
                 content.Text.Contains("queue change could not be applied", StringComparison.Ordinal)));
         viewModel.Dispose();
-    }
+    });
 
     [Fact]
-    public async Task QueueRowCommands_RemoteFailures_AreObservedAndReported()
+    public Task QueueRowCommands_RemoteFailures_AreObservedAndReported() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
+        var chat = fixture.Chat;
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        var setupViewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
-        await setupViewModel.AppendToQueueAsync(
-            queue.Queue.QueueId,
-            [new TextContent("original")],
-            TestContext.Current.CancellationToken);
+        var setupViewModel = fixture.CreateViewModel();
+        await fixture.AppendAsync(setupViewModel, queue.Queue.QueueId, "original");
         setupViewModel.Dispose();
         var wrappedChat = new InputQueuesOverrideAgentChat(
             chat,
             new FaultingInputQueues(((IAgentChat)chat).InputQueues));
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions
-        {
-            AgentChat = wrappedChat,
-        });
+        var viewModel = fixture.CreateViewModel(wrappedChat);
         var group = viewModel.Queues.Single(value => value.QueueId == queue.Queue.QueueId);
         var entry = Assert.Single(group.Items);
 
@@ -450,15 +504,16 @@ public sealed class InputQueueViewModelTests
             });
         Assert.Equal(4, QueueFailureCount(chat));
         viewModel.Dispose();
-    }
+    });
 
     [Fact]
-    public async Task EditEntry_WhenEditing_ExposesShortcutHintAndVisibility()
+    public Task EditEntry_WhenEditing_ExposesShortcutHintAndVisibility() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
 
         Assert.False(entry.ShowEditHint);
@@ -471,25 +526,29 @@ public sealed class InputQueueViewModelTests
 
         entry.CancelEdit();
         Assert.False(entry.ShowEditHint);
-    }
+    });
 
     [Fact]
-    public async Task SaveEdit_Enter_DoesNotSendToAgent()
+    public Task SaveEdit_Enter_DoesNotSendToAgent() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "saved only";
 
-        entry.SaveEdit();
+        await fixture.ChangeAsync(
+            entry.SaveEdit,
+            snapshot => InputQueueForegroundFixture.ReadText(snapshot.Queues.Single(q => q.QueueId == queue.Queue.QueueId).Items.Single()) == "saved only");
+        await InputQueueForegroundFixture.WaitForEditCompletionAsync(entry);
 
         Assert.Equal("saved only", Assert.Single(queue.Items).Text);
         Assert.False(entry.IsEditing);
         Assert.Empty(chat.History);
-    }
+    });
 
     [Fact]
     public async Task QueueItem_CanRemoveImageAttachment()

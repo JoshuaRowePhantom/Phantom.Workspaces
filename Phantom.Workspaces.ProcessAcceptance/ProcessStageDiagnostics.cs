@@ -1,4 +1,8 @@
 using System.Text.RegularExpressions;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Text;
+using Phantom.Workspaces.Data.Web.Client;
 
 namespace Phantom.Workspaces.ProcessAcceptance;
 
@@ -42,16 +46,57 @@ public sealed class ProcessStageDiagnostics(
             return;
         this.failed = true;
         write($"STAGE {this.clock.GetUtcNow():O} failed {this.stage ?? "none"} elapsed-ms "
-            + $"{this.clock.GetElapsedTime(this.started).TotalMilliseconds:F0} exception-type {error.GetType().Name}");
+            + $"{this.clock.GetElapsedTime(this.started).TotalMilliseconds:F0} exception-type {error.GetType().Name}"
+            + DescribeFailureMetadata(error));
         this.stage = null;
+    }
+
+    public static string DescribeFailureMetadata(Exception error)
+    {
+        var pending = new Stack<Exception>();
+        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+        var details = new List<string>();
+        pending.Push(error);
+        while (pending.Count > 0 && details.Count < 8)
+        {
+            var current = pending.Pop();
+            if (!seen.Add(current))
+                continue;
+            var detail = $"cause-{details.Count} type {current.GetType().Name} hresult {current.HResult:X8}";
+            if (current is WebDataAccessRequestException request)
+                detail += $" http-status {(request.StatusCode is { } status ? ((int)status).ToString() : "no-response")}";
+            if (current is SocketException socket)
+                detail += $" socket-code {socket.NativeErrorCode}";
+            var methods = new StackTrace(current).GetFrames()
+                .Take(12)
+                .Select(frame => frame.GetMethod())
+                .Where(method => method is not null)
+                .Select(method => $"{method!.DeclaringType?.Name}.{method.Name}");
+            detail += " methods " + string.Join(",", methods);
+            details.Add(detail);
+            if (current is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions.Take(8 - details.Count).Reverse())
+                    pending.Push(inner);
+            }
+            else if (current.InnerException is { } inner)
+                pending.Push(inner);
+        }
+        return " metadata " + string.Join(" ; ", details);
     }
 
     public void CaptureFailure(Exception error, ProcessStageDiagnostics cleanup)
     {
-        if (this.failed || cleanup.failures.Contains(error))
+        if (this.failed || cleanup.IsCleanupFailure(error))
             return;
         this.Fail(error);
     }
+
+    private bool IsCleanupFailure(Exception error)
+        => this.failures.Contains(error)
+            || error is AggregateException aggregate
+            && aggregate.InnerExceptions.Count > 0
+            && aggregate.InnerExceptions.All(this.IsCleanupFailure);
 
     public T Run<T>(string operation, Func<T> action)
     {
@@ -90,33 +135,86 @@ public sealed class ProcessStageDiagnostics(
             "[entity-id]", RegexOptions.IgnoreCase);
     }
 
-    public static string GetFixtureDirectory(string baseDirectory)
-    {
-        var directory = new DirectoryInfo(baseDirectory);
-        while (directory is not null)
-        {
-            if (File.Exists(Path.Combine(directory.FullName, "Phantom.Workspaces.slnx")))
-                return Path.Combine(directory.FullName, "TestResults", "split-" + Guid.NewGuid().ToString("N"));
-            directory = directory.Parent;
-        }
-
-        throw new InvalidOperationException("Fixture repository root was not found.");
-    }
-
     public static void RetainRoleLogs(string fixtureDirectory, string artifactDirectory, params string[] sensitiveValues)
+        => RetainEvidence(fixtureDirectory, artifactDirectory, [], sensitiveValues);
+
+    public static void RetainEvidence(string fixtureDirectory, string artifactDirectory,
+        IReadOnlyList<(string Name, string Text)> metadata, params string[] sensitiveValues)
     {
+        const int maximumFiles = 12;
+        const int fileBytes = 64 * 1024;
+        const string notice = "[diagnostics truncated]\n";
+        var files = 0;
+        var omitted = false;
         Directory.CreateDirectory(artifactDirectory);
+        foreach (var (name, text) in metadata)
+        {
+            if (!Regex.IsMatch(name, @"\A(?:prepare|caller(?:-child|-failure)?|worker(?:-child|-failure|-stop)?)-protocol\.log\z")
+                && name is not ("snapshot-publication.log" or "scenario-failure.log"))
+                throw new ArgumentException("Unrecognized split diagnostic metadata.", nameof(metadata));
+            using var reader = new StringReader(text);
+            if (!Retain(artifactDirectory, name, reader)) break;
+        }
         foreach (var role in new[] { "caller", "worker", "hub" })
         {
             var source = Path.Combine(fixtureDirectory, role + "-logs");
-            if (!Directory.Exists(source))
+            if (!Directory.Exists(source) || File.GetAttributes(source).HasFlag(FileAttributes.ReparsePoint))
                 continue;
-            foreach (var file in Directory.EnumerateFiles(source, "*.log", SearchOption.AllDirectories))
+            var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var file in Directory.EnumerateFiles(source, "*.log", options))
             {
-                var destination = Path.Combine(artifactDirectory, role + "-logs", Path.GetRelativePath(source, file));
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.WriteAllText(destination, Sanitize(File.ReadAllText(file), sensitiveValues));
+                if (files == maximumFiles)
+                {
+                    omitted = true;
+                    break;
+                }
+                var name = Path.GetFileName(file);
+                if (Sanitize(name, sensitiveValues) != name)
+                    name = $"role-log-{files}.log";
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var reader = new StreamReader(stream);
+                Retain(Path.Combine(artifactDirectory, role + "-logs"), name, reader);
             }
+        }
+        if (omitted)
+            File.WriteAllText(Path.Combine(artifactDirectory, "retention.log"), notice);
+
+        bool Retain(string directory, string name, TextReader reader)
+        {
+            if (files == maximumFiles)
+            {
+                omitted = true;
+                return false;
+            }
+            files++;
+            // Bound input before sanitizing, and do not publish partial records: a
+            // credential or endpoint may cross the input limit.
+            var input = new char[fileBytes];
+            var length = reader.ReadBlock(input, 0, input.Length);
+            var truncated = length == input.Length && reader.Peek() != -1;
+            if (truncated)
+                length = input.AsSpan(0, length).LastIndexOf('\n') + 1;
+            Directory.CreateDirectory(directory);
+            using var stream = new FileStream(Path.Combine(directory, name), FileMode.CreateNew);
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+            var remaining = fileBytes - notice.Length;
+            var text = input.AsSpan(0, length);
+            foreach (var line in text.Split('\n'))
+            {
+                if (line.Start.Value == length) break;
+                var safe = Sanitize(text[line].ToString(), sensitiveValues);
+                var bytes = Encoding.UTF8.GetByteCount(safe) + 1;
+                if (bytes > remaining)
+                {
+                    truncated = true;
+                    break;
+                }
+                writer.Write(safe);
+                writer.Write('\n');
+                remaining -= bytes;
+            }
+            if (truncated) writer.Write(notice);
+            return true;
         }
     }
 

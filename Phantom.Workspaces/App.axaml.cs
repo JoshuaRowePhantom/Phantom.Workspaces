@@ -10,9 +10,10 @@ using Avalonia.VisualTree;
 using Microsoft.Extensions.Logging;
 using Phantom.Workspaces.Configuration;
 using Phantom.Workspaces.Llm;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Llm.Secrets;
 using Phantom.Workspaces.Services;
-using Phantom.Workspaces.Services.Secrets;
+using Phantom.Workspaces.Services.Access;
 using Phantom.Workspaces.Services.Updates;
 using Phantom.Workspaces.Templates;
 using Phantom.Workspaces.ViewModels;
@@ -25,6 +26,15 @@ public partial class App : Application
     private TrayIconController? trayIconController;
     private UpdateController? updateController;
     private bool isExiting;
+    private AccessHostServices? accessHost;
+    private MainWindowViewModel? runtimeViewModel;
+    private MainWindow? runtimeWindow;
+    private AuthorizationRequestsPopupViewModel? authorizationPopup;
+    private AgentChatFactory? agentChatFactory;
+    private AgentPersistenceStoreCache? persistenceStoreCache;
+    private ILoggerFactory? processLoggerFactory;
+    private Task? shutdownTask;
+    private bool shutdownCompleted;
 
     /// <summary>
     /// The live update controller for the running, installed application, or <c>null</c> when
@@ -131,11 +141,7 @@ public partial class App : Application
         Microsoft.Extensions.Logging.ILoggerFactory loggerFactory,
         ApplicationServices applicationServices)
     {
-        void RequestShutdown() => Dispatcher.UIThread.Post(() =>
-        {
-            this.isExiting = true;
-            desktop.Shutdown();
-        });
+        void RequestShutdown() => Dispatcher.UIThread.Post(() => this.RequestShutdown(desktop));
 
         var updateCapability = UpdateControllerFactory.TryCreate(configuration, RequestShutdown, loggerFactory);
         this.updateController = updateCapability.Controller;
@@ -155,11 +161,6 @@ public partial class App : Application
         this.updateController.StartPeriodicChecks();
         this.InstallCloseToTray(mainWindow, configuration);
 
-        desktop.Exit += (_, _) =>
-        {
-            this.trayIconController?.Dispose();
-            this.updateController?.Dispose();
-        };
     }
 
     private void InstallCloseToTray(Window mainWindow, WorkspacesConfiguration configuration)
@@ -224,8 +225,38 @@ public partial class App : Application
                 return;
             }
 
-            var loadingViewModel = new LoadingWindowViewModel();
+            var persistenceService = CommandLineOptions.TryGetConfigurationFilePath(Program.StartupArguments, out var configurationFilePath)
+                ? new ConfigurationPersistenceService(configurationFilePath!)
+                : new ConfigurationPersistenceService();
+            var configuration = persistenceService.ConfigurationExists()
+                ? await persistenceService.LoadAsync()
+                : null;
+            IPlatformSecretStore platformStore = OperatingSystem.IsWindows()
+                ? new WindowsCredentialManagerSecretStore()
+                : new NullPlatformSecretStore();
+            this.accessHost = CreateAccessHostBeforeStartup(new AccessHostOptions
+            {
+                PlatformSecretStore = platformStore,
+                Dispatch = action => Dispatcher.UIThread.Post(action),
+            });
+            try
+            {
+            desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            desktop.ShutdownRequested += (_, arguments) =>
+            {
+                if (this.shutdownCompleted) { return; }
+                arguments.Cancel = true;
+                this.RequestShutdown(desktop);
+            };
+            var loadingViewModel = new LoadingWindowViewModel { AuthorizationRows = this.accessHost.AuthorizationRows };
             var loadingWindow = new LoadingWindow(loadingViewModel);
+            var dismissingSplash = false;
+            loadingWindow.Closing += (_, arguments) =>
+            {
+                if (dismissingSplash || this.shutdownCompleted || arguments.Cancel) { return; }
+                arguments.Cancel = true;
+                this.RequestShutdown(desktop);
+            };
             desktop.MainWindow = loadingWindow;
 
             base.OnFrameworkInitializationCompleted();
@@ -234,21 +265,14 @@ public partial class App : Application
             WireSingleInstanceActivation(desktop);
 
             loadingViewModel.StatusText = "Reading startup configuration.";
-            var persistenceService = CommandLineOptions.TryGetConfigurationFilePath(Program.StartupArguments, out var configurationFilePath)
-                ? new ConfigurationPersistenceService(configurationFilePath!)
-                : new ConfigurationPersistenceService();
-            
-            var configuration = persistenceService.ConfigurationExists()
-                ? await persistenceService.LoadAsync()
-                : null;
-            
             var repositorySource = configuration is not null
                 ? configuration.ToRepositorySource()
                 : await ResolveStartupRepositorySourceAsync(desktop, loadingWindow, persistenceService);
+            if (this.isExiting) { return; }
                 
             if (repositorySource is null)
             {
-                desktop.Shutdown();
+                this.RequestShutdown(desktop);
                 return;
             }
 
@@ -263,6 +287,7 @@ public partial class App : Application
                 configuration ?? new WorkspacesConfiguration(),
                 configurationFilePath);
             var loggerFactory = Services.Logging.LoggingBootstrap.CreateLoggerFactory(logDirectoryProvider);
+            this.processLoggerFactory = loggerFactory;
 
             // #1373: install the process-wide ambient docker logger factory so the production
             // MongoDbConnectionBroker default path (used by the persistence/edit-store factories)
@@ -274,46 +299,24 @@ public partial class App : Application
             // in place; this adds the missing logging half).
             Services.Logging.GlobalExceptionLogging.Register(loggerFactory);
 
-            var agentPersistenceStoreCache = new AgentPersistenceStoreCache();
+            var accessPresentationScope = this.accessHost.GetPresentationScope;
+            var agentPersistenceStoreCache = new AgentPersistenceStoreCache(
+                this.accessHost.Broker, accessPresentationScope,
+                source => this.accessHost.CreateDevTunnelIdentityRoute(source, CredentialUseKind.Application));
+            this.persistenceStoreCache = agentPersistenceStoreCache;
             var agentPersistenceStore = await agentPersistenceStoreCache.GetOrCreateAsync(repositorySource);
+            if (this.isExiting) { return; }
             var foregroundScheduler = SynchronizationContextTaskScheduler.FromCurrent();
 
-            IPlatformSecretStore platformStore;
-            if (OperatingSystem.IsWindows())
-            {
-                platformStore = new WindowsCredentialManagerSecretStore();
-            }
-            else
-            {
-                platformStore = new NullPlatformSecretStore();
-            }
-
-            var allowedSecretsStore = new AllowedSecretsStore(new AllowedSecretsStoreConfiguration());
-            var hwndProvider = new AvaloniaHwndProvider();
-            ICredentialPicker credentialPicker;
-            if (OperatingSystem.IsWindows())
-            {
-                credentialPicker = new WindowsCredentialPicker(hwndProvider);
-            }
-            else
-            {
-                credentialPicker = new NullCredentialPicker();
-            }
-
-            var dialogHost = new AvaloniaSecretUseDialogHost(credentialPicker);
-            var secretProvider = new SecretProvider(allowedSecretsStore, platformStore, dialogHost);
-
-            // #1385: register the interactive MCP OAuth redirect handler (system browser + loopback
-            // listener, consent-gated) into the #1382 McpOAuthOptions.RedirectDelegateProvider seam so
-            // the MCP transport factory drives real interactive OAuth in the GUI host. #1384: also
-            // register the persistent per-server token cache over the platform secret store so tokens
-            // survive restarts (silent refresh). Headless hosts (CLI / Web.Server / tests) do not wire
-            // this and keep the failing default.
-            var mcpOAuthOptions = Services.Mcp.McpOAuthComposition.CreateOptions(secretProvider, platformStore, loggerFactory);
             var agentChatFactory = new AgentChatFactory(
                 agentPersistenceStore,
-                Services.AgentServicesComposition.ComposeHostServices(secretProvider, mcpOAuthOptions, loggerFactory),
+                Services.AgentServicesComposition.ComposeHostServices(
+                    this.accessHost.Broker, loggerFactory,
+                    mcpOAuthCredentials: this.accessHost.McpOAuthCredentials,
+                    remoteCopilotProviderCatalog: this.accessHost.RemoteCopilotProviders,
+                    accessPresentationScopeProvider: accessPresentationScope),
                 foregroundScheduler);
+            this.agentChatFactory = agentChatFactory;
             var transportFactoryRegistryProvider = new Services.TransportFactoryRegistryProvider();
             var applicationServices = new ApplicationServices(
                 new RunningAgentChatTable(
@@ -322,15 +325,19 @@ public partial class App : Application
                     loggerFactory.CreateLogger<RunningAgentChatTable>()),
                 agentPersistenceStoreCache,
                 loggerFactory,
+                accessBroker: this.accessHost.Broker,
+                accessPresentationScope: accessPresentationScope,
                 logDirectoryProvider: logDirectoryProvider,
                 configurationPersistence: persistenceService,
-                secretProvider: secretProvider,
-                credentialPicker: credentialPicker,
-                allowedSecretsStore: allowedSecretsStore,
-                platformSecretStore: platformStore,
-                mcpOAuthOptions: mcpOAuthOptions,
-                transportFactoryRegistryProvider: transportFactoryRegistryProvider);
+                mcpOAuthCredentials: this.accessHost.McpOAuthCredentials,
+                transportFactoryRegistryProvider: transportFactoryRegistryProvider)
+            {
+                DevTunnelHostServiceFactory = this.accessHost.CreateDevTunnelHostService,
+                DevTunnelIdentityRouteFactory = this.accessHost.CreateDevTunnelIdentityRoute,
+                RemoteCopilotProviderCatalog = this.accessHost.RemoteCopilotProviders,
+            };
             var viewModel = new MainWindowViewModel(repositorySource, configuration, applicationServices: applicationServices);
+            this.runtimeViewModel = viewModel;
 
             // #1172: register the canonical URL opener now that MainWindowViewModel exists
             // (it implements IWorkspaceTabService). The TopLevel accessor is late-bound to
@@ -350,27 +357,124 @@ public partial class App : Application
             // front indefinitely.
             var succeeded = await StartupSplashRunner.RunWithSplashDismissAsync(
                 loggerFactory: loggerFactory,
-                initializeAsync: () => viewModel.InitializeAsync(),
+                initializeAsync: () => viewModel.PrepareShellAsync(),
                 setStatus: msg => loadingViewModel.StatusText = msg,
                 onFaultDelay: () => Task.Delay(5000), // Give user time to read the error
-                shutdown: () => desktop.Shutdown(),
+                shutdown: () => this.RequestShutdown(desktop),
                 postInitialize: () =>
                 {
+                    if (this.isExiting) { return; }
                     loadingViewModel.StatusText = "Opening main window.";
                     var mainWindow = new MainWindow(viewModel);
+                    this.runtimeWindow = mainWindow;
+                    this.authorizationPopup = new AuthorizationRequestsPopupViewModel
+                    {
+                        Rows = this.accessHost.AuthorizationRows,
+                    };
+                    mainWindow.AttachAccessHost(this.accessHost, this.authorizationPopup);
                     viewModel.WireWindowFocus(() => RestoreMainWindow(mainWindow));
                     mainWindow.Icon = TrayIconImageFactory.Create(updateAvailable: false);
                     desktop.MainWindow = mainWindow;
                     mainWindow.Show();
                     this.WireTrayAndUpdates(desktop, mainWindow, configuration ?? new WorkspacesConfiguration(), loggerFactory, applicationServices);
+                    mainWindow.Closing += (_, arguments) =>
+                    {
+                        if (this.shutdownCompleted || arguments.Cancel) { return; }
+                        arguments.Cancel = true;
+                        this.RequestShutdown(desktop);
+                    };
                 },
-                closeSplash: () => loadingWindow.Close());
+                closeSplash: () =>
+                {
+                    dismissingSplash = true;
+                    loadingWindow.Close();
+                });
 
-            _ = succeeded;
+            if (succeeded && !this.isExiting)
+            {
+                try
+                {
+                    await viewModel.CompleteVisibleStartupAsync();
+                }
+                catch (OperationCanceledException) when (this.isExiting) { }
+                catch (Exception)
+                {
+                    // The view model logs the observed fault and keeps a safe visible failure
+                    // status. The shell remains usable for diagnostics and controlled shutdown.
+                }
+            }
             return;
+            }
+            catch (Exception startupFailure)
+            {
+                try
+                {
+                    await (this.shutdownTask ??= this.ShutdownCoreAsync());
+                }
+                catch (Exception cleanupFailure)
+                {
+                    throw new AggregateException("Startup and cleanup did not complete cleanly.", startupFailure, cleanupFailure);
+                }
+                finally
+                {
+                    this.shutdownCompleted = true;
+                    desktop.Shutdown();
+                }
+
+                throw;
+            }
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    internal static AccessHostServices CreateAccessHostBeforeStartup(AccessHostOptions options) =>
+        AccessHostServices.Create(options);
+
+    private async void RequestShutdown(IClassicDesktopStyleApplicationLifetime desktop)
+    {
+        this.isExiting = true;
+        try
+        {
+            await (this.shutdownTask ??= this.ShutdownCoreAsync());
+        }
+        catch (AggregateException failure)
+        {
+            Console.Error.WriteLine(
+                "Application cleanup failed in {0} components.", failure.Flatten().InnerExceptions.Count);
+        }
+        finally
+        {
+            this.shutdownCompleted = true;
+            desktop.Shutdown();
+        }
+    }
+
+    private async Task ShutdownCoreAsync()
+    {
+        var failures = new System.Collections.Generic.List<Exception>();
+        async Task CleanAsync(Func<ValueTask> cleanup)
+        {
+            try { await cleanup(); }
+            catch (Exception exception) { failures.Add(exception); }
+        }
+
+        if (this.runtimeWindow is { } window)
+        {
+            await CleanAsync(window.DisposeAccessAdministrationAsync);
+        }
+        if (this.authorizationPopup is not null) { await CleanAsync(this.authorizationPopup.DisposeAsync); }
+        if (this.accessHost is not null) { await CleanAsync(this.accessHost.DisposeAsync); }
+        if (this.runtimeViewModel is not null) { await CleanAsync(this.runtimeViewModel.DisposeAsync); }
+        if (this.agentChatFactory is not null) { await CleanAsync(this.agentChatFactory.DisposeAsync); }
+        if (this.persistenceStoreCache is not null) { await CleanAsync(this.persistenceStoreCache.DisposeAsync); }
+        await CleanAsync(() => { this.trayIconController?.Dispose(); return ValueTask.CompletedTask; });
+        await CleanAsync(() => { this.updateController?.Dispose(); return ValueTask.CompletedTask; });
+        await CleanAsync(() => { this.processLoggerFactory?.Dispose(); return ValueTask.CompletedTask; });
+        if (failures.Count > 0)
+        {
+            throw new AggregateException("Application shutdown did not complete cleanly.", failures);
+        }
     }
 
     /// <summary>

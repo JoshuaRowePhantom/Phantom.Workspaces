@@ -4,10 +4,10 @@ using Avalonia.Headless.XUnit;
 using Moq;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.Llm;
-using Phantom.Workspaces.Llm.Secrets;
+using Phantom.Workspaces.Llm.Core.Transport.Chat;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Llm.Trust;
 using Phantom.Workspaces.Services;
-using Phantom.Workspaces.Services.Secrets;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Logging;
 
@@ -16,23 +16,38 @@ namespace Phantom.Workspaces.Tests;
 // Issue #1403: AgentServicesComposition is the single composition root that produces the complete
 // AgentServices bundle for a launch. This test proves the bundle carries every service every launch
 // path needs, so no path can silently drop one (the root cause of #1401 and #1402).
-public sealed class AgentServicesCompositionTests
+public sealed class AgentServicesCompositionTests : MainGuiTest
 {
-    private static ApplicationServices CreateApplicationServices(object mcpOAuthOptions)
+    [Fact]
+    public void ComposeHostServicesRejectsMissingOwningBroker()
+    {
+        Assert.Throws<ArgumentNullException>(() => AgentServicesComposition.ComposeHostServices(
+            null!, NullLoggerFactory.Instance));
+    }
+
+    private static ApplicationServices CreateApplicationServices(
+        IMcpOAuthCredentialRequestCatalog mcpOAuthCredentials,
+        Func<AccessPresentationScope>? accessPresentationScopeProvider = null,
+        IRemoteCopilotProviderCatalog? remoteCopilotProviderCatalog = null)
         => new(
             MainWindowIntegrationTests.CreateTestRunningAgentChatTable(),
             new AgentPersistenceStoreCache(),
             NullLoggerFactory.Instance,
-            credentialPicker: new NullCredentialPicker(),
-            allowedSecretsStore: new AllowedSecretsStore(new AllowedSecretsStoreConfiguration()),
-            platformSecretStore: new NullPlatformSecretStore(),
-            mcpOAuthOptions: mcpOAuthOptions);
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>(),
+            mcpOAuthCredentials: mcpOAuthCredentials,
+            accessPresentationScope: accessPresentationScopeProvider)
+        {
+            RemoteCopilotProviderCatalog = remoteCopilotProviderCatalog,
+        };
 
     [AvaloniaFact(Timeout = 15_000)]
     public async Task AgentServicesComposition_Compose_ProducesCompleteBundle()
     {
-        var mcpOAuthOptions = new object();
-        var applicationServices = CreateApplicationServices(mcpOAuthOptions);
+        var mcpOAuthCredentials = Mock.Of<IMcpOAuthCredentialRequestCatalog>();
+        var phase = AccessPresentationScope.Bootstrap;
+        Func<AccessPresentationScope> presentationProvider = () => phase;
+        var catalog = new EnvironmentRemoteCopilotProviderCatalog();
+        var applicationServices = CreateApplicationServices(mcpOAuthCredentials, presentationProvider, catalog);
         await using var viewModel = MainWindowIntegrationTests.CreateTestMainWindowViewModel(
             applicationServices: applicationServices);
         await viewModel.InitializeAsync();
@@ -43,10 +58,13 @@ public sealed class AgentServicesCompositionTests
             NullLoggerFactory.Instance);
 
         // Every service the launch paths depend on is present in the one bundle.
-        Assert.NotNull(services.SecretProvider);
-        Assert.Same(applicationServices.SecretProvider, services.SecretProvider);
-        Assert.NotNull(services.McpOAuthOptions);
-        Assert.Same(mcpOAuthOptions, services.McpOAuthOptions);
+        Assert.NotNull(services.AccessBroker);
+        Assert.Same(applicationServices.AccessBroker, services.AccessBroker);
+        Assert.Same(mcpOAuthCredentials, services.McpOAuthCredentials);
+        Assert.Same(presentationProvider, services.AccessPresentationScopeProvider);
+        Assert.Equal(AccessPresentationScope.Bootstrap, services.AccessPresentationScope);
+        phase = AccessPresentationScope.Runtime;
+        Assert.Equal(AccessPresentationScope.Runtime, services.AccessPresentationScope);
         Assert.NotNull(services.ToolsetFactory);
         Assert.NotNull(services.ToolResourceFactory);
         Assert.NotNull(services.AccountUpsertService);
@@ -54,38 +72,79 @@ public sealed class AgentServicesCompositionTests
         Assert.NotNull(services.AgentPersistenceStoreOverride);
         Assert.NotNull(services.ProcessExecutor);
         Assert.NotNull(services.TrustProfilePolicyCompiler);
-        Assert.NotNull(services.RemoteCopilotProviderResolver);
+        Assert.Same(catalog, services.RemoteCopilotProviderCatalog);
+        Assert.Same(catalog, services.GetService(typeof(IRemoteCopilotProviderCatalog)));
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public async Task AgentServicesComposition_ComposeHostServices_CarriesSecretProviderAndMcpOAuthOptions()
+    public async Task AgentServicesComposition_ComposeHostServices_CarriesTypedBrokerAndMcpCatalog()
     {
-        var secretProvider = new object();
-        var mcpOAuthOptions = new object();
+        var accessBroker = Mock.Of<IAccessBroker>();
+        var mcpOAuthCredentials = Mock.Of<IMcpOAuthCredentialRequestCatalog>();
+        var catalog = new EnvironmentRemoteCopilotProviderCatalog();
 
-        var services = AgentServicesComposition.ComposeHostServices(secretProvider, mcpOAuthOptions, NullLoggerFactory.Instance);
+        var services = AgentServicesComposition.ComposeHostServices(
+            accessBroker,
+            NullLoggerFactory.Instance,
+            mcpOAuthCredentials: mcpOAuthCredentials,
+            remoteCopilotProviderCatalog: catalog);
 
-        Assert.Same(secretProvider, services.SecretProvider);
-        Assert.Same(mcpOAuthOptions, services.McpOAuthOptions);
+        Assert.Same(accessBroker, services.AccessBroker);
+        Assert.Same(mcpOAuthCredentials, services.McpOAuthCredentials);
         Assert.NotNull(services.ProcessExecutor);
         Assert.NotNull(services.TrustProfilePolicyCompiler);
-        Assert.NotNull(services.RemoteCopilotProviderResolver);
+        Assert.Same(catalog, services.RemoteCopilotProviderCatalog);
+        Assert.Same(catalog, services.GetService(typeof(IRemoteCopilotProviderCatalog)));
         await Task.CompletedTask;
+    }
+
+    [Fact]
+    public void AgentServicesComposition_UnconfiguredCatalog_RemainsUnavailable()
+    {
+        var services = AgentServicesComposition.ComposeHostServices(Mock.Of<IAccessBroker>(), NullLoggerFactory.Instance);
+        Assert.Null(services.RemoteCopilotProviderCatalog);
+        Assert.Null(services.GetService(typeof(IRemoteCopilotProviderCatalog)));
+        Assert.Null(services.GetService(typeof(object)));
+    }
+
+    [Fact]
+    public void AgentServicesComposition_RejectsMissingHostBroker()
+    {
+        Assert.Throws<ArgumentNullException>(() =>
+            AgentServicesComposition.ComposeHostServices(null!, NullLoggerFactory.Instance));
     }
 
     [Fact]
     public void AgentServicesComposition_ComposeHostServices_CarriesProcessLoggerFactory()
     {
         using var process = LoggerFactory.Create(builder => builder.AddProvider(new TestLoggerProvider()));
-        var services = AgentServicesComposition.ComposeHostServices(new object(), new object(), process);
+        var services = AgentServicesComposition.ComposeHostServices(Mock.Of<IAccessBroker>(), process);
         Assert.Same(process, services.LoggerFactory);
+    }
+
+    [Fact]
+    public void AgentServicesComposition_PresentationProvider_IsSharedWithoutFreezingHostPhase()
+    {
+        var phase = AccessPresentationScope.Bootstrap;
+        Func<AccessPresentationScope> provider = () => phase;
+        var services = AgentServicesComposition.ComposeHostServices(
+            Mock.Of<IAccessBroker>(),
+            NullLoggerFactory.Instance,
+            accessPresentationScopeProvider: provider);
+        Assert.Same(provider, services.AccessPresentationScopeProvider);
+        Assert.Equal(AccessPresentationScope.Bootstrap, services.AccessPresentationScope);
+        var session = services with { LogChat = true };
+        phase = AccessPresentationScope.Runtime;
+        Assert.Same(provider, session.AccessPresentationScopeProvider);
+        Assert.Equal(AccessPresentationScope.Runtime, session.AccessPresentationScope);
+        Assert.Equal(AccessPresentationScope.Runtime, new AgentServices().AccessPresentationScope);
     }
 
     [AvaloniaFact(Timeout = 15_000)]
     public async Task AgentServicesComposition_ComposeRuntimeHostServices_CarriesProcessLoggerFactory()
     {
         using var process = LoggerFactory.Create(builder => builder.AddProvider(new TestLoggerProvider()));
-        var applicationServices = CreateApplicationServices(new object());
+        var applicationServices = CreateApplicationServices(Mock.Of<IMcpOAuthCredentialRequestCatalog>());
         await using var viewModel = MainWindowIntegrationTests.CreateTestMainWindowViewModel(
             applicationServices: applicationServices);
         await viewModel.InitializeAsync();
@@ -113,7 +172,13 @@ public sealed class AgentServicesCompositionTests
     [AvaloniaFact(Timeout = 15_000)]
     public async Task AgentServicesComposition_ComposeRuntimeHostServices_CarriesRuntimeToolsWithoutReplacingPersistence()
     {
-        var applicationServices = CreateApplicationServices(new object());
+        var phase = AccessPresentationScope.Bootstrap;
+        Func<AccessPresentationScope> presentationProvider = () => phase;
+        var catalog = new EnvironmentRemoteCopilotProviderCatalog();
+        var applicationServices = CreateApplicationServices(
+            Mock.Of<IMcpOAuthCredentialRequestCatalog>(),
+            presentationProvider,
+            catalog);
         await using var viewModel = MainWindowIntegrationTests.CreateTestMainWindowViewModel(
             applicationServices: applicationServices);
         await viewModel.InitializeAsync();
@@ -123,6 +188,14 @@ public sealed class AgentServicesCompositionTests
             NullLoggerFactory.Instance);
 
         Assert.Null(services.AgentPersistenceStoreOverride);
+        Assert.Same(applicationServices.AccessBroker, services.AccessBroker);
+        Assert.Same(applicationServices.McpOAuthCredentials, services.McpOAuthCredentials);
+        Assert.Same(catalog, services.RemoteCopilotProviderCatalog);
+        Assert.Same(catalog, services.GetService(typeof(IRemoteCopilotProviderCatalog)));
+        Assert.Same(presentationProvider, services.AccessPresentationScopeProvider);
+        Assert.Equal(AccessPresentationScope.Bootstrap, services.AccessPresentationScope);
+        phase = AccessPresentationScope.Runtime;
+        Assert.Equal(AccessPresentationScope.Runtime, services.AccessPresentationScope);
         Assert.NotNull(services.ToolsetFactory);
         Assert.NotNull(services.ToolResourceFactory);
         Assert.NotNull(services.CurrentSessionContext);

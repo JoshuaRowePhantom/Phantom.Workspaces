@@ -55,6 +55,9 @@ public readonly record struct PersistedAgent
     /// (issue #1140). A missing value falls back to construction time.
     /// </summary>
     public DateTime? LastUpdatedUtc { get; init; }
+
+    /// <summary>Normalized child execution state; retained independently from its resumable history.</summary>
+    public string? SubAgentLifecycleState { get; init; }
 }
 
 public readonly record struct StoreRequestAgent
@@ -62,6 +65,8 @@ public readonly record struct StoreRequestAgent
     public required PersistedAgent Agent { get; init; }
 
     public ChatMessage[]? NewMessages { get; init; }
+
+    public bool IsSdkTranscriptWrite { get; init; }
 }
 
 public readonly record struct RestoreRequest
@@ -72,6 +77,7 @@ public readonly record struct RestoreRequest
 public readonly record struct ReadMessagesRequest
 {
     public required string AgentSessionId { get; init; }
+
+    /// <summary>Immutable display prefix captured before this runtime starts accepting messages.</summary>
+    public AgentDisplayHistorySnapshot? DisplayHistoryFence { get; init; }
 }
-
-

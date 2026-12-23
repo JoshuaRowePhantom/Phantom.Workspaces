@@ -4,6 +4,40 @@ namespace Phantom.Workspaces.Install.Tests;
 public sealed class CopilotWrapperPackagingTests
 {
     [Fact]
+    public async Task RuntimePayload_BrokerOwnedSyntheticCache_PublishesCompleteValidatedPayload()
+    {
+        using var original = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        using var project = new MxcRepositoryTestSupport.TestDirectory();
+        using var payload = new MxcRepositoryTestSupport.TestDirectory();
+        using var artifacts = new MxcRepositoryTestSupport.TestDirectory();
+        using var normal = new MxcRepositoryTestSupport.TestDirectory();
+        var cache = Path.Combine(project.Path, "obj", "mxcw", Path.GetFileName(original.CacheDirectory));
+        foreach (var source in Directory.EnumerateFiles(original.CacheDirectory, "*", SearchOption.AllDirectories))
+        {
+            var destination = Path.Combine(cache, Path.GetRelativePath(original.CacheDirectory, source));
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(source, destination);
+        }
+        File.WriteAllText(Path.Combine(project.Path, "obj", "mxcw.lock"), "");
+        var pointer = Path.Combine(project.Path, "prerequisite.path");
+        File.WriteAllText(pointer, cache);
+        using var synthetic = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite(pointer);
+        var manifestHash = MxcRepositoryTestSupport.ComputeSha256(synthetic.ManifestFile);
+        var result = await MxcRepositoryTestSupport.InvokeAsync("dotnet",
+            MxcRepositoryTestSupport.CreateCopilotRuntimePayloadArguments(
+                payload.Path, artifacts.Path, normal.Path, synthetic));
+        Assert.True(result.ExitCode == 0, result.StandardOutput + result.StandardError);
+        var native = Path.Combine(payload.Path, "runtimes", "win-x64", "native");
+        foreach (var name in new[] { "phantom-copilot-wrapper.exe", "copilot.exe", "copilot-runtime.exe",
+                     "copilot_runtime.dll", "runtime.node", "mxc_ffi.dll", "plm.exe", "LICENSE.md", "MXC-LICENSE.md" })
+            Assert.Equal(synthetic.ArtifactSha256("prepared/" + name),
+                MxcRepositoryTestSupport.ComputeSha256(Path.Combine(native, name)));
+        Assert.Empty(Directory.GetFileSystemEntries(normal.Path));
+        Assert.Equal(cache, File.ReadAllText(pointer));
+        Assert.Equal(manifestHash, MxcRepositoryTestSupport.ComputeSha256(synthetic.ManifestFile));
+    }
+
+    [Fact]
     public void RuntimePayload_CommandUsesFocusedIsolatedNonReusableBuild()
     {
         using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
@@ -217,21 +251,96 @@ public sealed class CopilotWrapperPackagingTests
         Assert.Contains("Release zip runtime payload validation passed", validation.StandardOutput);
     }
 
-    [Fact]
-    public async Task InstalledPayload_SdkClientStartup_SucceedsFromCurrentNativeDirectory()
+    [Theory]
+    [InlineData("")]
+    [InlineData("invalid-inherited-connection")]
+    public async Task CopilotRuntimePayload_CompatibleSdkAndRuntime_StartsSdkClient(
+        string inheritedConnection)
     {
         using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
         await using var payload = CreateValidatorPayload(prerequisite);
         CopyStagedSdkAssets(prerequisite, payload.Path);
 
+        await using var scripts = new MxcRepositoryTestSupport.TestDirectory();
+        var script = Path.Combine(scripts.Path, "validate-payload.ps1");
+        await File.WriteAllTextAsync(script, """
+            param($Validator, $Payload, $InheritedCli, $InheritedConnection)
+            $env:COPILOT_CLI_PATH = $InheritedCli
+            $env:COPILOT_SDK_DEFAULT_CONNECTION = $InheritedConnection
+            & $Validator -PayloadDirectory $Payload -RuntimeIdentifier win-x64
+            exit $LASTEXITCODE
+            """);
         var validation = await MxcRepositoryTestSupport.InvokePowerShellAsync(
-            Path.Combine(MxcRepositoryTestSupport.Root.FullName, "packaging", "validate",
-                "Assert-CopilotRuntimePayload.ps1"),
+            script,
             new MxcRepositoryTestSupport.InvocationOptions { Timeout = TimeSpan.FromSeconds(90) },
-            "-PayloadDirectory", payload.Path, "-RuntimeIdentifier", "win-x64");
+            "-Validator", Path.Combine(MxcRepositoryTestSupport.Root.FullName, "packaging", "validate",
+                "Assert-CopilotRuntimePayload.ps1"),
+            "-Payload", payload.Path,
+            "-InheritedCli", Path.Combine(scripts.Path, "not-the-payload.exe"),
+            "-InheritedConnection", inheritedConnection);
         Assert.True(validation.ExitCode == 0,
             $"SDK startup failed.\nSTDOUT:\n{validation.StandardOutput}\nSTDERR:\n{validation.StandardError}");
         Assert.Contains("Copilot SDK StartAsync succeeded", validation.StandardOutput);
+    }
+
+    [Fact]
+    public async Task CopilotRuntimePayload_MissingPayloadCli_DoesNotFallBackToInheritedRuntime()
+    {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        await using var payload = new MxcRepositoryTestSupport.TestDirectory();
+        await using var scripts = new MxcRepositoryTestSupport.TestDirectory();
+        var script = Path.Combine(scripts.Path, "probe-missing-payload.ps1");
+        await File.WriteAllTextAsync(script, """
+            param($Probe, $Payload, $InheritedCli)
+            $env:COPILOT_CLI_PATH = $InheritedCli
+            $env:COPILOT_SDK_DEFAULT_CONNECTION = 'stdio'
+            dotnet run --disable-build-servers -p:UseSharedCompilation=false --project $Probe --configuration Release -- $Payload
+            exit $LASTEXITCODE
+            """);
+        var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
+            script,
+            new MxcRepositoryTestSupport.InvocationOptions { Timeout = TimeSpan.FromSeconds(90) },
+            "-Probe", Path.Combine(MxcRepositoryTestSupport.Root.FullName, "packaging", "validate",
+                "CopilotSdkStartupProbe", "CopilotSdkStartupProbe.csproj"),
+            "-Payload", payload.Path, "-InheritedCli", prerequisite.CopilotExecutable);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.DoesNotContain("Copilot SDK StartAsync succeeded", result.StandardOutput);
+        Assert.Contains(Path.Combine(payload.Path, "runtimes", "win-x64", "native", "copilot.exe"),
+            result.StandardOutput + result.StandardError);
+    }
+
+    [Fact]
+    public async Task CopilotRuntimePayload_IncompatibleProtocol_ReportsStartupFailure()
+    {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        await using var payload = CreateValidatorPayload(prerequisite);
+        await using var scripts = new MxcRepositoryTestSupport.TestDirectory();
+        var validatorDirectory = Path.Combine(MxcRepositoryTestSupport.Root.FullName, "packaging", "validate");
+        var validator = Path.Combine(scripts.Path, "Assert-CopilotRuntimePayload.ps1");
+        File.Copy(Path.Combine(validatorDirectory, "Assert-CopilotRuntimePayload.ps1"), validator);
+        var boundedRunner = Path.Combine(validatorDirectory, "Invoke-BoundedProcess.ps1");
+        await File.WriteAllTextAsync(Path.Combine(scripts.Path, "Invoke-BoundedProcess.ps1"), $$"""
+            param($FileName, $ProcessArguments, $TimeoutSeconds, $StorageScope, $SyntheticCopilotEnvironment)
+            if ($FileName -eq 'dotnet') {
+                [pscustomobject]@{
+                    ExitCode = 1
+                    StandardOutput = ''
+                    StandardError = 'SDK protocol version mismatch: SDK supports versions 3-3, but server reports version 4.'
+                }
+            } else {
+                & '{{EscapePowerShellLiteral(boundedRunner)}}' @PSBoundParameters
+            }
+            """);
+        var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
+            validator, new MxcRepositoryTestSupport.InvocationOptions { Timeout = TimeSpan.FromSeconds(90) },
+            "-PayloadDirectory", payload.Path, "-RuntimeIdentifier", "win-x64",
+            "-RepositoryRoot", MxcRepositoryTestSupport.Root.FullName);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("Installed payload Copilot SDK StartAsync failed", result.StandardOutput + result.StandardError);
+        Assert.Contains("server reports version 4", result.StandardOutput + result.StandardError);
+        Assert.DoesNotContain("Copilot runtime payload validation passed", result.StandardOutput);
     }
 
     private static void CopyStagedSdkAssets(
@@ -450,11 +559,10 @@ public sealed class CopilotWrapperPackagingTests
         await using var payload = new MxcRepositoryTestSupport.TestDirectory();
         await using var buildArtifacts = new MxcRepositoryTestSupport.TestDirectory();
         await using var normalOutput = new MxcRepositoryTestSupport.TestDirectory();
-        var fingerprint = RandomFingerprint();
+        var fingerprint = ScenarioFingerprint();
         var preparedDirectory = CreateCanonicalPreparedDirectory(
             prerequisite,
             fingerprint);
-        try
         {
             var result = await MxcRepositoryTestSupport.InvokeAsync(
                 "dotnet",
@@ -462,20 +570,15 @@ public sealed class CopilotWrapperPackagingTests
                     payload.Path,
                     buildArtifacts.Path,
                     normalOutput.Path,
-                    prerequisite,
+                    prerequisite with { CacheDirectory = Path.GetDirectoryName(preparedDirectory)! },
                     preparedDirectory: preparedDirectory,
                     preparedFingerprint: fingerprint));
 
             Assert.NotEqual(0, result.ExitCode);
-            Assert.Contains(
+            Assert.True((result.StandardError + result.StandardOutput).Contains(
                 "prepared Copilot payload fingerprint file does not exist",
-                result.StandardError + result.StandardOutput,
-                StringComparison.OrdinalIgnoreCase);
+                StringComparison.OrdinalIgnoreCase), result.StandardError + result.StandardOutput);
             Assert.Empty(Directory.EnumerateFileSystemEntries(payload.Path));
-        }
-        finally
-        {
-            Directory.Delete(Path.GetDirectoryName(preparedDirectory)!, recursive: true);
         }
     }
 
@@ -486,14 +589,13 @@ public sealed class CopilotWrapperPackagingTests
         await using var payload = new MxcRepositoryTestSupport.TestDirectory();
         await using var buildArtifacts = new MxcRepositoryTestSupport.TestDirectory();
         await using var normalOutput = new MxcRepositoryTestSupport.TestDirectory();
-        var fingerprint = RandomFingerprint();
+        var fingerprint = ScenarioFingerprint();
         var preparedDirectory = CreateCanonicalPreparedDirectory(
             prerequisite,
             fingerprint);
         File.WriteAllText(
             Path.Combine(Path.GetDirectoryName(preparedDirectory)!, "prerequisite.fingerprint"),
             new string('0', 64));
-        try
         {
             var result = await MxcRepositoryTestSupport.InvokeAsync(
                 "dotnet",
@@ -501,20 +603,15 @@ public sealed class CopilotWrapperPackagingTests
                     payload.Path,
                     buildArtifacts.Path,
                     normalOutput.Path,
-                    prerequisite,
+                    prerequisite with { CacheDirectory = Path.GetDirectoryName(preparedDirectory)! },
                     preparedDirectory: preparedDirectory,
                     preparedFingerprint: fingerprint));
 
             Assert.NotEqual(0, result.ExitCode);
-            Assert.Contains(
+            Assert.True((result.StandardError + result.StandardOutput).Contains(
                 "prepared Copilot payload fingerprint does not match",
-                result.StandardError + result.StandardOutput,
-                StringComparison.OrdinalIgnoreCase);
+                StringComparison.OrdinalIgnoreCase), result.StandardError + result.StandardOutput);
             Assert.Empty(Directory.EnumerateFileSystemEntries(payload.Path));
-        }
-        finally
-        {
-            Directory.Delete(Path.GetDirectoryName(preparedDirectory)!, recursive: true);
         }
     }
 
@@ -594,22 +691,31 @@ public sealed class CopilotWrapperPackagingTests
         Assert.Empty(Directory.EnumerateFileSystemEntries(payload.Path));
     }
 
-    [Fact]
-    public async Task RuntimePayload_PreparedPropertiesWithoutTestOptIn_FailClosed()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RuntimePayload_PreparedPropertiesWithoutTestOptIn_FailClosed(bool customCacheProject)
     {
         using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
         await using var payload = new MxcRepositoryTestSupport.TestDirectory();
         await using var buildArtifacts = new MxcRepositoryTestSupport.TestDirectory();
         await using var normalOutput = new MxcRepositoryTestSupport.TestDirectory();
 
-        var result = await MxcRepositoryTestSupport.InvokeAsync(
-            "dotnet",
-            MxcRepositoryTestSupport.CreateCopilotRuntimePayloadArguments(
+        var arguments = MxcRepositoryTestSupport.CreateCopilotRuntimePayloadArguments(
                 payload.Path,
                 buildArtifacts.Path,
                 normalOutput.Path,
                 prerequisite,
-                usePreparedPayload: false));
+                usePreparedPayload: false);
+        if (customCacheProject)
+            arguments =
+            [
+                .. arguments.Where(argument =>
+                    !argument.StartsWith("-p:Prepared", StringComparison.Ordinal) &&
+                    !argument.StartsWith("-p:UsePrepared", StringComparison.Ordinal)),
+                $"-p:PreparedCopilotPayloadProjectDirectory={payload.Path}"
+            ];
+        var result = await MxcRepositoryTestSupport.InvokeAsync("dotnet", arguments);
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains(
@@ -764,16 +870,19 @@ public sealed class CopilotWrapperPackagingTests
         writer.Write((ushort)(characteristics & ~0x0002));
     }
 
-    private static string RandomFingerprint() =>
+    private static string ScenarioFingerprint([System.Runtime.CompilerServices.CallerMemberName] string scenario = "") =>
         Convert.ToHexString(
-            System.Security.Cryptography.SHA256.HashData(Guid.NewGuid().ToByteArray()))
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(scenario)))
             .ToLowerInvariant();
 
     private static string CreateCanonicalPreparedDirectory(
         MxcRepositoryTestSupport.CopilotWrapperPrerequisite prerequisite,
         string fingerprint)
     {
-        var cacheRoot = Directory.GetParent(prerequisite.CacheDirectory)!.FullName;
+        using var owner = Phantom.Workspaces.Testing.TempDirectory.ForTest("prepared");
+        File.WriteAllText(Path.Combine(owner.Path, "Install.Tests.csproj"),
+            """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+        var cacheRoot = Path.Combine(owner.Path, "obj", "mxcw");
         var cacheDirectory = Path.Combine(cacheRoot, fingerprint[..16]);
         Assert.False(Directory.Exists(cacheDirectory));
         var preparedDirectory = Path.Combine(cacheDirectory, "prepared");

@@ -5,5 +5,12 @@
              x:CompileBindings="False"
              x:DataType="vm:AgentViewModel"
              Classes="agent-chat-output-root">
-    <Border x:Name="BrowserHost" />
+    <DockPanel>
+        <Border x:Name="OutputFailureBanner" DockPanel.Dock="Top" IsVisible="False"
+                Padding="8">
+            <TextBlock Text="Chat display stopped updating. Reopen this conversation to reconnect. Do not resend accepted messages."
+                       TextWrapping="Wrap" FontWeight="SemiBold"/>
+        </Border>
+        <Border x:Name="BrowserHost" />
+    </DockPanel>
 </UserControl>

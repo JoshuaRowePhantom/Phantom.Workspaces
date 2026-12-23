@@ -8,7 +8,7 @@ using Phantom.Workspaces.ViewModels;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class OpenAssociatedWorkspaceShortcutHandlerTests
+public sealed class OpenAssociatedWorkspaceShortcutHandlerTests : MainGuiTest
 {
     [AvaloniaFact(Timeout = 15_000)]
     public async Task ShouldApplyTo_EntityWithRelatedWorkspace_ReturnsTrue()

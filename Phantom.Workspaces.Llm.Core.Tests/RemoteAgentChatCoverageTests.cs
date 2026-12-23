@@ -12,6 +12,52 @@ namespace Phantom.Workspaces.Llm.Tests;
 
 public sealed partial class RemoteAgentChatTests
 {
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(1L)]
+    public async Task InputQueues_NonadvancingStreamRevision_RejectsWithoutMutation(long revision)
+    {
+        var transport = new TestTransport();
+        await using var client = new RemoteAgentSessionClient(transport);
+        var scheduler = new ManuallyReversedTaskScheduler();
+        var attaching = RemoteAgentChat.AttachAsync(new()
+        {
+            Client = client,
+            OpenRequest = AgentSessionProtocolCodecTests.Open(),
+            ForegroundScheduler = scheduler,
+        }, CancellationToken.None);
+        await transport.SendAsync(Frame(1, new SessionSnapshotEvent
+        {
+            Snapshot = AgentSessionProtocolCodecTests.Snapshot(),
+        }));
+        await scheduler.Queued;
+        scheduler.RunNewest();
+        var chat = await attaching;
+        var baseline = chat.InputQueues.Snapshot;
+        Assert.Equal(1, baseline.Revision);
+        var queues = chat.InputQueues.Queues.ToArray();
+        var changes = 0;
+        chat.InputQueues.Changed += (_, _) => changes++;
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.FrameReceived += (_, frame) =>
+        {
+            if (frame.Sequence == 2) admitted.TrySetResult();
+        };
+        await transport.SendAsync(Frame(2, new QueueChangedEvent
+        {
+            Revision = revision, Queues = [], RemovedQueueIds = ["default"],
+        }));
+        await admitted.Task;
+        await scheduler.Queued;
+        scheduler.RunNewest();
+        var error = await Assert.ThrowsAsync<RemoteAgentProtocolException>(() => chat.DisposeAsync().AsTask());
+        Assert.Equal("Queue revision did not advance.", error.Message);
+        Assert.Equal(baseline, chat.InputQueues.Snapshot);
+        Assert.Equal(queues, chat.InputQueues.Queues);
+        Assert.Equal(0, changes);
+        Assert.True(transport.ChannelDisposed);
+    }
+
     [Fact]
     public async Task RemoteAgentChat_SubagentsSnapshot_ExposesStableChildIdentity()
     {
@@ -99,8 +145,11 @@ public sealed partial class RemoteAgentChatTests
         Assert.Equal("history", a.Description);
     }
 
-    [Fact]
-    public async Task RemoteAgentChat_IdleChildSnapshotAndUpdate_RemainsNonrunningAfterReconnect()
+    [Theory]
+    [InlineData(AgentChatCompletionState.Succeeded)]
+    [InlineData(AgentChatCompletionState.Unknown)]
+    [InlineData(AgentChatCompletionState.Failed)]
+    public async Task RemoteAgentChat_IdleChildSnapshotAndUpdate_RemainsNonrunningAfterReconnect(AgentChatCompletionState outcome)
     {
         static JsonElement Child(AgentChatCompletionState state) => JsonSerializer.SerializeToElement(new
         {
@@ -125,12 +174,12 @@ public sealed partial class RemoteAgentChatTests
         var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         original.CompletionStateChanged += (_, _) =>
         {
-            if (original.CompletionState == AgentChatCompletionState.Succeeded)
+            if (original.CompletionState == outcome)
                 changed.TrySetResult();
         };
         await transport.SendAsync(Frame(2, new SubagentsChangedEvent
         {
-            Subagents = [Child(AgentChatCompletionState.Succeeded)],
+            Subagents = [Child(outcome)],
         }));
         await changed.Task;
         Assert.Same(original, Assert.Single(chat.SubAgents));
@@ -138,7 +187,7 @@ public sealed partial class RemoteAgentChatTests
         var reloaded = Event(chat, nameof(chat.InformationChanged));
         await transport.SendAsync(Frame(3, new SessionSnapshotEvent
         {
-            Snapshot = AgentSessionProtocolCodecTests.Snapshot() with { Subagents = [Child(AgentChatCompletionState.Succeeded)] },
+            Snapshot = AgentSessionProtocolCodecTests.Snapshot() with { Subagents = [Child(outcome)] },
         }));
         await transport.SendAsync(Frame(4, new AgentInformationChangedEvent
         {
@@ -146,7 +195,7 @@ public sealed partial class RemoteAgentChatTests
         }));
         await reloaded;
         Assert.Same(original, Assert.Single(chat.SubAgents));
-        Assert.Equal(AgentChatCompletionState.Succeeded, Assert.Single(chat.SubAgents).CompletionState);
+        Assert.Equal(outcome, Assert.Single(chat.SubAgents).CompletionState);
     }
 
     [Fact]
@@ -378,7 +427,10 @@ public sealed partial class RemoteAgentChatTests
         await transport.SendAsync(Frame(3, new BusyChangedEvent { IsBusy = false }));
         await clientReceivedBoth.Task;
 
+        await scheduler.Queued;
         scheduler.RunNewest();
+        Assert.True(chat.IsBusy);
+        await scheduler.Queued;
         scheduler.RunNewest();
         Assert.False(chat.IsBusy);
     }
@@ -643,6 +695,53 @@ public sealed partial class RemoteAgentChatTests
             Assert.Empty(chat.Modals);
             Assert.False(chat.IsBusy);
         }
+    }
+
+    [Fact]
+    public async Task TerminateAsync_AdmissionFailure_RetiresConcurrentDisposalAndPreservesFailure()
+    {
+        var (transport, chat) = await AttachAsync();
+        var failure = new InvalidOperationException("Synthetic terminal admission failure.");
+        chat.BeforeFrameAdmissionAsync = (frame, _) =>
+            frame.Type == "session-terminal" ? Task.FromException(failure) : Task.CompletedTask;
+        var operation = chat.TerminateAsync();
+        var command = AgentSessionProtocolCodec.DeserializeCommand(await transport.Outgoing.ReadAsync());
+        var disposal = chat.DisposeAsync().AsTask();
+        Assert.False(disposal.IsCompleted);
+        await transport.SendAsync(Frame(2, new SessionTerminalEvent
+        {
+            Reason = "done", CompletionState = JsonSerializer.SerializeToElement(new { stopped = true }),
+        }, command.CorrelationId));
+        Assert.Same(failure, await Record.ExceptionAsync(() => operation));
+        Assert.Same(failure, await Record.ExceptionAsync(() => disposal));
+        Assert.True(transport.ChannelDisposed);
+    }
+
+    [Fact]
+    public async Task TerminateAsync_ProjectionFailure_RetiresConcurrentDisposalAndPreservesFailure()
+    {
+        var (transport, chat) = await AttachAsync();
+        var failure = new InvalidOperationException("Synthetic terminal projection failure.");
+        void FailTerminalProjection(object? sender, EventArgs args)
+        {
+            chat.RuntimeStateChanged -= FailTerminalProjection;
+            throw failure;
+        }
+        chat.RuntimeStateChanged += FailTerminalProjection;
+        var operation = chat.TerminateAsync();
+        var command = AgentSessionProtocolCodec.DeserializeCommand(await transport.Outgoing.ReadAsync());
+        var disposal = chat.DisposeAsync().AsTask();
+        Assert.False(disposal.IsCompleted);
+        await transport.SendAsync(Frame(2, new SessionTerminalEvent
+        {
+            Reason = "done", CompletionState = JsonSerializer.SerializeToElement(new { stopped = true }),
+        }, command.CorrelationId));
+        Assert.Same(failure, await Record.ExceptionAsync(() => operation));
+        var retirementFailure = await Record.ExceptionAsync(() => disposal);
+        if (retirementFailure is AggregateException aggregate)
+            Assert.All(aggregate.Flatten().InnerExceptions, error => Assert.Same(failure, error));
+        else Assert.Same(failure, retirementFailure);
+        Assert.True(transport.ChannelDisposed);
     }
 
     [Fact]

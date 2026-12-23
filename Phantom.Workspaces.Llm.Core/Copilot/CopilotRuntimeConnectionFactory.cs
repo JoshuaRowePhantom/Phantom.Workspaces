@@ -128,15 +128,13 @@ public sealed class CopilotRuntimeConnectionFactory : ICopilotRuntimeConnectionF
     private string ResolveRealCliPath(string? cliPath)
     {
         var path = string.IsNullOrWhiteSpace(cliPath)
-            ? Path.Combine(
-                this.baseDirectory,
-                "runtimes",
-                this.runtimeIdentifier,
-                "native",
-                "copilot.exe")
+            ? GetBundledCliPath(this.baseDirectory, this.runtimeIdentifier)
             : cliPath;
         return Path.GetFullPath(path);
     }
+
+    internal static string GetBundledCliPath(string baseDirectory, string runtimeIdentifier) =>
+        Path.Combine(baseDirectory, "runtimes", runtimeIdentifier, "native", "copilot.exe");
 
     private static void ValidateNormalExecutable(string path, string description)
     {

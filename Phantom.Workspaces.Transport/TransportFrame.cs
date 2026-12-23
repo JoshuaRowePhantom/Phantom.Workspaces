@@ -59,6 +59,10 @@ public sealed record TransportFrame
     [JsonPropertyName("request")]
     public JsonElement? Request { get; init; }
 
+    [JsonPropertyName("acknowledged-lifetime")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AcknowledgedLifetime { get; init; }
+
     /// <summary>
     /// Frame type constants.
     /// </summary>

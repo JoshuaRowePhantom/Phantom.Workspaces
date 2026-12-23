@@ -94,7 +94,7 @@ public sealed class AgentSessionRequestShapeTests
         var peer = new TransportPeerIdentity { AuthenticationScheme = "test", StablePeerId = "peer" };
         var open = new AgentSessionOpenRequest
         {
-            ProtocolVersion = 1,
+            ProtocolVersion = Phantom.Workspaces.Llm.Remote.AgentSessionProtocol.Version,
             AgentSessionId = "session",
             ExpectedOwningProfileEntityId = Guid.NewGuid().ToString(),
             ExpectedOwnershipGeneration = 1,

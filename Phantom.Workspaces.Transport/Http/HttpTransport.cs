@@ -8,20 +8,26 @@ namespace Phantom.Workspaces.Transport.Http;
 
 public sealed class HttpTransport : ITransport
 {
-    private static readonly TimeSpan ReadDrainTimeout = TimeSpan.FromSeconds(5);
-
     private readonly WebSocket socket;
     private readonly ConcurrentDictionary<string, HttpTransportChannel> channels = new();
     private readonly ConcurrentDictionary<string, HttpTransportStream> streams = new();
     private readonly SemaphoreSlim sendLock = new(1, 1);
+    private readonly SemaphoreSlim acknowledgedChannelCapacity = new(8, 8);
+    private readonly SemaphoreSlim retirementQueryCapacity = new(8, 8);
+    private readonly ChannelRecoveryControlClient recoveryControls = new();
+    private readonly ChannelRecoveryControlSends ordinaryCloseSends = new();
     private readonly CancellationTokenSource keepaliveShutdown = new();
     private readonly Task readLoop;
     private readonly Task keepaliveLoop;
+    private readonly Lazy<Task> retirement;
     private int disposed;
+    private readonly object admissionGate = new();
+    private Task? controlDrain;
 
     public HttpTransport(WebSocket socket, TimeSpan? keepaliveInterval = null)
     {
         this.socket = socket ?? throw new ArgumentNullException(nameof(socket));
+        this.retirement = new(this.RetireAsync);
         this.readLoop = Task.Run(this.ReadLoopAsync);
         this.keepaliveLoop = Task.Run(() => this.KeepaliveLoopAsync(keepaliveInterval ?? TimeSpan.FromSeconds(30)));
     }
@@ -29,9 +35,23 @@ public sealed class HttpTransport : ITransport
     public async Task<IMessageChannel> ConnectToMessageChannelAsync(JsonElement request, CancellationToken ct = default)
     {
         this.ThrowIfDisposed();
-        var channelId = Guid.NewGuid().ToString("D");
-        var channel = new HttpTransportChannel(this, channelId);
-        this.channels[channelId] = channel;
+        var acknowledged = AcknowledgedChannelLifetime.IsRequested(request);
+        var retirementQuery = MessageChannelRecoveryTicket.IsRetirementQuery(request);
+        var ticket = MessageChannelRecoveryTicket.Read(request);
+        if (acknowledged) await (retirementQuery ? this.retirementQueryCapacity : this.acknowledgedChannelCapacity)
+            .WaitAsync(ct).ConfigureAwait(false);
+        var channelId = (ticket?.AllocationId ?? Guid.NewGuid()).ToString("D");
+        var channel = new HttpTransportChannel(this, channelId, acknowledged, retirementQuery)
+        { OpenCorrelationId = ChannelOpenRejectedException.ReadCorrelation(request) };
+        lock (this.admissionGate)
+        {
+            if (this.controlDrain is not null || Volatile.Read(ref this.disposed) != 0)
+            {
+                if (acknowledged) (retirementQuery ? this.retirementQueryCapacity : this.acknowledgedChannelCapacity).Release();
+                throw new ObjectDisposedException(nameof(HttpTransport));
+            }
+            this.channels[channelId] = channel;
+        }
 
         try
         {
@@ -42,9 +62,15 @@ public sealed class HttpTransport : ITransport
                 Request = request.Clone(),
             }, ct).ConfigureAwait(false);
         }
-        catch
+        catch (Exception primary)
         {
-            this.channels.TryRemove(channelId, out _);
+            if (ticket is not null) throw new RecoverableChannelOpenException(primary, channel);
+            if (channel.IsAcknowledged)
+            {
+                try { await channel.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception cleanup) { throw new AggregateException("Channel open and retirement failed.", primary, cleanup); }
+            }
+            else this.channels.TryRemove(channelId, out _);
             throw;
         }
 
@@ -92,8 +118,60 @@ public sealed class HttpTransport : ITransport
             Payload = payload.Clone(),
         }, ct);
 
-    internal Task SendChannelCloseAsync(string channelId, CancellationToken ct)
-        => this.SendFrameAsync(new TransportFrame { Type = TransportFrame.Types.ChannelClose, ChannelId = channelId }, ct);
+    internal Func<Task>? BeforeRecoveryControlSendAsync { get; set; }
+    internal Action<string>? RecoveryControlObserved { get; set; }
+
+    internal Task<JsonElement> RecoverAsync(string channelId, Guid operationId, JsonElement request,
+        CancellationToken cancellationToken, Func<Func<Task>, Task> admitSend)
+        => this.recoveryControls.RequestAsync(channelId, operationId, request, payload => admitSend(async () =>
+        {
+            void Observe(string stage) => this.RecoveryControlObserved?.Invoke(
+                $"CONTROL channel={channelId}; operation={operationId}; bank={ChannelRecoveryControlRequest.Bank(request)}; {stage}");
+            Observe("write-owner-enter");
+            if (this.BeforeRecoveryControlSendAsync is { } beforeSend)
+                await beforeSend().ConfigureAwait(false);
+            try
+            {
+                await this.SendFrameAsync(new()
+                {
+                    Type = "channel-recovery-control", ChannelId = channelId, Payload = payload,
+                }, CancellationToken.None, Observe).ConfigureAwait(false);
+                Observe("write-completed");
+            }
+            catch (PhysicalControlWriteInterruptedException error) when (ChannelRecoveryControlRequest.IsAttachmentDeliveryCredit(request))
+            {
+                Observe($"write-failed={error.GetType().Name}");
+                throw new MainDeliveryCreditWriteLostException(channelId, operationId, error);
+            }
+            catch (Exception error) { Observe($"write-failed={error.GetType().Name}"); throw; }
+            finally { Observe("write-owner-drained"); }
+        }), cancellationToken);
+
+    internal Task SendChannelCloseAsync(string channelId, CancellationToken ct, bool acknowledged = false)
+    {
+        Task SendAsync() => this.SendFrameAsync(new TransportFrame
+        {
+            Type = TransportFrame.Types.ChannelClose, ChannelId = channelId, AcknowledgedLifetime = acknowledged,
+        }, ct);
+        if (acknowledged) return SendAsync();
+        // Physical retirement owns later ordinary closes, but never a signed allocation receipt.
+        return this.ordinaryCloseSends.TryReserve(out var owner)
+            ? owner!.RunAsync(SendAsync) : Task.CompletedTask;
+    }
+
+    internal void ReleaseAcknowledgedChannel(string id, HttpTransportChannel channel, bool retirementQuery)
+    {
+        this.channels.TryRemove(new KeyValuePair<string, HttpTransportChannel>(id, channel));
+        (retirementQuery ? this.retirementQueryCapacity : this.acknowledgedChannelCapacity).Release();
+    }
+
+    internal void EndRecoveryCarrier(string id, HttpTransportChannel channel)
+    {
+        if (!channel.IsAcknowledged)
+            this.channels.TryRemove(new KeyValuePair<string, HttpTransportChannel>(id, channel));
+        this.recoveryControls.CloseAttachmentCarrier(id,
+            new EndOfStreamException("The logical CONTROL carrier's admitted sends have drained."));
+    }
 
     internal Task SendStreamDataAsync(string streamId, ReadOnlyMemory<byte> payload, CancellationToken ct)
         => this.SendFrameAsync(new TransportFrame
@@ -106,71 +184,87 @@ public sealed class HttpTransport : ITransport
     internal Task SendStreamCloseAsync(string streamId, CancellationToken ct)
         => this.SendFrameAsync(new TransportFrame { Type = TransportFrame.Types.StreamClose, StreamId = streamId }, ct);
 
-    public async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref this.disposed, 1) != 0)
-        {
-            return;
-        }
+    public ValueTask DisposeAsync() => new(this.retirement.Value);
 
+    private async Task RetireAsync()
+    {
+        Volatile.Write(ref this.disposed, 1);
+        this.CloseControlAdmission();
+        var ordinaryCloseDrain = this.ordinaryCloseSends.Close();
         try
         {
-            if (this.socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            await ordinaryCloseDrain.ConfigureAwait(false);
+            try
             {
-                await this.SendFrameAsync(new TransportFrame { Type = TransportFrame.Types.TransportClose }, CancellationToken.None).ConfigureAwait(false);
-                await this.socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "disposed", CancellationToken.None).ConfigureAwait(false);
+                if (this.socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                {
+                    await this.SendFrameAsync(new TransportFrame { Type = TransportFrame.Types.TransportClose }, CancellationToken.None).ConfigureAwait(false);
+                    await this.sendLock.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        await this.socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "disposed", CancellationToken.None).ConfigureAwait(false);
+                    }
+                    finally { this.sendLock.Release(); }
+                }
+            }
+            catch
+            {
             }
         }
-        catch
+        finally
         {
-        }
+            this.keepaliveShutdown.Cancel();
 
-        this.keepaliveShutdown.Cancel();
+            // Force the read loop to exit while letting it drain any frames already
+            // buffered on the socket first. Disposing the socket signals EOF /
+            // aborts pending ReceiveAsync calls, so the read loop dispatches any
+            // remaining inbound frames (delivering them to their channels/streams)
+            // before returning. Only AFTER that draining is complete do we call
+            // CompleteAll, so channels never lose an inbound ChannelMessage /
+            // streams never lose an inbound StreamData that had already been
+            // received when dispose was requested.
+            try
+            {
+                this.socket.Dispose();
+            }
+            catch
+            {
+            }
 
-        // Force the read loop to exit while letting it drain any frames already
-        // buffered on the socket first. Disposing the socket signals EOF /
-        // aborts pending ReceiveAsync calls, so the read loop dispatches any
-        // remaining inbound frames (delivering them to their channels/streams)
-        // before returning. Only AFTER that draining is complete do we call
-        // CompleteAll, so channels never lose an inbound ChannelMessage /
-        // streams never lose an inbound StreamData that had already been
-        // received when dispose was requested.
-        try
-        {
-            this.socket.Dispose();
-        }
-        catch
-        {
-        }
+            await Task.WhenAll(this.readLoop, this.keepaliveLoop).ConfigureAwait(false);
 
-        try
-        {
-            await this.readLoop.WaitAsync(ReadDrainTimeout).ConfigureAwait(false);
+            this.CompleteAll(new ObjectDisposedException(nameof(HttpTransport)));
+            try { await Task.WhenAll(ordinaryCloseDrain, this.controlDrain!).ConfigureAwait(false); }
+            finally
+            {
+                this.keepaliveShutdown.Dispose();
+                this.sendLock.Dispose();
+            }
         }
-        catch
-        {
-        }
-
-        try
-        {
-            await this.keepaliveLoop.WaitAsync(ReadDrainTimeout).ConfigureAwait(false);
-        }
-        catch
-        {
-        }
-
-        this.CompleteAll(new ObjectDisposedException(nameof(HttpTransport)));
-        this.keepaliveShutdown.Dispose();
-        this.sendLock.Dispose();
     }
 
-    private async Task SendFrameAsync(TransportFrame frame, CancellationToken ct)
+    private async Task SendFrameAsync(TransportFrame frame, CancellationToken ct, Action<string>? observe = null)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(frame);
         await this.sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await this.socket.SendAsync(bytes, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+            observe?.Invoke("socket-write-enter");
+            try { await this.socket.SendAsync(bytes, WebSocketMessageType.Text, true, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException error)
+            {
+                observe?.Invoke($"socket-write-canceled; suppliedRequested={ct.IsCancellationRequested}; tokenMatches={error.CancellationToken == ct}; errorCanCancel={error.CancellationToken.CanBeCanceled}; state={this.socket.State}");
+                if (frame.Type == "channel-recovery-control" && !ct.CanBeCanceled &&
+                    error.CancellationToken == ct && this.socket.State is WebSocketState.Aborted or WebSocketState.Closed)
+                    throw new PhysicalControlWriteInterruptedException(error);
+                throw;
+            }
+            catch (Exception error) when (frame.Type == "channel-recovery-control" &&
+                error is WebSocketException or ObjectDisposedException &&
+                this.socket.State is WebSocketState.Aborted or WebSocketState.Closed)
+            {
+                throw new PhysicalControlWriteInterruptedException(error);
+            }
         }
         finally
         {
@@ -197,12 +291,29 @@ public sealed class HttpTransport : ITransport
                 WebSocketReceiveResult result;
                 do
                 {
-                    result = await this.socket.ReceiveAsync(buffer, CancellationToken.None).ConfigureAwait(false);
+                    try
+                    {
+                        result = await this.socket.ReceiveAsync(buffer, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException error) when (Volatile.Read(ref this.disposed) == 0)
+                    {
+                        // Socket abort can cancel its internal receive without an external token.
+                        // Complete readers here, not around dispatch where cancellation may be an integrity failure.
+                        this.CompleteAll(new TransportReceiveInterruptedException(error));
+                        return;
+                    }
+                    catch (ObjectDisposedException error) when (Volatile.Read(ref this.disposed) == 0 &&
+                        this.socket.State is WebSocketState.Aborted or WebSocketState.Closed)
+                    {
+                        this.CompleteAll(new TransportReceiveInterruptedException(error));
+                        return;
+                    }
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
                         if (Volatile.Read(ref this.disposed) == 0)
                         {
-                            this.CompleteAll(new TransportException("HTTP transport closed."));
+                            this.CompleteAll(new TransportReceiveInterruptedException(
+                                new EndOfStreamException("HTTP transport closed.")));
                         }
 
                         return;
@@ -218,8 +329,9 @@ public sealed class HttpTransport : ITransport
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException error)
         {
+            if (Volatile.Read(ref this.disposed) == 0) this.CompleteAll(error);
         }
         catch (Exception ex)
         {
@@ -234,6 +346,12 @@ public sealed class HttpTransport : ITransport
     {
         switch (frame.Type)
         {
+            case "channel-recovery-result":
+                if (frame.ChannelId is not { } carrier || frame.Payload is not { } recovery)
+                    throw new TransportException("Recovery control reply has no carrier or result.");
+                this.recoveryControls.Receive(carrier, recovery,
+                    () => this.channels.TryGetValue(carrier, out var current) && current.IsRecoveryAdmitted);
+                break;
             case TransportFrame.Types.ChannelMessage:
                 if (frame.ChannelId is not null && this.channels.TryGetValue(frame.ChannelId, out var channel) && frame.Payload is { } payload)
                 {
@@ -243,10 +361,12 @@ public sealed class HttpTransport : ITransport
             case TransportFrame.Types.ChannelOpenError:
                 if (frame.ChannelId is not null)
                 {
-                    var error = new TransportException(frame.Message ?? "Channel open failed.");
-                    if (this.channels.TryRemove(frame.ChannelId, out var failedChannel))
+                    if (this.channels.TryGetValue(frame.ChannelId, out var failedChannel))
                     {
-                        failedChannel.Complete(error);
+                        var error = ChannelOpenRejectedException.Create(frame.ChannelId, failedChannel.OpenCorrelationId,
+                            frame.ErrorCode, frame.Message ?? "Channel open failed.", frame.ErrorDetails);
+                        // Open rejection is not a transport-wide retirement receipt.
+                        failedChannel.ReceiveOpenError(error);
                     }
                 }
                 else if (frame.StreamId is not null && this.streams.TryRemove(frame.StreamId, out var failedStream))
@@ -255,10 +375,16 @@ public sealed class HttpTransport : ITransport
                 }
                 break;
             case TransportFrame.Types.ChannelClose:
-                if (frame.ChannelId is not null && this.channels.TryRemove(frame.ChannelId, out var closed))
+                if (frame.ChannelId is not null && this.channels.TryGetValue(frame.ChannelId, out var closed))
                 {
+                    closed.MaskRetiringMessages();
                     closed.Complete();
                 }
+                break;
+            case AcknowledgedChannelLifetime.RetiredFrame:
+                if (frame.ChannelId is not null && this.channels.TryGetValue(frame.ChannelId, out var retired))
+                    await retired.RetiredAsync(frame.ErrorCode is null ? null
+                        : new TransportException("The remote channel could not be retired."), frame.Payload).ConfigureAwait(false);
                 break;
             case TransportFrame.Types.StreamData:
                 if (frame.StreamId is not null
@@ -300,10 +426,14 @@ public sealed class HttpTransport : ITransport
 
     private void CompleteAll(Exception ex)
     {
+        this.RecoveryControlObserved?.Invoke($"physical-end={ex.GetType().Name}");
+        this.CloseControlAdmission();
         foreach (var channel in this.channels.Values)
         {
-            channel.Complete(ex);
+            channel.CompleteTransport(ex);
         }
+        this.recoveryControls.Close(ex);
+        this.AfterRecoveryControlsClosed?.Invoke();
 
         foreach (var stream in this.streams.Values)
         {
@@ -312,6 +442,15 @@ public sealed class HttpTransport : ITransport
 
         this.channels.Clear();
         this.streams.Clear();
+    }
+
+    internal Action? AfterRecoveryControlsClosed { get; set; }
+
+    private void CloseControlAdmission()
+    {
+        lock (this.admissionGate)
+            this.controlDrain ??= Task.WhenAll(this.channels.Values.Select(channel =>
+                ChannelRecoveryControlSends.DrainLocalOwnersAsync(channel.CloseControlAdmission())));
     }
 
     private void ThrowIfDisposed()

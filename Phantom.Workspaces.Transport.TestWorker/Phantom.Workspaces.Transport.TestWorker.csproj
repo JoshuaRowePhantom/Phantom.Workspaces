@@ -10,5 +10,10 @@
     <ProjectReference Include="..\Phantom.Workspaces.Llm.Core\Phantom.Workspaces.Llm.Core.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Llm.Interfaces\Phantom.Workspaces.Llm.Interfaces.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Transport\Phantom.Workspaces.Transport.csproj" />
+    <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\IsolatedCopilotClientFactory.cs" Link="IsolatedCopilotClientFactory.cs" />
+  </ItemGroup>
+  <Import Project="..\scripts\TestHelperOutputProducer.targets" />
 </Project>

@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 
 namespace Phantom.Workspaces.Gui.Shared.Controls;
 
@@ -11,6 +12,9 @@ namespace Phantom.Workspaces.Gui.Shared.Controls;
 /// </summary>
 public interface IControllableBrowser
 {
+    /// <summary>Identity of the native document, independent of logical output attachment.</summary>
+    long DocumentEpoch => 0;
+
     /// <summary>The static HTML shell to load into the page.</summary>
     string? HtmlShell { get; set; }
 
@@ -34,6 +38,10 @@ public interface IControllableBrowser
     /// <summary>Delivers a message into the page, queueing until the shell is ready.</summary>
     void PostMessageToJavaScript(string message);
 
+    /// <summary>Posts a lifecycle message only if its document generation still accepts publication.</summary>
+    void PostLifecycleMessageToActiveGeneration(string generation, string message)
+        => this.PostMessageToJavaScript(message);
+
     /// <summary>
     /// Begins a batch: subsequent <see cref="PostMessageToJavaScript"/> calls are accumulated
     /// instead of being dispatched immediately. Call <see cref="EndBatch"/> to flush the batch as
@@ -47,4 +55,14 @@ public interface IControllableBrowser
     /// If no batch is active this method is a no-op.
     /// </summary>
     void EndBatch();
+
+    /// <summary>Ends a batch and completes only after the receiving surface acknowledges publication.</summary>
+    Task EndBatchAsync()
+    {
+        this.EndBatch();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Retires generation-owned receiver assemblies; headless receivers own no native state.</summary>
+    Task RetireGenerationAsync(string generation) => Task.CompletedTask;
 }

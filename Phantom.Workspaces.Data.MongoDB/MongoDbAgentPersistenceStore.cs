@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using MongoDB.Bson;
+using MongoDB.Bson.Serialization;
 using MongoDB.Bson.Serialization.Attributes;
 using MongoDB.Driver;
 using Phantom.Workspaces.Llm;
@@ -8,7 +9,7 @@ using Phantom.Workspaces.Llm.Interfaces;
 
 namespace Phantom.Workspaces.Data.MongoDB;
 
-public sealed class MongoDbAgentPersistenceStore : IAgentPersistenceStore
+public sealed partial class MongoDbAgentPersistenceStore : IAgentPersistenceStore, IAgentDisplayHistoryPrefixStore, IAgentDisplayHistoryWriter, IAsyncDisposable
 {
     private readonly IMongoCollection<MongoDbPersistedSessionDocument> sessionsCollection;
     private readonly IMongoCollection<MongoDbPersistedDefinitionDocument> definitionsCollection;
@@ -32,38 +33,36 @@ public sealed class MongoDbAgentPersistenceStore : IAgentPersistenceStore
         this.messagesCollection = database.GetCollection<MongoDbPersistedMessageDocument>($"{collectionName}-messages");
         this.subAgentManifestCollection = database.GetCollection<MongoDbSubAgentManifestDocument>($"{collectionName}-sub-agent-manifests");
         this.timeProvider = timeProvider ?? TimeProvider.System;
+        this.displayIndex = new(this.CreateDisplayIndexAsync);
+        this.canonicalBackend = new(database, $"{collectionName}-canonical-history", this);
+        this.canonicalHistory = new(this.canonicalBackend);
     }
 
     public async ValueTask StoreAsync(StoreRequestAgent request, CancellationToken cancellationToken = default)
+        => _ = await this.StoreDisplayHistoryAsync(request, cancellationToken).ConfigureAwait(false);
+
+    public async ValueTask<AgentDisplayHistoryCommit> StoreDisplayHistoryAsync(
+        StoreRequestAgent request, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Agent.AgentSessionId);
 
-        if (request.Agent.AgentSessionJson is not null)
+        if (request.Agent.AgentSessionJson is not null || request.Agent.SubAgentLifecycleState is not null)
         {
-            // Preserve a previously stored SDK session id when this store call does not carry one,
-            // mirroring how the in-memory store coalesces (issue #3).
-            var copilotSdkSessionId = request.Agent.CopilotSdkSessionId;
-            if (copilotSdkSessionId is null)
-            {
-                var existingSessionDocument = await this.sessionsCollection
-                    .Find(Builders<MongoDbPersistedSessionDocument>.Filter.Eq(static x => x.AgentSessionId, request.Agent.AgentSessionId))
-                    .FirstOrDefaultAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                copilotSdkSessionId = existingSessionDocument?.CopilotSdkSessionId;
-            }
-
-            var persistedSessionDocument = new MongoDbPersistedSessionDocument
-            {
-                AgentSessionId = request.Agent.AgentSessionId,
-                AgentSessionJson = request.Agent.AgentSessionJson,
-                CopilotSdkSessionId = copilotSdkSessionId,
-                UpdatedUtc = this.timeProvider.GetUtcNow().UtcDateTime,
-            };
-
-            await this.sessionsCollection.ReplaceOneAsync(
+            // Lifecycle-only writes and ordinary message persistence must not replace each
+            // other's fields. In particular a later transcript flush must retain cancellation.
+            var builder = Builders<MongoDbPersistedSessionDocument>.Update;
+            var update = builder.SetOnInsert(x => x.AgentSessionId, request.Agent.AgentSessionId)
+                .Set(x => x.UpdatedUtc, request.Agent.LastUpdatedUtc ?? this.timeProvider.GetUtcNow().UtcDateTime);
+            if (request.Agent.AgentSessionJson is { } sessionJson)
+                update = update.Set(x => x.AgentSessionJson, sessionJson);
+            if (request.Agent.CopilotSdkSessionId is { } sdkSessionId)
+                update = update.Set(x => x.CopilotSdkSessionId, sdkSessionId);
+            if (request.Agent.SubAgentLifecycleState is { } state)
+                update = update.Set(x => x.SubAgentLifecycleState, state);
+            await this.sessionsCollection.UpdateOneAsync(
                     filter: Builders<MongoDbPersistedSessionDocument>.Filter.Eq(static x => x.AgentSessionId, request.Agent.AgentSessionId),
-                    replacement: persistedSessionDocument,
-                    options: new ReplaceOptions { IsUpsert = true },
+                    update: update,
+                    options: new UpdateOptions { IsUpsert = true },
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -88,22 +87,48 @@ public sealed class MongoDbAgentPersistenceStore : IAgentPersistenceStore
         var newMessages = request.NewMessages ?? [];
         if (newMessages.Length == 0)
         {
-            return;
+            return new() { AgentSessionId = request.Agent.AgentSessionId, Messages = [] };
         }
 
-        var nextSequence = await this.GetNextSequenceAsync(request.Agent.AgentSessionId, cancellationToken).ConfigureAwait(false);
-        var documents = newMessages.Select((message, index) => new MongoDbPersistedMessageDocument
+        var nextSequence = await this.AllocateSequencesAsync(
+            request.Agent.AgentSessionId,
+            newMessages.Length,
+            cancellationToken).ConfigureAwait(false);
+        var documents = newMessages.Select((message, index) =>
         {
-            AgentSessionId = request.Agent.AgentSessionId,
-            Sequence = nextSequence + index,
-            Payload = BsonDocument.Parse(JsonSerializer.Serialize(message, AIJsonUtilities.DefaultOptions)),
+            var identity = ObjectId.GenerateNewId();
+            var position = new AgentDisplayHistoryPosition
+            {
+                Sequence = nextSequence + index,
+                Occurrence = identity.ToString(),
+            };
+            return new MongoDbPersistedMessageDocument
+            {
+                Id = identity,
+                AgentSessionId = request.Agent.AgentSessionId,
+                Sequence = position.Sequence,
+                MessageId = message.MessageId,
+                AssistantRunId = message.AdditionalProperties?.GetValueOrDefault("phantomAssistantRunId")?.ToString(),
+                Payload = BsonDocument.Parse(JsonSerializer.Serialize(message, AIJsonUtilities.DefaultOptions)),
+                DisplayProjectionVersion = AgentDisplayHistorySerialization.ProjectionVersion,
+                DisplayProjection = BsonDocument.Parse(
+                    AgentDisplayHistorySerialization.SerializeProjection(message, position)),
+                CanonicalIngressPending = !request.IsSdkTranscriptWrite,
+            };
         }).ToArray();
 
+        var accepted = documents.Select(document => AgentDisplayHistorySerialization.DeserializeProjection(
+            document.DisplayProjection!.ToJson())).ToArray();
         await this.messagesCollection.InsertManyAsync(
                 documents,
                 new InsertManyOptions { IsOrdered = true },
                 cancellationToken)
             .ConfigureAwait(false);
+        return new()
+        {
+            AgentSessionId = request.Agent.AgentSessionId,
+            Messages = accepted,
+        };
     }
 
     public async ValueTask<PersistedAgent?> RestoreAsync(
@@ -156,6 +181,7 @@ public sealed class MongoDbAgentPersistenceStore : IAgentPersistenceStore
             AgentSessionJson = sessionDocument.AgentSessionJson,
             AgentDefinitionJson = agentDefinitionJson,
             CopilotSdkSessionId = sessionDocument.CopilotSdkSessionId,
+            SubAgentLifecycleState = sessionDocument.SubAgentLifecycleState,
             LastUpdatedUtc = sessionDocument.UpdatedUtc == default
                 ? null
                 : sessionDocument.UpdatedUtc,
@@ -171,26 +197,59 @@ public sealed class MongoDbAgentPersistenceStore : IAgentPersistenceStore
         var documents = await this.messagesCollection
             .Find(Builders<MongoDbPersistedMessageDocument>.Filter.Eq(static x => x.AgentSessionId, request.AgentSessionId))
             .SortBy(static x => x.Sequence)
+            .Project(static document => document.Payload)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
         return documents
-            .Select(static document =>
-                JsonSerializer.Deserialize<ChatMessage>(document.Payload.ToJson(), AIJsonUtilities.DefaultOptions)
+            .Select(static payload =>
+                JsonSerializer.Deserialize<ChatMessage>(payload.ToJson(), AIJsonUtilities.DefaultOptions)
                 ?? throw new InvalidOperationException("Stored chat message payload could not be deserialized."))
             .ToArray();
     }
 
     private async Task<long> GetNextSequenceAsync(string agentSessionId, CancellationToken cancellationToken)
     {
-        var lastMessage = await this.messagesCollection
+        var lastSequence = await this.messagesCollection
             .Find(Builders<MongoDbPersistedMessageDocument>.Filter.Eq(static x => x.AgentSessionId, agentSessionId))
             .SortByDescending(static x => x.Sequence)
             .Limit(1)
+            .Project(static document => (long?)document.Sequence)
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        return lastMessage is null ? 0 : lastMessage.Sequence + 1;
+        return lastSequence is null ? 0 : lastSequence.Value + 1;
+    }
+
+    private async Task<long> AllocateSequencesAsync(
+        string agentSessionId,
+        int count,
+        CancellationToken cancellationToken)
+    {
+        var recordedNextSequence = await this.GetNextSequenceAsync(agentSessionId, cancellationToken).ConfigureAwait(false);
+        var sequenceField = BsonClassMap.LookupClassMap(typeof(MongoDbPersistedSessionDocument))
+            .GetMemberMap(nameof(MongoDbPersistedSessionDocument.NextSequence)).ElementName;
+        // Reserve atomically above both recorded messages and outstanding reservations.
+        // Missing counters start at the recorded boundary without rewriting history.
+        var allocation = new PipelineUpdateDefinition<MongoDbPersistedSessionDocument>(
+            new[]
+            {
+                new BsonDocument("$set", new BsonDocument(sequenceField, new BsonDocument("$add", new BsonArray
+                {
+                    new BsonDocument("$max", new BsonArray { "$" + sequenceField, recordedNextSequence }),
+                    count,
+                }))),
+            });
+        var allocated = await this.sessionsCollection.FindOneAndUpdateAsync(
+            Builders<MongoDbPersistedSessionDocument>.Filter.Eq(session => session.AgentSessionId, agentSessionId),
+            allocation,
+            new FindOneAndUpdateOptions<MongoDbPersistedSessionDocument>
+            {
+                IsUpsert = true,
+                ReturnDocument = ReturnDocument.After,
+            },
+            cancellationToken).ConfigureAwait(false);
+        return allocated.NextSequence!.Value - count;
     }
 
     public async ValueTask AddSubAgentLinkAsync(
@@ -238,6 +297,8 @@ public sealed class MongoDbAgentPersistenceStore : IAgentPersistenceStore
         public BsonDocument? AgentSessionJson { get; init; }
 
         public string? CopilotSdkSessionId { get; init; }
+        public long? NextSequence { get; init; }
+        public string? SubAgentLifecycleState { get; init; }
 
         public DateTime UpdatedUtc { get; init; }
     }
@@ -261,7 +322,17 @@ public sealed class MongoDbAgentPersistenceStore : IAgentPersistenceStore
 
         public long Sequence { get; init; }
 
+        public string? MessageId { get; init; }
+
+        public string? AssistantRunId { get; init; }
+
         public BsonDocument Payload { get; init; } = new();
+
+        public int? DisplayProjectionVersion { get; init; }
+
+        public BsonDocument? DisplayProjection { get; init; }
+
+        public bool CanonicalIngressPending { get; init; }
     }
 
     private sealed record MongoDbSubAgentManifestDocument

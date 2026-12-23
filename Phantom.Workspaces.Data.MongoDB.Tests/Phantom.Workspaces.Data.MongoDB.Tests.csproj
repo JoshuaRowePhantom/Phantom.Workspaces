@@ -24,5 +24,7 @@
   <ItemGroup>
     <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\AgentPersistenceStoreContractTests.cs" Link="AgentPersistenceStoreContractTests.cs" />
     <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\FilesystemEditStoreContractTests.cs" Link="FilesystemEditStoreContractTests.cs" />
+    <Compile Include="..\Phantom.Workspaces.Testing\TestDockerCommandRunner.cs" Link="Infrastructure\TestDockerCommandRunner.cs" />
   </ItemGroup>
+  <Import Project="..\scripts\TestStorageXunit2.targets" />
 </Project>

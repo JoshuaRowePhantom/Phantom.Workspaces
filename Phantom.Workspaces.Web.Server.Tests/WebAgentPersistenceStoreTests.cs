@@ -41,6 +41,56 @@ public sealed class WebAgentPersistenceStoreTests : IAsyncLifetime
     private WebAgentPersistenceStore CreateClient() =>
         new(app!.GetTestServer().CreateClient());
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task DisplayWriterCapability_AbsentEndpointOrBackendDoesNotAdvertiseReceipts(
+        bool mapped, bool webClient)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        await using var server = builder.Build();
+        if (mapped) server.MapAgentPersistenceEndpoints();
+        await server.StartAsync();
+        using var client = server.GetTestServer().CreateClient();
+        IAgentDisplayHistoryWriter writer = webClient
+            ? new WebClientAgentPersistenceStore("http://localhost", client)
+            : new WebAgentPersistenceStore(client);
+        Assert.False(await writer.SupportsDisplayHistoryWritesAsync());
+    }
+
+    [Theory]
+    [InlineData("open")]
+    [InlineData("page")]
+    [InlineData("tool")]
+    [InlineData("release")]
+    public async Task DisplayHistory_WithoutCapableStoreReturnsServiceUnavailable(string operation)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        await using var server = builder.Build();
+        server.MapAgentPersistenceEndpoints();
+        await server.StartAsync();
+        using var client = server.GetTestServer().CreateClient();
+        using var content = new StringContent("{}");
+        using var response = await client.PostAsync($"/agent/persistence/display/{operation}", content);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    public async Task DisplayHistory_MalformedOpenRequestReturnsBadRequest(string body)
+    {
+        using var client = app!.GetTestServer().CreateClient();
+        using var content = new StringContent(body);
+        using var response = await client.PostAsync("/agent/persistence/display/open", content);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
     [Fact]
     public async Task StoreAsync_WhenServerReturns503_ThrowsHttpRequestException()
     {

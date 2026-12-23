@@ -14,6 +14,12 @@ See also:
 
 **Client:** `CopilotSdkChatClient` (wraps the GitHub Copilot SDK).
 
+**Local runtime:** Defaults to the application's bundled Copilot runtime through an explicit stdio
+connection, including when no execution trust context is configured. Inherited `COPILOT_CLI_PATH`
+or `COPILOT_SDK_DEFAULT_CONNECTION` settings do not substitute another runtime or transport. An
+intentional `cliPath` model option remains supported; trust-profile containment and remote provider
+routing are unchanged.
+
 **Self-invoking:** Yes — the Copilot CLI drives its own agentic tool loop. The framework does _not_ wrap this client with `ToolResultSteeringMiddleware`. One Copilot "turn" spans the entire agentic loop (potentially many tool calls).
 
 **Connection:** `ApiKeyConnection` is optional. When `apiKey` is provided it is used as the GitHub token (supports `${GITHUB_TOKEN}` env-var reference). When omitted the SDK authenticates as the logged-in Copilot user. A connection `endpoint` is rejected — custom (BYOK) endpoints use the `openai` / `azure-openai` provider strings instead.

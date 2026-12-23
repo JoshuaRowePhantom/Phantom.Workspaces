@@ -18,8 +18,30 @@ using Phantom.Workspaces.Llm.Remote;
 
 namespace Phantom.Workspaces.Agent.Gui.ViewModels;
 
-public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsyncDisposable
+public sealed partial class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsyncDisposable
 {
+    public AgentViewModel CreateRuntimeReplacement(IAgentChat replacement, AgentStartupProgress? retainedStartup = null)
+        => new(new AgentViewModelOptions
+        {
+            AgentChat = replacement,
+            DisplayName = this.DisplayName,
+            Description = this.Description,
+            LoggerFactory = this.loggerFactory,
+            ForegroundScheduler = this.foregroundScheduler,
+            ParentAgentViewModel = this.ParentAgentViewModel,
+            RemoteChildResolver = this.remoteChildResolver,
+            StartupProgress = retainedStartup,
+        });
+
+    private bool conversationTransferred;
+
+    internal void TransferConversationForRuntimeReplacement(AgentStartupProgress startup)
+    {
+        if (!ReferenceEquals(this.conversationDetail, startup.Conversation))
+            throw new InvalidOperationException("The retained conversation belongs to a different view.");
+        this.conversationTransferred = true;
+    }
+
     private readonly IAgentChat agentChat;
     private readonly ObservableLoggerFactory loggerFactory;
     private readonly ILogger logger;
@@ -53,7 +75,16 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
     private Task remoteNavigation = Task.CompletedTask;
     private long remoteNavigationGeneration;
     private bool isDisposed;
+    private readonly object toolProjectionLock = new();
+    // Reserve ownership for construction before subscribing. Default is not a serial scheduler.
+    private bool toolProjectionOwned = true;
+    private bool toolProjectionPending = true;
+    private bool toolProjectionActive;
+    private bool toolProjectionStopped;
+    private TaskCompletionSource toolProjectionIdle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task? viewDisposal;
     private readonly AgentChatInterruptState interruptState;
+    private readonly object interruptProjectionLock = new();
     private readonly AsyncRelayCommand interruptCommand;
     private bool isReasoningVisible;
     private bool isInterruptPending;
@@ -91,11 +122,12 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             options.LoggerFactory,
             options.ForegroundScheduler,
             options.ParentAgentViewModel,
-            options.RemoteChildResolver)
+            options.RemoteChildResolver,
+            options.StartupProgress)
     {
     }
 
-    internal AgentViewModel(IAgentChat agentChat, string displayName, string description, ObservableLoggerFactory loggerFactory, TaskScheduler foregroundScheduler, AgentViewModel? parentAgentViewModel = null, Func<IAgentChat, string, CancellationToken, Task<IAgentChat>>? remoteChildResolver = null)
+    internal AgentViewModel(IAgentChat agentChat, string displayName, string description, ObservableLoggerFactory loggerFactory, TaskScheduler foregroundScheduler, AgentViewModel? parentAgentViewModel = null, Func<IAgentChat, string, CancellationToken, Task<IAgentChat>>? remoteChildResolver = null, AgentStartupProgress? startupProgress = null)
     {
         ArgumentNullException.ThrowIfNull(agentChat);
         ArgumentNullException.ThrowIfNull(loggerFactory);
@@ -117,7 +149,12 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             : null;
         this.DisplayName = displayName;
         this.Description = description;
-        this.conversationDetail = new AgentChatConversationDetailViewModel(this);
+        this.conversationDetail = startupProgress?.Conversation ?? new AgentChatConversationDetailViewModel(this);
+        if (startupProgress is not null)
+        {
+            this.detailKeyPrefix = startupProgress.DetailKeyPrefix;
+            this.allDetailContents = startupProgress.DetailContents;
+        }
         this.chatDetailsDetail = new AgentChatDetailsViewModel(this);
         this.toolsDetail = new AgentChatToolsDetailViewModel();
         this.logsDetail = new AgentChatLogsDetailViewModel(loggerFactory, foregroundScheduler);
@@ -137,7 +174,7 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         this.ToggleReasoningVisibilityCommand = new RelayCommand(this.ToggleReasoningVisibility);
         this.RequestOpenLogWindowCommand = new RelayCommand(this.RequestOpenLogWindow);
         this.InputQueue = agentChat.Information.AcceptsUserInput
-            ? new InputQueueViewModel(new InputQueueViewModelOptions
+            ? startupProgress?.Conversation.BorrowStartupInput(agentChat) ?? new InputQueueViewModel(new InputQueueViewModelOptions
             {
                 AgentChat = agentChat,
                 ForegroundScheduler = foregroundScheduler,
@@ -151,7 +188,6 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         this.NavigateToAgentHandler = this.NavigateToAgent;
 
         this.agentChat.InformationChanged += this.OnInformationChanged;
-        this.agentChat.ToolsChanged += this.OnToolsChanged;
         this.agentChat.UsageChanged += this.OnUsageChanged;
         if (this.RunningItems is INotifyCollectionChanged runningItemsNotifications)
         {
@@ -164,13 +200,14 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         // locked, tab-strip-less DocumentDock that hosts them (issue #1035). Every node — including
         // each sub-agent child — contributes a first-class cached document, so no detail panel is
         // ever blank. Sub-agents append their own items recursively (see AddSubAgentSlotEager).
-        this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/conversation", "Chat", this.conversationDetail));
+        if (startupProgress is null)
+            this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/conversation", "Chat", this.conversationDetail));
         this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/chat-details", "Chat details", this.chatDetailsDetail));
         this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/chat-tools", "Tools", this.toolsDetail));
         this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/chat-sub-agents", "Sub-agents", this.subAgentsContainerDetail));
         this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/chat-logs", "Logs", this.logsDetail));
         this.AllDetailContents = new ReadOnlyObservableCollection<AgentDetailDocumentItem>(this.allDetailContents);
-        this.detailDockFactory = new AgentDetailDockFactory(this.allDetailContents);
+        this.detailDockFactory = startupProgress?.DetailDockFactory ?? new AgentDetailDockFactory(this.allDetailContents);
 
         // Build fixed navigation items once.
         this.chatDetailsNavItem = new AgentEditorNavigationItemViewModel(
@@ -234,7 +271,7 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         this.subAgentsTransformer = new SubAgentsCollectionTransformer(
             this.subAgentsContainerDetail.Slots,
             this.subAgentAllChildren,
-            this.subAgentsNavItem);
+            this.subAgentsNavItem, slot => this.localChildren.GetValueOrDefault(slot.AgentId)?.Navigation);
 
         // Seed slots for any sub-agents already present (e.g. restored from persistence).
         // #1451: capture the restore-time sub-agent lease-acquisition continuations so RestoreSettled
@@ -246,8 +283,20 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         }
         this.capturingRestoreContinuations = false;
 
-        this.ApplyToolSnapshot(agentChat.GetToolSnapshot());
         this.RefreshModalProjection();
+        this.agentChat.ToolsChanged += this.OnToolsChanged;
+        try
+        {
+            // Construction already runs on the foreground context. Events during subscription or
+            // sampling only mark pending work; they cannot enter this initial transaction.
+            this.DrainToolProjection();
+        }
+        catch
+        {
+            this.agentChat.ToolsChanged -= this.OnToolsChanged;
+            throw;
+        }
+        if (startupProgress is not null) this.conversationDetail.Attach(this);
     }
 
     public string DisplayName { get; }
@@ -416,7 +465,8 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
     /// <summary>Test/host seam: the factory that owns the detail dock and its document registry.</summary>
     internal AgentDetailDockFactory DetailDockFactory => this.detailDockFactory;
 
-    public bool IsChatRunning => this.RunningItems.Count > 0;
+    public bool IsChatRunning => this.RunningItems.Any(item => item.AssistantRunId is not null
+        || item.Items.Any(message => message.Role != AgentChatHistoryItem.DiagnosticChatRole));
 
     /// <summary>
     /// #1451: Completes once this agent has finished rehydrating from persistence — both persisted
@@ -545,7 +595,8 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         }
     }
 
-    public IAgentStatusSink StatusSink => this.conversationDetail.StatusLine;
+    public IAgentStatusSink StatusSink => this.conversationDetail.StatusLine
+        ?? throw new InvalidOperationException("The conversation status owner has not been attached.");
 
     public Task RespondToModalAsync(string modalId, JsonElement response, CancellationToken ct = default)
     {
@@ -696,6 +747,43 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
     /// </summary>
     public Action<string>? OpenUrlHandler { get; set; }
 
+    private Func<IAgentChat, string, AgentDocumentOrigin?, Task>? openDocumentLinkHandler;
+
+    public Func<IAgentChat, string, AgentDocumentOrigin?, Task>? OpenDocumentLinkHandler
+    {
+        get => this.openDocumentLinkHandler;
+        set
+        {
+            this.openDocumentLinkHandler = value;
+            foreach (var child in this.subAgentViewModels)
+                child.OpenDocumentLinkHandler = value;
+        }
+    }
+
+    public async Task OpenDocumentLinkAsync(string reference, string? assistantRunId = null, bool fromTranscript = false)
+    {
+        try
+        {
+            if (this.OpenDocumentLinkHandler is { } handler)
+            {
+                var context = this.agentChat as IAgentDocumentContext;
+                var recorded = fromTranscript
+                    ? this.agentChat.History.Concat(this.agentChat.RunningItems.SelectMany(item => item.Items))
+                        .FirstOrDefault(item => assistantRunId is not null && item.AssistantRunId == assistantRunId
+                            && item.DocumentOrigin is not null)?.DocumentOrigin
+                    : new AgentDocumentOrigin(context?.DocumentWorkingDirectory, context?.IsLocalDocumentFileSystem == true,
+                        context?.DocumentOwnerProfileId, Environment.MachineName);
+                await handler(this.agentChat, reference, recorded);
+            }
+            else
+                this.OpenUrlHandler?.Invoke(reference);
+        }
+        catch (Exception)
+        {
+            this.agentChat.EnqueueTransientDiagnostic("Unable to open document: the destination or originating filesystem is unavailable or unsupported.");
+        }
+    }
+
     /// <summary>
     /// Called when the user clicks the '→ Open sub-agent' jump link on a tool-result block.
     /// The argument is the <see cref="AgentChat.AgentId"/> of the target sub-agent.
@@ -711,8 +799,25 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
 
     private void OnInterruptStateChanged(object? sender, EventArgs e)
     {
-        this.IsInterruptPending = this.interruptState.IsPending;
-        if (!this.interruptCommand.IsExecuting)
+        var snapshot = this.interruptState.Snapshot;
+        bool changed;
+        lock (this.interruptProjectionLock)
+        {
+            if (this.interruptState.Snapshot != snapshot)
+            {
+                return;
+            }
+
+            changed = this.isInterruptPending != snapshot.IsPending;
+            this.isInterruptPending = snapshot.IsPending;
+        }
+        if (changed)
+        {
+            this.RaiseInterruptPropertyChanged(
+                nameof(this.IsInterruptPending),
+                () => this.interruptState.Snapshot == snapshot);
+        }
+        if (this.interruptState.Snapshot == snapshot && !this.interruptCommand.IsExecuting)
         {
             this.interruptCommand.RaiseCanExecuteChanged();
         }
@@ -741,7 +846,95 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
     }
 
     private void OnToolsChanged(object? sender, EventArgs e)
-        => this.ApplyToolSnapshot(this.agentChat.GetToolSnapshot());
+    {
+        lock (this.toolProjectionLock)
+        {
+            if (this.toolProjectionStopped) return;
+            this.toolProjectionPending = true;
+            if (this.toolProjectionOwned) return;
+            this.toolProjectionOwned = true;
+            this.toolProjectionIdle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        try
+        {
+            var task = Task.Factory.StartNew(this.DrainToolProjection, CancellationToken.None,
+                TaskCreationOptions.DenyChildAttach, this.foregroundScheduler);
+            _ = task.ContinueWith(
+                failed => this.logger.LogError(failed.Exception, "Foreground tool projection failed."),
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+        catch
+        {
+            this.StopFailedToolProjection();
+            throw;
+        }
+    }
+
+    // Quiescence, not discovery completion: optional MCP servers continue initializing independently.
+    internal Task ToolProjectionIdle
+    {
+        get { lock (this.toolProjectionLock) return this.toolProjectionIdle.Task; }
+    }
+
+    private void DrainToolProjection()
+    {
+        try
+        {
+            while (true)
+            {
+                lock (this.toolProjectionLock)
+                {
+                    if (this.toolProjectionStopped || !this.toolProjectionPending)
+                    {
+                        this.toolProjectionActive = false;
+                        this.toolProjectionOwned = false;
+                        this.toolProjectionIdle.TrySetResult();
+                        return;
+                    }
+                    this.toolProjectionActive = true;
+                    this.toolProjectionPending = false;
+                }
+
+                // Both sampling and the full notification transaction belong to this owner.
+                // Never hold the state lock while invoking user/collection callbacks.
+                this.ApplyToolSnapshot(this.agentChat.GetToolSnapshot());
+            }
+        }
+        catch
+        {
+            this.StopFailedToolProjection();
+            throw;
+        }
+    }
+
+    private void StopFailedToolProjection()
+    {
+        lock (this.toolProjectionLock)
+        {
+            // A failed transaction is not safe to retry silently.
+            this.toolProjectionStopped = true;
+            this.toolProjectionPending = false;
+            this.toolProjectionActive = false;
+            this.toolProjectionOwned = false;
+            this.toolProjectionIdle.TrySetResult();
+        }
+    }
+
+    private Task StopToolProjection()
+    {
+        lock (this.toolProjectionLock)
+        {
+            this.toolProjectionStopped = true;
+            this.toolProjectionPending = false;
+            if (this.toolProjectionActive) return this.toolProjectionIdle.Task;
+            // Queued work will observe stopped without touching the transformer. Do not wait
+            // for that task: disposal may itself run on the scheduler it is queued behind.
+            this.toolProjectionIdle.TrySetResult();
+            return Task.CompletedTask;
+        }
+    }
 
     private void ApplyToolSnapshot(IReadOnlyList<AgentChatToolItem> tools)
     {
@@ -750,6 +943,8 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         {
             this.Tools.Add(this.CreateToolViewModel(tool));
         }
+        if (ReferenceEquals(this.SelectedEditorItem?.DetailContent, this.toolsDetail))
+            this.toolsDetail.SetRootItem(this.SelectedEditorItem);
     }
 
     private AgentChatToolViewModel CreateToolViewModel(AgentChatToolItem tool)
@@ -770,10 +965,45 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         await this.agentChat.DisposeAsync();
     }
 
-    public async ValueTask DisposeViewResourcesAsync()
+    public ValueTask DisposeViewResourcesAsync()
     {
-        if (this.isDisposed) return;
+        TaskCompletionSource? owner = null;
+        Task disposal;
+        lock (this.toolProjectionLock)
+        {
+            if (this.viewDisposal is null)
+            {
+                owner = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                this.viewDisposal = owner.Task;
+            }
+            disposal = this.viewDisposal;
+        }
+        if (owner is not null) _ = this.CompleteViewDisposalAsync(owner);
+        return new ValueTask(disposal);
+    }
+
+    private async Task CompleteViewDisposalAsync(TaskCompletionSource completion)
+    {
+        try
+        {
+            await this.DisposeViewResourcesCoreAsync();
+            completion.SetResult();
+        }
+        catch (Exception error)
+        {
+            // Every caller joins the same disposal and receives the original failure.
+            completion.SetException(error);
+        }
+    }
+
+    private async Task DisposeViewResourcesCoreAsync()
+    {
         this.isDisposed = true;
+        this.localChildren.Clear();
+        this.localChildAliases.Clear();
+        var toolProjectionStopped = this.StopToolProjection();
+        this.agentChat.ToolsChanged -= this.OnToolsChanged;
+        await toolProjectionStopped;
         this.remoteChildrenLifetime.Cancel();
         foreach (var child in this.remoteChildren.Values)
             if (child.StatusHandler is not null)
@@ -792,13 +1022,12 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         }
         this.subAgentModalSubscriptions.Clear();
         this.InputQueue?.Dispose();
-        this.conversationDetail.Dispose();
+        if (!this.conversationTransferred) this.conversationDetail.Dispose();
         this.logsDetail.Dispose();
         this.subAgentsBrowserDetail.Dispose();
         ((INotifyCollectionChanged)this.agentChat.SubAgents).CollectionChanged -= this.OnSubAgentsCollectionChanged;
         ((INotifyCollectionChanged)this.agentChat.Modals).CollectionChanged -= this.OnLocalModalsChanged;
         this.agentChat.InformationChanged -= this.OnInformationChanged;
-        this.agentChat.ToolsChanged -= this.OnToolsChanged;
         this.agentChat.UsageChanged -= this.OnUsageChanged;
         if (this.RunningItems is INotifyCollectionChanged runningItemsNotifications)
         {
@@ -861,9 +1090,19 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
 
     private void OnSubAgentsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        var selectedId = e.Action == NotifyCollectionChangedAction.Replace
+        var oldItems = e.OldItems?.Cast<IRunningSubAgent>().ToArray() ?? [];
+        var newItems = e.NewItems?.Cast<IRunningSubAgent>().ToArray() ?? [];
+        var reset = e.Action == NotifyCollectionChangedAction.Reset ? this.agentChat.SubAgents.ToArray() : [];
+        this.PublishSubAgentCollectionChange(e.Action, oldItems, newItems, reset);
+    }
+
+    private void ApplySubAgentCollectionChange(NotifyCollectionChangedAction action,
+        IRunningSubAgent[] oldItems, IRunningSubAgent[] newItems, IRunningSubAgent[] reset)
+    {
+        if (this.isDisposed) return;
+        var selectedId = action == NotifyCollectionChangedAction.Replace
             ? this.RootView().SelectedEditorItem?.Id : null;
-        if (e.Action == NotifyCollectionChangedAction.Reset && this.agentChat is RemoteAgentChat)
+        if (action == NotifyCollectionChangedAction.Reset && this.agentChat is RemoteAgentChat)
         {
             foreach (var child in this.remoteChildren.Values.ToArray())
                 this.RemoveRemoteChild(child.Reference.AgentId);
@@ -873,15 +1112,22 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
                 if (display is IDisposable disposable) disposable.Dispose();
             }
             this.remoteSubAgentDisplays.Clear();
-            foreach (var subAgent in this.agentChat.SubAgents)
+            foreach (var subAgent in reset)
                 this.AddSubAgentSlot(subAgent);
             return;
         }
 
-        if (e.OldItems is not null)
+        if (action == NotifyCollectionChangedAction.Reset)
         {
-            foreach (IRunningSubAgent subAgent in e.OldItems)
+            foreach (var entry in this.localChildren.Values.ToArray())
+                if (!reset.Contains(entry.Reference)) this.RemoveLocalChild(entry.Reference.AgentId);
+            foreach (var subAgent in reset) this.AddSubAgentSlot(subAgent);
+        }
+        if (oldItems.Length != 0)
+        {
+            foreach (var subAgent in oldItems)
             {
+                this.RemoveLocalChild(subAgent.AgentId);
                 this.RemoveRemoteChild(subAgent.AgentId);
                 if (this.remoteSubAgentDisplays.Remove(subAgent, out var display))
                 {
@@ -892,9 +1138,9 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
                     _ = this.RemoveSubAgentDetailContents(subAgent.AgentId);
             }
         }
-        if (e.NewItems is not null)
+        if (newItems.Length != 0)
         {
-            foreach (IRunningSubAgent added in e.NewItems)
+            foreach (var added in newItems)
             {
                 this.AddSubAgentSlot(added);
                 if (selectedId == $"sub-agent-{added.AgentId}")
@@ -940,7 +1186,7 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         if (subAgent is SubAgent sub)
         {
             var subAgentChat = sub.AgentChat;
-            if (subAgentChat is null)
+            if (subAgentChat is null || sub.RequiresProjectionLease)
             {
                 // Lazy/restored path — materialise asynchronously
                 this.AddSubAgentSlotLazy(sub);
@@ -961,10 +1207,9 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         this.logger.LogWarning("Unknown IRunningSubAgent type: {Type}", subAgent.GetType().Name);
     }
 
-    private void AddSubAgentSlotEager(IRunningSubAgent subAgent, AgentChat subAgentChat)
+    private void PublishSubAgentSlotEager(IRunningSubAgent subAgent, AgentChat subAgentChat,
+        LocalChildEntry entry)
     {
-        var display = new RunningSubAgentDisplay(subAgentChat);
-        this.subAgentDisplayItems.Add(display);
         var childMemory = subAgentChat.SessionLoggerFactory is ISessionScopedLoggerFactory scoped
             && scoped.SessionMemoryFactory is ObservableLoggerFactory scopedMemory
             ? scopedMemory
@@ -979,11 +1224,24 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             ParentAgentViewModel = this,
             RemoteChildResolver = this.remoteChildResolver,
         });
+        entry.View = subAgentViewModel;
         // Delegate the sub-agent's navigation handler to this parent so ancestor navigation works
         // (issue #1046): the parent can resolve its own children, and if the target is above this
         // agent it falls through to ancestor resolution logic in NavigateToSubAgent.
         subAgentViewModel.NavigateToAgentHandler = this.NavigateToAgentHandler;
+        subAgentViewModel.OpenDocumentLinkHandler = this.OpenDocumentLinkHandler;
+        subAgentViewModel.OpenUrlHandler = this.OpenUrlHandler;
+        var display = new RunningSubAgentDisplay(subAgentChat);
+        entry.Display = display;
+        entry.Document.Content = subAgentViewModel.ConversationDetail;
+        entry.Navigation.DetailContent = subAgentViewModel.ConversationDetail;
+        foreach (var child in subAgentViewModel.EditorItems.FirstOrDefault()?.Children.ToArray() ?? [])
+            entry.Navigation.Children.Add(child);
+        var originalDocument = subAgentViewModel.allDetailContents.First(item =>
+            ReferenceEquals(item.Content, subAgentViewModel.ConversationDetail));
+        subAgentViewModel.allDetailContents[subAgentViewModel.allDetailContents.IndexOf(originalDocument)] = entry.Document;
         this.subAgentViewModels.Add(subAgentViewModel);
+        this.subAgentDisplayItems.Add(display);
         PropertyChangedEventHandler modalHandler = (_, e) =>
         {
             if (e.PropertyName == nameof(HasModalsNeedingInput))
@@ -999,7 +1257,9 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         // sub-agents, so arbitrary nesting depth is handled without special-casing.
         this.AppendSubAgentDetailContents(subAgentViewModel);
         // Use the AgentChat's AgentId, not the stub's AgentId (which may be the session ID for lazy stubs)
+        this.subAgentAllChildren.Remove(entry.Navigation);
         this.subAgentsContainerDetail.AddSlot(subAgentChat.AgentId, subAgentViewModel, subAgentChat);
+        entry.Ready = true;
         this.RefreshModalProjection();
         var root = this.RootView();
         if (root.SelectedEditorItem?.Id == $"sub-agent-{subAgent.AgentId}")
@@ -1223,6 +1483,8 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             ParentAgentViewModel = this, RemoteChildResolver = this.remoteChildResolver,
         });
         view.NavigateToAgentHandler = this.NavigateToAgentHandler;
+        view.OpenDocumentLinkHandler = this.OpenDocumentLinkHandler;
+        view.OpenUrlHandler = this.OpenUrlHandler;
         this.subAgentViewModels.Add(view);
         this.AppendSubAgentDetailContents(view);
         this.subAgentsContainerDetail.AddSlot(reference.AgentId, view, reference);
@@ -1270,52 +1532,7 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
 
     private void AddSubAgentSlotLazy(SubAgent stub)
     {
-        // #1122: The continuation body performs UI-affine mutations (allDetailContents,
-        // subAgentDisplayItems, Dock updates via AgentDetailDockFactory) and MUST run on the
-        // UI-thread foregroundScheduler. The scheduler is now a required constructor
-        // parameter so the value is guaranteed to be a real UI-thread scheduler in production.
-        // We also wrap the success branch in try/catch so any exception thrown by the UI-thread
-        // work is observed and logged rather than surfacing as an unobserved-task exception on
-        // the finalizer thread (which previously crashed the process).
-        var acquisitionTask = stub.AcquireLeaseAsync();
-        var acquisitionContinuation = acquisitionTask.ContinueWith(
-            async task =>
-            {
-                if (task.IsCompletedSuccessfully)
-                {
-                    var lease = await task;
-                    // Hold the lease for the lifetime of the slot
-                    lock (this.subAgentLeases)
-                    {
-                        this.subAgentLeases.Add(lease);
-                    }
-                    try
-                    {
-                        this.AddSubAgentSlotEager(stub, lease.LocalAgentChat);
-                    }
-                    catch (Exception ex)
-                    {
-                        this.logger.LogError(ex, "Failed to add restored sub-agent slot {AgentId}", stub.SessionId.Value);
-                    }
-                }
-                else if (task.IsFaulted)
-                {
-                    this.logger.LogError(task.Exception, "Failed to acquire lease for restored sub-agent {AgentId}", stub.SessionId.Value);
-                }
-            },
-            CancellationToken.None,
-            TaskContinuationOptions.None,
-            this.foregroundScheduler).Unwrap();
-
-        // #1451: while the constructor seeds restored sub-agents, record each acquisition
-        // continuation so RestoreSettled awaits the UI-affine running-state mutations they perform.
-        if (this.capturingRestoreContinuations)
-        {
-            lock (this.restoreAcquisitionContinuations)
-            {
-                this.restoreAcquisitionContinuations.Add(acquisitionContinuation);
-            }
-        }
+        this.StartLocalChildLease(stub);
     }
 
     /// <summary>
@@ -1329,8 +1546,10 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         var generation = ++root.remoteNavigationGeneration;
 
         var target = root.FindInTreeById(agentId);
-        var resolvedAgentId = root.FindRemoteAlias(agentId)
+        var resolvedAgentId = root.FindLocalAlias(agentId) ?? root.FindRemoteAlias(agentId)
             ?? target?.agentChat.Information.AgentId ?? agentId;
+        if (root.FindLocalChild(agentId) is { } local)
+            local.Owner.AddSubAgentSlot(local.Entry.Reference);
         if (root.FindChildNavigation(resolvedAgentId) is null
             && root.FindUnloadedRemotePath(agentId) is { Count: > 1 } path)
         {
@@ -1502,6 +1721,20 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         // which shows the shared browser card instead of the sub-agent's own transcript.
         var childItem = this.subAgentAllChildren.FirstOrDefault(c =>
             c.Id == $"sub-agent-{agentId}");
+        if (this.agentChat is not RemoteAgentChat)
+        {
+            var existing = this.localChildAliases.GetValueOrDefault(agentId)?.Reference
+                ?? this.agentChat.SubAgents.FirstOrDefault(child => child.AgentId == agentId ||
+                    child is SubAgent sub && sub.AgentChat?.AgentSessionId == agentId ||
+                    child is AgentChat chat && chat.AgentSessionId == agentId);
+            if (existing is not null)
+            {
+                this.AddSubAgentSlot(existing);
+                var entry = this.localChildAliases.GetValueOrDefault(agentId);
+                childItem = entry?.Navigation ?? this.subAgentAllChildren.FirstOrDefault(c =>
+                    c.Id == $"sub-agent-{existing.AgentId}");
+            }
+        }
         if (this.remoteChildren.TryGetValue(agentId, out var remote))
             this.StartRemoteChild(remote);
 
@@ -1517,7 +1750,7 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             var child = this.agentChat.SubAgents.FirstOrDefault(item => item.AgentId == agentId);
             var name = child?.DisplayName ?? agentId;
             var placeholder = new AgentChatPlaceholderDetailViewModel(
-                name, "Child transcript unavailable. The requested child has no transcript document.");
+                name, "Child navigation unavailable. The requested child is not in this viewer's membership.");
             this.unavailableChildDocument = new AgentDetailDocumentItem(
                 $"{this.detailKeyPrefix}/unavailable-child", name, placeholder);
             this.allDetailContents.Add(this.unavailableChildDocument);
@@ -1666,14 +1899,17 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         private readonly AgentEditorNavigationItemViewModel subAgentsNavItem;
         private readonly SubAgentsContainerViewModel container;
         private readonly IList<AgentEditorNavigationItemViewModel> visibleChildren;
+        private readonly Func<SubAgentSlotViewModel, AgentEditorNavigationItemViewModel?> existingNavigation;
 
         public SubAgentsCollectionTransformer(
             IReadOnlyList<SubAgentSlotViewModel> source,
             IList<AgentEditorNavigationItemViewModel> allChildren,
-            AgentEditorNavigationItemViewModel subAgentsNavItem)
+            AgentEditorNavigationItemViewModel subAgentsNavItem,
+            Func<SubAgentSlotViewModel, AgentEditorNavigationItemViewModel?> existingNavigation)
             : base(source, allChildren)
         {
             this.subAgentsNavItem = subAgentsNavItem;
+            this.existingNavigation = existingNavigation;
             this.container = (SubAgentsContainerViewModel)subAgentsNavItem.DetailContent;
             this.visibleChildren = subAgentsNavItem.Children;
             this.subAgentsNavItem.PropertyChanged += this.OnNavItemPropertyChanged;
@@ -1684,6 +1920,8 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
 
         protected override AgentEditorNavigationItemViewModel Create(SubAgentSlotViewModel slot)
         {
+            if (this.existingNavigation(slot) is { } existing)
+                return existing;
             var subRoot = slot.SubAgentViewModel.EditorItems.FirstOrDefault();
             // Fix #1112: each sub-agent nav item's DetailContent is its OWN ConversationDetail (not
             // the shared subAgentsContainerDetail). That way SelectedEditorItem's ReferenceEquals
@@ -1759,14 +1997,14 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             var desired = new List<AgentEditorNavigationItemViewModel>();
             foreach (var item in this.Target)
             {
-                if (!hide || !(item.IsSucceeded || item.IsFailed))
+                if (!hide || item.IsRunning)
                 {
                     desired.Add(item);
                 }
             }
 
             desired = desired
-                .OrderBy(item => (item.IsSucceeded || item.IsFailed) ? 1 : 0)
+                .OrderBy(item => item.IsRunning ? 0 : 1)
                 .ThenByDescending(item => item.LastUpdatedAt ?? DateTime.MinValue)
                 .ToList();
 

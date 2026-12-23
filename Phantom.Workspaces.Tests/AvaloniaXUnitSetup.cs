@@ -43,6 +43,10 @@ public static class AvaloniaTestAppBuilder
             Styles.Add(new DockFluentTheme());
             Styles.Add(new StyleInclude(new Uri("avares://Phantom.Workspaces.Tests/"))
             {
+                Source = new Uri("avares://Phantom.Workspaces/Styles/WorkspaceDocumentContextMenus.axaml")
+            });
+            Styles.Add(new StyleInclude(new Uri("avares://Phantom.Workspaces.Tests/"))
+            {
                 Source = new Uri("avares://Phantom.Workspaces.Gui.Shared/Styles/SharedStyles.axaml")
             });
             Styles.Add(new StyleInclude(new Uri("avares://Phantom.Workspaces.Tests/"))
@@ -67,6 +71,11 @@ public static class AvaloniaTestAppBuilder
             // resources so headless tests and the production App both resolve
             // {StaticResource AgentRunningIndicatorTabHeaderItemTemplate} and
             // {StaticResource NotificationIndicatorTabHeaderItemTemplate}.
+            Resources.MergedDictionaries.Add(
+                new ResourceInclude(new Uri("avares://Phantom.Workspaces.Tests/"))
+                {
+                    Source = new Uri("avares://Phantom.Workspaces/Templates/ShortcutContentTemplates.axaml")
+                });
             Resources.MergedDictionaries.Add(
                 new ResourceInclude(new Uri("avares://Phantom.Workspaces.Tests/"))
                 {

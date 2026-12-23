@@ -18,6 +18,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Phantom.Workspaces" />
     <InternalsVisibleTo Include="Phantom.Workspaces.Tests" />
+    <InternalsVisibleTo Include="Phantom.Workspaces.Transport.Tests" />
     <InternalsVisibleTo Include="DynamicProxyGenAssembly2" />
   </ItemGroup>
 </Project>

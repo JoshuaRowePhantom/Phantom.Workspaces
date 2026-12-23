@@ -9,6 +9,7 @@ public sealed class AgentEditorNavigationItemViewModel : ViewModelBase
     private bool isExpanded;
     private bool hideCompletedAgents = true;
     private string name;
+    private object detailContent;
 
     public AgentEditorNavigationItemViewModel(
         string id,
@@ -27,7 +28,7 @@ public sealed class AgentEditorNavigationItemViewModel : ViewModelBase
         this.ToolId = toolId;
         this.Summary = summary;
         this.Tool = tool;
-        this.DetailContent = detailContent;
+        this.detailContent = detailContent;
         this.RunningSubAgent = runningSubAgent;
         this.ShowHideCompletedToggle = showHideCompletedToggle;
         this.Children = [.. children];
@@ -121,7 +122,11 @@ public sealed class AgentEditorNavigationItemViewModel : ViewModelBase
 
     public RelayCommand ToggleExpandCommand { get; }
 
-    public object DetailContent { get; }
+    public object DetailContent
+    {
+        get => this.detailContent;
+        internal set => this.SetProperty(ref this.detailContent, value);
+    }
 
     public ObservableCollection<AgentEditorNavigationItemViewModel> Children { get; }
 

@@ -7,7 +7,7 @@ namespace Phantom.Workspaces.Services.AgentSessions;
 internal enum AgentSessionAuthorizationOperation
 {
     Status, Open, Reconnect, Send, SetToolState, SetBackgroundPreference, Interrupt, Terminate,
-    OpenSubagent, ModalResponse, Takeover,
+    OpenSubagent, ModalResponse, Takeover, Restart,
 }
 
 internal sealed record AgentSessionAuthorizationRequest
@@ -49,7 +49,13 @@ internal sealed record UpdateAgentSessionRuntimeRetentionRequest
 
 internal sealed record AttachRemoteAgentSessionRequest
 {
+    public string OwningProfileEntityId { get; init; } = "";
+    public Guid AttachmentGenerationId { get; init; }
+    public bool BoundedHistory { get; init; }
+    public bool MainAdmissionCredit { get; init; }
+    public bool InteractionControl { get; init; }
     public required string AttachmentToken { get; init; }
     public required IMessageChannel Channel { get; init; }
     public ProtocolReplayCursor? Cursor { get; init; } = null;
+    public Phantom.Workspaces.Llm.Remote.AgentCanonicalDisplayResume? CanonicalDisplayResume { get; init; }
 }

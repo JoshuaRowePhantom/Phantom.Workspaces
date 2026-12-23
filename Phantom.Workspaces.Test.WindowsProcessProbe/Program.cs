@@ -11,6 +11,8 @@ using Phantom.Workspaces;
 using Phantom.Workspaces.Llm.Processes;
 using Phantom.Workspaces.Llm.Shell;
 using Phantom.Workspaces.Testing.Processes;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Testing.Storage;
 
 const uint SemFailCriticalErrors = 0x0001;
 const uint SemNoGpFaultErrorBox = 0x0002;
@@ -20,6 +22,94 @@ NativeMethods.SetErrorMode(
 if (args.Length >= 1 && args[0] == "--echo-argv")
 {
     Console.WriteLine(JsonSerializer.Serialize(args[1..]));
+    return 0;
+}
+
+if (args.Length >= 2 && args[0] == "--sdk-isolation-report")
+{
+    var authenticationPresent = new[]
+    {
+        "GITHUB_COPILOT_API_TOKEN", "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
+        "COPILOT_SDK_AUTH_TOKEN", "COPILOT_API_URL", "COPILOT_CLI_PATH", "COPILOT_SDK_DEFAULT_CONNECTION",
+    }.Any(name => Environment.GetEnvironmentVariable(name) is not null);
+    var writes = new Dictionary<string, string>();
+    foreach (var name in new[] { "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA",
+        "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+        "COPILOT_HOME", "COPILOT_CACHE_HOME", "DOTNET_CLI_HOME", "NUGET_PACKAGES" })
+    {
+        var directory = Environment.GetEnvironmentVariable(name)
+            ?? throw new InvalidOperationException("Missing owned process directory: " + name);
+        var witness = Path.Combine(directory, name + "-write.txt");
+        File.WriteAllText(witness, name);
+        writes.Add(name, witness);
+    }
+    var nested = SyntheticCopilotEnvironment.Create();
+    var nestedWitness = Path.Combine(nested.RootDirectory, "nested-client.txt");
+    File.WriteAllText(nestedWitness, "nested client");
+    File.WriteAllText(args[1], JsonSerializer.Serialize(new
+    {
+        WorkingDirectory = Environment.CurrentDirectory,
+        Home = Environment.GetEnvironmentVariable("HOME"),
+        CopilotHome = Environment.GetEnvironmentVariable("COPILOT_HOME"),
+        CacheHome = Environment.GetEnvironmentVariable("COPILOT_CACHE_HOME"),
+        DisableKeytar = Environment.GetEnvironmentVariable("COPILOT_DISABLE_KEYTAR"),
+        ToolPathRegistration = Environment.GetEnvironmentVariable("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"),
+        NestedToolPathRegistration = nested.Environment["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"],
+        AuthenticationPresent = authenticationPresent,
+        Arguments = args,
+        Writes = writes,
+        NestedClient = nestedWitness,
+        BrokerBinary = Environment.GetEnvironmentVariable(TestStorageBroker.BinaryEnvironmentVariable),
+        BrokerBase = TestStorageBroker.Shared.BaseDirectory,
+    }));
+    if (args.Length >= 3 && args[2] == "fail") return 19;
+    if (args.Length >= 3 && args[2] == "wait")
+    {
+        Console.WriteLine("ISOLATION_REPORT_READY");
+        Console.Out.Flush();
+        await Console.In.ReadLineAsync();
+    }
+    return 0;
+}
+
+if (args.Length == 7 && args[0] == "--snapshot-update")
+{
+    Action? waiting = args[6] == "observe-wait" ? () => { Console.WriteLine("WAITING"); Console.Out.Flush(); } : null;
+    Phantom.Workspaces.Data.IDataAccessLayer store = args[5] == "git"
+        ? new Phantom.Workspaces.Data.Offline.GitDataAccessLayer(args[1]) { WaitingForSnapshot = waiting }
+        : new Phantom.Workspaces.Data.Offline.FilesystemDataAccessLayer(args[1]) { WaitingForSnapshot = waiting };
+    Console.WriteLine("READY");
+    Console.Out.Flush();
+    if (await Console.In.ReadLineAsync() != "UPDATE")
+        return 2;
+    var id = new Phantom.Workspaces.Data.EntityId(args[2]);
+    var snapshotResult = await store.UpdateAsync(new Phantom.Workspaces.Data.UpdateRequest
+    {
+        UpdateMetadata = new Phantom.Workspaces.Data.UpdateMetadata
+        {
+            Comment = new Phantom.Workspaces.Data.Markdown { Text = "Process snapshot regression" },
+        },
+        Changes =
+        [
+            new Phantom.Workspaces.Data.EntityChange
+            {
+                EntityId = id,
+                ConcurrencyTag = args[3] == "-" ? null : new Phantom.Workspaces.Data.ConcurrencyTag(args[3]),
+                EntityChangeMode = Phantom.Workspaces.Data.EntityChangeMode.Replace,
+                Data = JsonSerializer.SerializeToElement(new Dictionary<string, object>
+                {
+                    ["entity-id"] = id.ToString(),
+                    ["entity-types"] = new[] { "entity" },
+                    ["display-name"] = args[4],
+                }),
+            },
+        ],
+    });
+    Console.WriteLine(JsonSerializer.Serialize(snapshotResult.EntityResults.Select(r => new
+    {
+        State = r.UpdateState.ToString(), Tag = r.ConcurrencyTag?.Value,
+    })));
+    Console.Out.Flush();
     return 0;
 }
 
@@ -664,11 +754,7 @@ static async Task<WindowsChildProcessProbeResult> RunProcessRunnerAsync(
         IReadOnlyList<string> arguments;
         if (scenario == WindowsProbeScenario.ProcessRunnerBadImageGrandchild)
         {
-            malformedDirectory = Path.Combine(
-                Environment.CurrentDirectory,
-                "TestResults",
-                $"bad-image-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(malformedDirectory);
+            malformedDirectory = TestStorageBroker.BorrowIssuedScope().CreateDirectory("bad-image");
             executable = Path.Combine(malformedDirectory, "malformed.exe");
             await File.WriteAllTextAsync(executable, "not a Windows executable");
             arguments = [];
@@ -724,11 +810,6 @@ static async Task<WindowsChildProcessProbeResult> RunProcessRunnerAsync(
             mechanism,
             containment,
             ex.NativeErrorCode);
-    }
-    finally
-    {
-        if (malformedDirectory is not null)
-            Directory.Delete(malformedDirectory, recursive: true);
     }
 }
 

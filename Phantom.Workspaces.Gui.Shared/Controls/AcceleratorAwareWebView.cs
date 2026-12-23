@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using System.Runtime.Versioning;
 using Avalonia.Controls;
+using Avalonia;
+using Avalonia.Platform;
 using Avalonia.Threading;
 
 namespace Phantom.Workspaces.Gui.Shared.Controls;
@@ -26,6 +28,17 @@ public abstract class AcceleratorAwareWebView : NativeWebView, IBrowserAccelerat
 
     protected AcceleratorAwareWebView()
     {
+        if (Application.Current is INativeWebViewHost { NativeWebViewOptions: var options })
+        {
+            this.EnvironmentRequested += (_, args) =>
+            {
+                if (args is WindowsWebView2EnvironmentRequestedEventArgs windows)
+                    windows.UserDataFolder = options.UserDataFolder;
+                else throw new PlatformNotSupportedException("The explicit native browser host currently requires WebView2.");
+            };
+            if (options.AdapterCreated is { } created)
+                this.AdapterCreated += (_, args) => created(this, args);
+        }
         this.AdapterCreated += this.OnAdapterCreated;
         this.AdapterDestroyed += this.OnAdapterDestroyed;
     }
@@ -138,4 +151,3 @@ public abstract class AcceleratorAwareWebView : NativeWebView, IBrowserAccelerat
         _ => 0,
     };
 }
-
