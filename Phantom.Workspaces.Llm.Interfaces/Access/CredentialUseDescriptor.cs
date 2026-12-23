@@ -29,6 +29,9 @@ public sealed record CredentialUseLineage
 
 public sealed record CredentialUseDescriptor
 {
+    // The actual bound destination for live matching; not a saved policy scope or display label.
+    internal CredentialLineageIdentifier? CohortDestination { get; init; }
+    internal SafeApprovalLabel? LiveRequester { get; init; }
     public required CredentialUseFingerprint Fingerprint { get; init; }
     public required CredentialUseKind Kind { get; init; }
     public required CredentialUseLineage Lineage { get; init; }

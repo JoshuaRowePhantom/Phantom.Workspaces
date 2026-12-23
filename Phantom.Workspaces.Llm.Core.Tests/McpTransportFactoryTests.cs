@@ -298,6 +298,9 @@ public sealed class McpTransportFactoryTests
         await using var owned = (IAsyncDisposable)transport;
         var request = Assert.IsType<StoredSecretAccessRequest>(broker.LastRequest);
         Assert.Equal("configured-key", request.Reference.Name);
+        Assert.Equal("configured-key", request.Use.Lineage.ApprovalOrigin?.Credential?.Value);
+        Assert.Equal("MCP server", request.Use.LiveRequester?.Value);
+        Assert.NotNull(request.Use.CohortDestination);
         Assert.Equal(CredentialSourceKind.SecretStore, Assert.Single(request.Sources).Kind);
         Assert.Equal(origin.Manifest, request.Use.Lineage.ApprovalOrigin!.Manifest);
         Assert.Equal(origin.Session, request.Use.Lineage.ApprovalOrigin.Session);

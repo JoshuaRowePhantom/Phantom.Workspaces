@@ -314,7 +314,11 @@ public sealed class EntityRepository : IAsyncDisposable
             new DevTunnelAccessDescriptor { Access = DevTunnelAccessKind.Private, Name = source.TunnelName },
             useKind,
             $"{purpose}-management-discovery");
-        use = use with { SafeDisplayName = "Resolve named tunnel endpoint through Management" };
+        use = use with
+        {
+            SafeDisplayName = "Resolve named tunnel endpoint through Management",
+            LiveRequester = SafeApprovalLabel.FromName("Dev Tunnel Management"),
+        };
         var scope = presentationScope();
         var route = CreateAuthenticatedIdentityRoute(
             NamedManagementAuthentication(source), configuredRoute, requestor, use, scope, "devtunnel-management");

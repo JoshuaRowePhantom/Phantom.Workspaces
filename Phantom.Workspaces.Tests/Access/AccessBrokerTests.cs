@@ -12,6 +12,122 @@ namespace Phantom.Workspaces.Tests.Access;
 
 public sealed class AccessBrokerTests : IDisposable
 {
+    [Fact]
+    public async Task AccessBroker_UnsupportedApplicationUse_OnlyDecidesTheClickedRow()
+    {
+        await using var executor = new StoredSecretAccessExecutor(new StoredSecretAccessExecutorTests.Source());
+        var (broker, registry) = StoredSecretAccessExecutorTests.Create(executor);
+        await using var owned = broker;
+        var token = TestContext.Current.CancellationToken;
+        var request = StoredSecretAccessExecutorTests.NamedMcpRequest();
+        request = request with { Use = request.Use with { Kind = CredentialUseKind.Application } };
+        var first = broker.AcquireAsync(request, token);
+        var peer = broker.AcquireAsync(request, token);
+        var frozen = registry.GetSnapshot().Select(Selection).ToArray();
+
+        var outcomes = registry.DecideDisplayedPending(PendingAuthorizationIntent.Deny, frozen[0], frozen);
+
+        Assert.Equal(PendingAuthorizationAdmission.Submitted, outcomes[0].Admission);
+        Assert.Equal(PendingAuthorizationAdmission.DifferentUse, outcomes[1].Admission);
+        Assert.IsType<AccessDenied<StoredSecretAccessResult>>(await first.WaitAsync(token));
+        Assert.Equal(UserAuthorizationState.Pending, registry.GetSnapshot()[1].State);
+        Assert.False(peer.IsCompleted);
+    }
+
+    [Fact]
+    public async Task AccessBroker_IdenticalDisplayNamesWithDifferentAuthorizationIdentity_LeavesOtherRequestsPending()
+    {
+        await using var executor = new StoredSecretAccessExecutor(new StoredSecretAccessExecutorTests.Source());
+        var (broker, registry) = StoredSecretAccessExecutorTests.Create(executor);
+        await using var owned = broker;
+        var token = TestContext.Current.CancellationToken;
+        var basis = StoredSecretAccessExecutorTests.NamedMcpRequest();
+        var request = basis with { Use = basis.Use with { Lineage = basis.Use.Lineage with
+        {
+            Manifest = CredentialIdentityFactory.CreateLineageIdentifier("manifest", "fixture"),
+            ManifestContent = CredentialIdentityFactory.CreateLineageIdentifier("manifest-content", "fixture"),
+            ProviderConfiguration = CredentialIdentityFactory.CreateLineageIdentifier("provider", "fixture"),
+        } } };
+        var lineage = request.Use.Lineage;
+        var outcomes = new[]
+        {
+            request, request,
+            request with { Requestor = request.Requestor with { Identifier = CredentialIdentityFactory.CreateRequestorIdentifier(request.Requestor.Kind, "different") } },
+            request with { Use = request.Use with { Lineage = lineage with { Session = CredentialIdentityFactory.CreateLineageIdentifier("session", "different") } } },
+            request with { Use = request.Use with { Lineage = lineage with { ManifestContent = CredentialIdentityFactory.CreateLineageIdentifier("manifest-content", "different") } } },
+            request with { Use = request.Use with { Lineage = lineage with { ProviderConfiguration = CredentialIdentityFactory.CreateLineageIdentifier("provider", "different") } } },
+            request with { Use = request.Use with { CohortDestination = CredentialIdentityFactory.CreateLineageIdentifier("mcp-destination", "different") } },
+            request with { Credential = request.Credential with { LogicalIdentifier = new() { Digest = new string('b', 64) } } },
+            request with { Credential = request.Credential with { AccountIdentifier =
+                CredentialIdentityFactory.CreateAccountIdentifier(request.Credential.Provider, "different") } },
+            request with { Use = request.Use with { Fingerprint = CredentialIdentityFactory.CreateUseFingerprint(request.Use.Kind, lineage, request.Requestor.Identifier, "different") } },
+            request with { Use = request.Use with { CohortDestination = null } },
+        }.Select(entry => broker.AcquireAsync(entry, token)).ToArray();
+        var snapshots = registry.GetSnapshot().ToArray();
+        Assert.Equal(outcomes.Length, snapshots.Length);
+        Assert.Single(snapshots.Select(snapshot => snapshot.UseDisplayName).Distinct());
+        var frozen = snapshots.Select(Selection).ToArray();
+        var decisions = registry.DecideDisplayedPending(PendingAuthorizationIntent.Deny, frozen[0], frozen);
+        foreach (var pair in outcomes.Take(2).Zip(decisions.Take(2)))
+        {
+            Assert.Equal(PendingAuthorizationAdmission.Submitted, pair.Second.Admission);
+            Assert.IsType<AccessDenied<StoredSecretAccessResult>>(await pair.First.WaitAsync(token));
+        }
+        Assert.All(decisions.Skip(2), entry => Assert.Equal(PendingAuthorizationAdmission.DifferentUse, entry.Admission));
+        Assert.All(outcomes.Skip(2), outcome => Assert.False(outcome.IsCompleted));
+        foreach (var snapshot in snapshots.Skip(2))
+        {
+            Assert.Same(snapshot, registry.GetSnapshot().Single(current => current.Identifier == snapshot.Identifier));
+        }
+    }
+
+    [Fact]
+    public async Task AccessBroker_AllowWithMixedSourceAndScopeChoices_PreservesExplicitSelectionAndLimitsPeerGrants()
+    {
+        var source = new StoredSecretAccessExecutorTests.Source();
+        await using var executor = new StoredSecretAccessExecutor(source);
+        var (broker, registry) = StoredSecretAccessExecutorTests.Create(executor);
+        await using var owned = broker;
+        var token = TestContext.Current.CancellationToken;
+        var request = StoredSecretAccessExecutorTests.NamedMcpRequest();
+        var anchor = broker.AcquireAsync(request, token);
+        var peer = broker.AcquireAsync(request, token);
+        var otherSource = broker.AcquireAsync(request, token);
+        var otherScope = broker.AcquireAsync(request, token);
+        var noOnce = broker.AcquireAsync(request with { Use = request.Use with { MemoryScopes = [ReleaseMemoryScopeKind.ExactUse] } }, token);
+        source.MissingOnInspection.Add(CredentialSourceKind.Environment);
+        var missing = broker.AcquireAsync(request, token);
+        source.MissingOnInspection.Clear();
+        var before = registry.GetSnapshot().ToArray();
+        var frozen = before.Select(Selection).ToArray();
+        frozen[0] = frozen[0] with { Memory = Memory(before[0], ReleaseMemoryScopeKind.ExactUse), ExplicitMemory = true };
+        frozen[2] = frozen[2] with { Source = before[2].SourceOptions.Single(option => option.Kind == CredentialSourceKind.SecretStore).Identifier };
+        frozen[3] = frozen[3] with { Memory = Memory(before[3], ReleaseMemoryScopeKind.ExactUse), ExplicitMemory = true };
+
+        var decisions = registry.DecideDisplayedPending(PendingAuthorizationIntent.Allow, frozen[0], frozen);
+
+        Assert.Equal(PendingAuthorizationAdmission.Submitted, decisions[0].Admission);
+        Assert.Equal(PendingAuthorizationAdmission.Submitted, decisions[1].Admission);
+        Assert.All(decisions.Skip(2), entry => Assert.Equal(PendingAuthorizationAdmission.IncompatibleSelection, entry.Admission));
+        await using var one = Assert.IsType<AccessSucceeded<StoredSecretAccessResult>>(await anchor.WaitAsync(token)).Result;
+        await using var two = Assert.IsType<AccessSucceeded<StoredSecretAccessResult>>(await peer.WaitAsync(token)).Result;
+        Assert.False(otherSource.IsCompleted);
+        Assert.False(otherScope.IsCompleted);
+        Assert.False(noOnce.IsCompleted);
+        Assert.False(missing.IsCompleted);
+        var saved = Assert.Single(await Assert.IsType<ReleaseAuthorizationPolicy>(broker.Policy).ListAsync(token));
+        Assert.Equal(ReleaseMemoryScopeKind.ExactUse, saved.Scope);
+        Assert.Equal(frozen[0].Memory, registry.GetSnapshot()[0].SelectedMemory);
+        Assert.Equal(Memory(before[1], ReleaseMemoryScopeKind.AllowOnce), registry.GetSnapshot()[1].SelectedMemory);
+        Assert.Equal(frozen[2].Revision, registry.GetSnapshot()[2].Revision);
+    }
+
+    private static PendingAuthorizationSelection Selection(UserAuthorizationSnapshot snapshot) =>
+        new(snapshot.Identifier, snapshot.Revision, snapshot.SelectedMemory, snapshot.SelectedSource, false);
+
+    private static ReleaseMemoryOptionIdentifier Memory(UserAuthorizationSnapshot snapshot, ReleaseMemoryScopeKind scope) =>
+        snapshot.MemoryOptions.Single(option => option.Scope == scope).Identifier;
+
     private readonly string directory = MainTestStorage.Path("access-broker-tests");
 
     public void Dispose()
@@ -832,7 +948,8 @@ public sealed class AccessBrokerTests : IDisposable
         await secondRow.Task.WaitAsync(TestContext.Current.CancellationToken);
         var child = registry.GetSnapshot()[1];
         Assert.True(child.IsBootstrapBlocking);
-        Assert.Equal(request.Use.SafeDisplayName, child.UseDisplayName);
+        Assert.NotNull(child.UseNames);
+        Assert.Equal(child.UseNames.DisplayText, child.UseDisplayName);
         Assert.Equal(request.PresentationOwner, child.PresentationOwner);
         await ApplyAsync(registry, child);
         await using var result = Assert.IsType<AccessSucceeded<Result>>(await task).Result;

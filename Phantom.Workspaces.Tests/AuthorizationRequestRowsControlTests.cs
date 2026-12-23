@@ -16,6 +16,52 @@ namespace Phantom.Workspaces.Tests;
 public sealed class AuthorizationRequestRowsControlTests
 {
     [AvaloniaFact(Timeout = 15_000)]
+    public async Task AuthorizationRows_NamedMcpUseAndMissingFields_RenderSafeVisibleAndAccessibleText()
+    {
+        await using var executor = new Services.Access.StoredSecretAccessExecutor(new Access.StoredSecretAccessExecutorTests.Source());
+        var (broker, registry) = Access.StoredSecretAccessExecutorTests.Create(executor);
+        await using var owned = broker;
+        using var rows = new AuthorizationRequestRowsViewModel { Registry = registry };
+        rows.SetPresentationMode(AuthorizationRowsPresentationMode.Runtime);
+        var fixture = Access.StoredSecretAccessExecutorTests.NamedMcpRequest();
+        var token = TestContext.Current.CancellationToken;
+        _ = broker.AcquireAsync(fixture, token);
+        var privateIdentifier = Guid.NewGuid().ToString();
+        _ = broker.AcquireAsync(fixture with { Use = fixture.Use with
+        {
+            SafeDisplayName = "https://unsafe.invalid/private-config",
+            Lineage = fixture.Use.Lineage with { ApprovalOrigin = fixture.Use.Lineage.ApprovalOrigin! with
+            {
+                Session = null,
+                Requester = SafeApprovalLabel.FromName(privateIdentifier),
+            } },
+        } }, token);
+
+        var control = new AuthorizationRequestRowsControl { DataContext = rows };
+        var window = new Window { Content = control, Width = 960, Height = 540 };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            var visible = control.GetVisualDescendants().OfType<TextBlock>().Select(text => text.Text ?? "").ToArray();
+            var accessible = control.GetVisualDescendants().OfType<Button>().Select(button => AutomationProperties.GetName(button) ?? "").ToArray();
+            const string named = "Session Example Design, MCP server 'github', needs 'TEST_SECRET'";
+            const string partial = "Session name unavailable, MCP server name unavailable, needs 'TEST_SECRET'";
+            Assert.Contains(named, visible);
+            Assert.Contains(partial, visible);
+            Assert.Contains($"Allow: {named}", accessible);
+            Assert.Contains($"Deny: {partial}", accessible);
+            Assert.All(visible.Concat(accessible), text =>
+            {
+                Assert.DoesNotContain(privateIdentifier, text);
+                Assert.DoesNotContain("unsafe.invalid", text);
+                Assert.DoesNotContain(fixture.Use.Fingerprint.Digest, text);
+            });
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
     public async Task AuthorizationRows_ProductionScopeOptions_RenderFriendlyLabelsWithoutChangingIdentifiers()
     {
         await using var executor = new Services.Access.StoredSecretAccessExecutor(

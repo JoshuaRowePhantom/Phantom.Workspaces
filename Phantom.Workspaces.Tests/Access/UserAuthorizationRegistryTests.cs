@@ -7,6 +7,43 @@ namespace Phantom.Workspaces.Tests.Access;
 public sealed class UserAuthorizationRegistryTests
 {
     [Fact]
+    public async Task UserAuthorizationRegistry_CompatibleSourceBindings_UseEachRowsOwnOptionIdentifier()
+    {
+        await using var registry = new UserAuthorizationRegistry();
+        var request = StoredSecretAccessExecutorTests.NamedMcpRequest();
+        var identity = new CredentialCohortIdentity(request.Requestor.Identifier, request.Requestor.Kind,
+            request.Use.Kind, request.Use.Fingerprint, request.Use.Lineage, request.Use.CohortDestination!, request.Credential);
+        var binding = new CredentialCohortSource(CredentialSourceKind.SecretStore, request.Credential.Provider,
+            request.Credential.LogicalIdentifier, null, null);
+        var snapshots = Enumerable.Range(0, 3).Select(index =>
+        {
+            var snapshot = Snapshot();
+            var option = snapshot.SourceOptions[0] with
+            {
+                Identifier = new() { Digest = new string((char)('a' + index), 64) },
+                Usability = CredentialSourceUsability.Usable,
+            };
+            registry.Add(snapshot with { SourceOptions = [option], SelectedSource = option.Identifier }, identity,
+                new Dictionary<CredentialSourceIdentifier, CredentialCohortSource>
+                {
+                    [option.Identifier] = index == 2 ? binding with { Kind = CredentialSourceKind.Environment } : binding,
+                });
+            return new PendingAuthorizationSelection(snapshot.Identifier, snapshot.Revision, snapshot.SelectedMemory, option.Identifier, false);
+        }).ToArray();
+
+        var result = registry.DecideDisplayedPending(PendingAuthorizationIntent.Allow, snapshots[0], snapshots);
+        Assert.Equal(PendingAuthorizationAdmission.Submitted, result[0].Admission);
+        Assert.Equal(PendingAuthorizationAdmission.Submitted, result[1].Admission);
+        Assert.Equal(PendingAuthorizationAdmission.IncompatibleSelection, result[2].Admission);
+        foreach (var selection in snapshots.Take(2))
+        {
+            var decision = await registry.WaitForDecisionAsync(selection.Identifier, TestContext.Current.CancellationToken);
+            Assert.Equal(selection.Source, decision.Source);
+            Assert.Equal(ReleaseMemoryScopeKind.AllowOnce, decision.Memory);
+        }
+    }
+
+    [Fact]
     public async Task UserAuthorizationRegistry_CallerCancellationClosesLatestRevisionExactlyOnce()
     {
         await using var registry = new UserAuthorizationRegistry();
@@ -96,7 +133,7 @@ public sealed class UserAuthorizationRegistryTests
         var allowed = new[]
         {
             "Identifier", "Revision", "PromptGeneration", "PresentationOwner", "UseDisplayName", "State", "PrimaryAction", "MemoryOptions", "SelectedMemory",
-            "SourceOptions", "SelectedSource", "SafeStatus", "IsBootstrapBlocking", "CanAct",
+            "SourceOptions", "SelectedSource", "SafeStatus", "IsBootstrapBlocking", "CanAct", "UseNames",
         };
         Assert.Equal(allowed.Order(), typeof(UserAuthorizationSnapshot).GetProperties().Select(property => property.Name).Order());
         Assert.DoesNotContain(typeof(UserAuthorizationSnapshot).GetProperties(),
@@ -109,6 +146,39 @@ public sealed class UserAuthorizationRegistryTests
         Assert.Equal(UserAuthorizationState.Cancelled, (await completion).State);
         Assert.Empty(registry.GetSnapshot());
         Assert.True(clearedObserved);
+    }
+
+    [Fact]
+    public async Task UserAuthorizationRegistry_ConcurrentOrStaleCohortMembers_AdmitsOnlyCurrentDecisions()
+    {
+        await using var registry = new UserAuthorizationRegistry();
+        var request = StoredSecretAccessExecutorTests.NamedMcpRequest();
+        var identity = new CredentialCohortIdentity(request.Requestor.Identifier, request.Requestor.Kind,
+            request.Use.Kind, request.Use.Fingerprint, request.Use.Lineage, request.Use.CohortDestination!, request.Credential);
+        var entries = Enumerable.Range(0, 4).Select(_ => Snapshot()).ToArray();
+        foreach (var snapshot in entries) { registry.Add(snapshot, identity); }
+        var frozen = entries.Select(snapshot => new PendingAuthorizationSelection(
+            snapshot.Identifier, snapshot.Revision, snapshot.SelectedMemory, snapshot.SelectedSource, false)).ToArray();
+        Assert.True(registry.UpdateSources(entries[0].Identifier, entries[0].Revision, entries[0].SourceOptions));
+        Assert.True(registry.Cancel(entries[1].Identifier));
+        Assert.Equal(PendingAuthorizationAdmission.Stale, registry.DecideDisplayedPending(PendingAuthorizationIntent.Deny, frozen[0], frozen)[0].Admission);
+        Assert.Equal(UserAuthorizationState.Pending, registry.GetSnapshot().Single(row => row.Identifier == entries[2].Identifier).State);
+
+        var token = TestContext.Current.CancellationToken;
+        var results = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => Task.Run(
+            () => registry.DecideDisplayedPending(PendingAuthorizationIntent.Deny, frozen[2], frozen), token)));
+        var winner = Assert.Single(results, result => result[0].Admission == PendingAuthorizationAdmission.Submitted);
+        Assert.Equal(PendingAuthorizationAdmission.Stale, winner.Single(result => result.Identifier == entries[0].Identifier).Admission);
+        Assert.Equal(PendingAuthorizationAdmission.Stale, winner.Single(result => result.Identifier == entries[1].Identifier).Admission);
+        Assert.Equal(PendingAuthorizationAdmission.Submitted, winner.Single(result => result.Identifier == entries[3].Identifier).Admission);
+        foreach (var entry in entries.Skip(2))
+        {
+            var decision = await registry.WaitForDecisionAsync(entry.Identifier, token);
+            Assert.Equal(entry.Identifier, decision.Identifier);
+            Assert.Equal(entry.Revision + 1, decision.Revision);
+            Assert.Equal(UserAuthorizationState.Denied, decision.State);
+            Assert.False(registry.WaitForDecisionAsync(entry.Identifier, token).IsCompleted);
+        }
     }
 
     [Fact]

@@ -15,6 +15,12 @@ public sealed record SafeApprovalLabel
 
     public string Value { get; }
     public static SafeApprovalLabel? FromName(string? value) => IsAllowed(value) ? new(value!) : null;
+    internal static SafeApprovalLabel? FromLiveName(string? value) =>
+        value is not null && !Guid.TryParse(value, out _) &&
+        !value.StartsWith("ghu_", StringComparison.OrdinalIgnoreCase) &&
+        !value.StartsWith("ghs_", StringComparison.OrdinalIgnoreCase) &&
+        !value.StartsWith("ghr_", StringComparison.OrdinalIgnoreCase) &&
+        !(value.Length >= 32 && value.All(char.IsAsciiHexDigit)) ? FromName(value) : null;
     public override string ToString() => this.Value;
 
     private static bool IsAllowed(string? value) =>

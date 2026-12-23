@@ -21,6 +21,11 @@
                                 <TextBlock Text="{Binding UseDisplayName}" TextWrapping="Wrap" />
                                 <TextBlock Text="{Binding SafeStatus}" TextWrapping="Wrap"
                                            AutomationProperties.LiveSetting="Polite" />
+                                <TextBlock Text="{Binding AdmissionStatus}" TextWrapping="Wrap"
+                                           IsVisible="{Binding HasAdmissionStatus}"
+                                           AutomationProperties.LiveSetting="Polite" />
+                                <TextBlock Text="{Binding DecisionScope}" TextWrapping="Wrap"
+                                           IsVisible="{Binding HasDecisionScope}" />
                             </StackPanel>
                             <ComboBox Grid.Column="1" ItemsSource="{Binding MemoryOptions}"
                                       Tag="{x:Static vm:AuthorizationRowFocusTarget.Memory}"
@@ -45,11 +50,13 @@
                             <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="4">
                                 <Button Content="{Binding PrimaryActionLabel}" Command="{Binding ApplyCommand}"
                                         Tag="{x:Static vm:AuthorizationRowFocusTarget.PrimaryAction}"
-                                        AutomationProperties.Name="{Binding PrimaryActionLabel}" />
+                                        AutomationProperties.Name="{Binding PrimaryActionAccessibleName}" />
                                 <Button Content="Deny" Command="{Binding DenyCommand}"
-                                        Tag="{x:Static vm:AuthorizationRowFocusTarget.Deny}" />
+                                        Tag="{x:Static vm:AuthorizationRowFocusTarget.Deny}"
+                                        AutomationProperties.Name="{Binding DenyAccessibleName}" />
                                 <Button Content="Cancel" Command="{Binding CancelCommand}"
-                                        Tag="{x:Static vm:AuthorizationRowFocusTarget.Cancel}" />
+                                        Tag="{x:Static vm:AuthorizationRowFocusTarget.Cancel}"
+                                        AutomationProperties.Name="{Binding CancelAccessibleName}" />
                             </StackPanel>
                         </Grid>
                     </DataTemplate>

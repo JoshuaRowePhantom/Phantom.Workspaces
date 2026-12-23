@@ -276,6 +276,28 @@ public sealed class StoredSecretAccessExecutorTests
         return (new AccessBroker(new ReleaseAuthorizationPolicy(store), executors, new ProviderAcquisitionCoordinator(), registry), registry);
     }
 
+    internal static StoredSecretAccessRequest NamedMcpRequest()
+    {
+        var request = Request();
+        var lineage = request.Use.Lineage with
+        {
+            Session = CredentialIdentityFactory.CreateLineageIdentifier("session", "synthetic-session"),
+            ApprovalOrigin = SafeApprovalOriginTests.Origin("Example manifest", "Example Design", "github") with
+            {
+                Manifest = null,
+                ManifestName = null,
+            },
+        };
+        return request with { Use = request.Use with
+        {
+            Kind = CredentialUseKind.Mcp,
+            Lineage = lineage,
+            CohortDestination = CredentialIdentityFactory.CreateLineageIdentifier("mcp-destination", "synthetic-server"),
+            Fingerprint = CredentialIdentityFactory.CreateUseFingerprint(CredentialUseKind.Mcp, lineage, request.Requestor.Identifier, "connect"),
+            MemoryScopes = [ReleaseMemoryScopeKind.AllowOnce, ReleaseMemoryScopeKind.ExactUse],
+        } };
+    }
+
     internal static async Task AllowAsync(
         UserAuthorizationRegistry registry,
         CredentialSourceKind selected,
@@ -307,10 +329,10 @@ public sealed class StoredSecretAccessExecutorTests
         }
     }
 
-    private sealed class Source : IStoredSecretAccessSource
+    internal sealed class Source : IStoredSecretAccessSource
     {
         public int Inspections { get; private set; }
-        public List<CredentialSourceKind> Reads { get; } = [];
+        public System.Collections.Concurrent.ConcurrentQueue<CredentialSourceKind> Reads { get; } = new();
         public bool MissingOnRead { get; set; }
         public HashSet<CredentialSourceKind> MissingOnInspection { get; } = [];
         public string Suffix { get; set; } = "";
@@ -326,7 +348,7 @@ public sealed class StoredSecretAccessExecutorTests
 
         public ValueTask<char[]?> ReadAsync(string name, CredentialSourceKind source, CancellationToken cancellationToken)
         {
-            this.Reads.Add(source);
+            this.Reads.Enqueue(source);
             return ValueTask.FromResult(this.MissingOnRead ? null : (source + this.Suffix).ToCharArray());
         }
     }

@@ -114,7 +114,8 @@ public sealed class NamedAnonymousDevTunnelConsumerTests
         var provider = await PendingAsync(fixture.Registry, operation);
         Assert.NotEqual(management.Identifier, provider.Identifier);
         Assert.True(provider.IsBootstrapBlocking);
-        Assert.Equal(management.UseDisplayName, provider.UseDisplayName);
+        Assert.Equal(management.UseNames?.Kind, provider.UseNames?.Kind);
+        Assert.Contains("GitHub access token", provider.UseDisplayName);
         Assert.Equal(0, fixture.GitHub.Executions);
         Assert.Empty(fixture.Management.Requests);
         await fixture.AllowAsync(provider);
@@ -125,6 +126,7 @@ public sealed class NamedAnonymousDevTunnelConsumerTests
         var relay = await PendingAsync(fixture.Registry, operation);
         Assert.False(relay.IsBootstrapBlocking);
         Assert.NotEqual(management.UseDisplayName, relay.UseDisplayName);
+        Assert.Contains("no credential required", relay.UseDisplayName);
         Assert.Equal("Anonymous relay access", Assert.Single(relay.SourceOptions).SafeDisplayName);
         Assert.Equal(1, fixture.Management.Disposals);
         Assert.Equal(1, fixture.Management.ContentDisposals);

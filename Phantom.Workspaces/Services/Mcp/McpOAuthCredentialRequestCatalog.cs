@@ -114,6 +114,7 @@ internal sealed class McpOAuthCredentialRequestCatalog : IMcpOAuthCredentialRequ
         }
 
         var credential = McpOAuthCredentialAccessExecutor.DescribeCredential(configuration);
+        var serverName = string.IsNullOrWhiteSpace(tool.ServerName) ? tool.Name : tool.ServerName;
         var lineage = use.Lineage with
         {
             ProviderConfiguration = CredentialIdentityFactory.CreateLineageIdentifier(
@@ -130,6 +131,10 @@ internal sealed class McpOAuthCredentialRequestCatalog : IMcpOAuthCredentialRequ
             {
                 Kind = CredentialUseKind.Mcp,
                 Lineage = lineage,
+                LiveRequester = SafeApprovalLabel.FromLiveName(tool.ServerName) ?? SafeApprovalLabel.FromLiveName(tool.Name),
+                CohortDestination = string.IsNullOrWhiteSpace(serverName) ? null :
+                    CredentialIdentityFactory.CreateLineageIdentifier(
+                        "mcp-oauth-destination", $"{configuration.Identifier.Digest}:{serverName}"),
                 Fingerprint = CredentialIdentityFactory.CreateUseFingerprint(
                     CredentialUseKind.Mcp, lineage, requestor.Identifier,
                     $"mcp:{use.Fingerprint.Digest}:{credential.LogicalIdentifier.Digest}"),
