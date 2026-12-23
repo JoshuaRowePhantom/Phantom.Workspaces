@@ -807,8 +807,7 @@ internal sealed class AccessBroker : IAccessBroker
         {
             StoredSecretAccessRequest when isDependency => SafeApprovalLabel.FromName("Stored credential dependency"),
             StoredSecretAccessRequest stored => SafeApprovalLabel.FromName(stored.Reference.Name),
-            _ when isDependency => null,
-            _ => LiveLabel(origin?.Credential) ?? SafeApprovalLabel.FromLiveName(request.Credential.Kind switch
+            _ => (isDependency ? null : LiveLabel(origin?.Credential)) ?? SafeApprovalLabel.FromLiveName(request.Credential.Kind switch
             {
                 CredentialKind.IdentityToken when request is DevTunnelIdentityCredentialAccessRequest => "Dev Tunnel identity",
                 CredentialKind.ConnectToken when request is DevTunnelConnectCredentialAccessRequest => "Dev Tunnel connect token",
