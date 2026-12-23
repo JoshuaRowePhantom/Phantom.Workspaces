@@ -694,7 +694,7 @@ public sealed class MainWindowIntegrationTests : MainGuiTest
         await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
         await using var secondPopup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
         var owner = new MainWindow(model);
-        var second = new MainWindow(secondModel);
+        var second = new MainWindow(secondModel) { ShowActivated = false };
         owner.AttachAccessHost(access, popup);
         second.AttachAccessHost(access, secondPopup);
         owner.Show();
@@ -704,7 +704,10 @@ public sealed class MainWindowIntegrationTests : MainGuiTest
             var input = new TextBox { Text = "continue typing", CaretIndex = 4, SelectionStart = 2, SelectionEnd = 4 };
             ((Panel)owner.Content!).Children.Add(input);
             owner.UpdateLayout();
+            // Finish headless window activation before establishing the user's typing focus.
+            Dispatcher.UIThread.RunJobs();
             Assert.True(input.Focus());
+            Assert.True(input.IsFocused);
             var key = owner.FindControl<Button>("CredentialAccessKey")!;
             Assert.Null(owner.FindControl<Button>("AuthorizationKey"));
             var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
