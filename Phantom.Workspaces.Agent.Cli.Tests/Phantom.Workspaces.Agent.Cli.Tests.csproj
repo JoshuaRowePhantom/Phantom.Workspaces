@@ -14,7 +14,9 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Agent.Cli\Phantom.Workspaces.Agent.Cli.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Web.Server\Phantom.Workspaces.Web.Server.csproj" />
   </ItemGroup>
+  <Import Project="..\scripts\TestStorageXunit2.targets" />
 </Project>

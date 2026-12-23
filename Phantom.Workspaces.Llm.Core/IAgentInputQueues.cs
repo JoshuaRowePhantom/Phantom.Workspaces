@@ -58,6 +58,11 @@ public readonly record struct AgentInputQueuesSnapshot
     public required ImmutableArray<AgentInputQueueSnapshot> Queues { get; init; }
 }
 
+internal sealed class AgentInputQueuesChangedEventArgs(AgentInputQueuesSnapshot snapshot) : EventArgs
+{
+    internal AgentInputQueuesSnapshot Snapshot { get; } = snapshot;
+}
+
 public readonly record struct AgentInputQueueSnapshot
 {
     public AgentInputQueueSnapshot() { }
@@ -76,6 +81,16 @@ public readonly record struct AgentInputItemSnapshot
 {
     public required string ItemId { get; init; }
     public required ImmutableArray<ChatMessage> Messages { get; init; }
+    public AgentInputDeliveryState DeliveryState { get; init; }
+}
+
+public enum AgentInputDeliveryState
+{
+    Pending,
+    Sending,
+    AwaitingOrderedReceipt,
+    DeliveryUncertain,
+    Failed,
 }
 
 public readonly record struct AgentInputQueueConfiguration
@@ -167,6 +182,7 @@ public sealed record ConfigureAgentInputQueueRequest
 /// <summary>Stable safe error codes returned in <see cref="AgentInputQueueCommandResult.ErrorCode"/>.</summary>
 public static class AgentInputQueueErrorCodes
 {
+    public const string RuntimeHandoff = "runtime-handoff";
     public const string InvalidRequest = "invalid-request";
     public const string UnknownQueue = "unknown-queue";
     public const string UnknownItem = "unknown-item";

@@ -71,7 +71,7 @@ public sealed class LoggingWiringTests
     }
 
     private static string CreateTempDirectoryPath()
-        => Path.Combine(AppContext.BaseDirectory, "logging-wiring-tests", Guid.NewGuid().ToString("N"));
+        => MainTestStorage.Path("logging-wiring-tests");
 
     private static string ReadAllTextShared(string path)
     {
@@ -84,7 +84,7 @@ public sealed class LoggingWiringTests
     {
         if (Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 }

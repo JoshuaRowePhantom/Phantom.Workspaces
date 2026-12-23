@@ -8,6 +8,18 @@ public static class FilesystemEditStoreFactory
     public static ValueTask<IFilesystemEditStore> CreateAsync(
         string? connectionJson,
         CancellationToken cancellationToken = default)
+        => CreateCoreAsync(connectionJson, null, cancellationToken);
+
+    /// <summary>Uses a caller-owned Mongo client; the caller retains responsibility for its lifetime.</summary>
+    public static ValueTask<IFilesystemEditStore> CreateAsync(
+        string? connectionJson, IMongoClient mongoClient, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mongoClient);
+        return CreateCoreAsync(connectionJson, mongoClient, cancellationToken);
+    }
+
+    private static ValueTask<IFilesystemEditStore> CreateCoreAsync(
+        string? connectionJson, IMongoClient? mongoClient, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(connectionJson))
         {
@@ -17,13 +29,14 @@ public static class FilesystemEditStoreFactory
         var definition = ChatHistoryProviderDefinition.FromJson(connectionJson);
         return definition switch
         {
-            MongoDbChatHistoryProviderDefinition mongoDefinition => CreateMongoDbStoreAsync(mongoDefinition, cancellationToken),
+            MongoDbChatHistoryProviderDefinition mongoDefinition => CreateMongoDbStoreAsync(mongoDefinition, mongoClient, cancellationToken),
             _ => throw new InvalidOperationException($"Unsupported filesystem edit store provider: {definition.Provider}"),
         };
     }
 
     private static async ValueTask<IFilesystemEditStore> CreateMongoDbStoreAsync(
         MongoDbChatHistoryProviderDefinition mongoDefinition,
+        IMongoClient? mongoClient,
         CancellationToken cancellationToken)
     {
         MongoDbConnectionDefinition mongoConnectionDefinition;
@@ -49,8 +62,8 @@ public static class FilesystemEditStoreFactory
             throw new InvalidOperationException($"Unknown MongoDB provider type: {mongoDefinition.MongoProvider}");
         }
 
-        var broker = new MongoDbConnectionBroker();
-        var client = await broker.GetClientAsync(mongoConnectionDefinition, cancellationToken).ConfigureAwait(false);
+        var client = mongoClient ??
+            await new MongoDbConnectionBroker().GetClientAsync(mongoConnectionDefinition, cancellationToken).ConfigureAwait(false);
         var database = client.GetDatabase(mongoDefinition.DatabaseName);
         var collection = database.GetCollection<MongoDbFilesystemEditDocument>(mongoDefinition.CollectionName);
         return new MongoDbFilesystemEditStore(collection);

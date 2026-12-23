@@ -33,6 +33,7 @@ internal sealed class HubRelayHarness : IAsyncDisposable
 
     /// <summary>The registration channel serviced on the executor (Machine C) side.</summary>
     public IMessageChannel ExecutorRegistrationChannel { get; private set; } = null!;
+    public ReverseExecutionDispatcher ExecutorDispatcher { get; private set; } = null!;
 
     public static async Task<HubRelayHarness> CreateAsync(IChatClient executorChatClient, CancellationToken ct)
     {
@@ -53,7 +54,8 @@ internal sealed class HubRelayHarness : IAsyncDisposable
         TransportPeerIdentityProvider? peerIdentities = null,
         ReverseHttpServerTransportFactory? reverseHttpServer = null,
         Guid? executorEntityId = null,
-        ILoggerFactory? dispatcherLoggerFactory = null)
+        ILoggerFactory? dispatcherLoggerFactory = null,
+        Func<IMessageChannel, IMessageChannel>? decorateExecutorRegistration = null)
     {
         ArgumentNullException.ThrowIfNull(executorRegistry);
         var fixture = new InProcessReverseHubFixture(reverseHttpServer);
@@ -64,11 +66,12 @@ internal sealed class HubRelayHarness : IAsyncDisposable
         harness.ExecutorRegistrationChannel = fixture.LastClientRegistrationChannel!;
 
         var dispatcher = new ReverseExecutionDispatcher(
-            harness.ExecutorRegistrationChannel,
+            decorateExecutorRegistration?.Invoke(harness.ExecutorRegistrationChannel) ?? harness.ExecutorRegistrationChannel,
             executorRegistry,
             peerIdentities,
             loggerFactory: dispatcherLoggerFactory,
             metadataLogging: new TransportMetadataLoggingOptions(true));
+        harness.ExecutorDispatcher = dispatcher;
         harness.ownedAsync.Insert(0, dispatcher);
         return harness;
     }

@@ -45,6 +45,7 @@ public sealed class ConfigurationPersistenceServiceTests
                 MainWindowIntegrationTests.CreateTestRunningAgentChatTable(),
                 new AgentPersistenceStoreCache(),
                 Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>(),
                 configurationPersistence: service);
             Assert.Same(service, applicationServices.ConfigurationStore);
         }
@@ -446,7 +447,7 @@ public sealed class ConfigurationPersistenceServiceTests
 
     private static string CreateTempConfigPath()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"phantom-config-{System.Guid.NewGuid():N}");
+        var directory = MainTestStorage.Path("phantom-config");
         return Path.Combine(directory, "config.json");
     }
 
@@ -455,7 +456,7 @@ public sealed class ConfigurationPersistenceServiceTests
         var directory = Path.GetDirectoryName(path);
         if (directory is not null && Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 }

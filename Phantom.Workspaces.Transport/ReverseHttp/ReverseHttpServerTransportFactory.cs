@@ -258,7 +258,8 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
         string entityId,
         RegisteredClient registration) : IAsyncDisposable
     {
-        public ValueTask DisposeAsync() => factory.RemoveRegistrationAsync(entityId, registration);
+        private readonly Lazy<Task> retirement = new(() => factory.RemoveRegistrationAsync(entityId, registration).AsTask());
+        public ValueTask DisposeAsync() => new(this.retirement.Value);
     }
 
     private sealed class RelayLease(
@@ -266,7 +267,7 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
         string entityId,
         RegisteredClient.AttachedRelay relay) : IAsyncDisposable
     {
-        public async ValueTask DisposeAsync()
+        private readonly Lazy<Task> retirement = new(async () =>
         {
             try
             {
@@ -276,7 +277,9 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
             {
                 factory.OnRelayClosed(entityId);
             }
-        }
+        });
+
+        public ValueTask DisposeAsync() => new(this.retirement.Value);
     }
 
     private sealed class LegacyRelayLease(
@@ -297,21 +300,35 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
         }
     }
 
+    internal static void ObserveRecoveryControl(ITransport transport, Action<string> observe)
+    {
+        if (transport is not RegisteredTransport registered)
+            throw new ArgumentException("Expected an owned registered reverse transport.", nameof(transport));
+        registered.Inner.RecoveryControlObserved = observe;
+    }
+
     private sealed class RegisteredTransport(
         ReverseHttpTransport inner,
         RelayLease relayLease) : ITransport
     {
+        internal ReverseHttpTransport Inner => inner;
+        private readonly Lazy<Task> retirement = new(async () =>
+        {
+            List<Exception> errors = [];
+            try { await inner.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) { errors.Add(error); }
+            try { await relayLease.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) { errors.Add(error); }
+            if (errors.Count != 0) throw new AggregateException("Registered reverse transport retirement failed.", errors);
+        });
+
         public Task<IMessageChannel> ConnectToMessageChannelAsync(JsonElement request, CancellationToken ct = default)
             => inner.ConnectToMessageChannelAsync(request, ct);
 
         public Task<Stream> ConnectToStreamAsync(JsonElement request, CancellationToken ct = default)
             => inner.ConnectToStreamAsync(request, ct);
 
-        public async ValueTask DisposeAsync()
-        {
-            await inner.DisposeAsync().ConfigureAwait(false);
-            await relayLease.DisposeAsync().ConfigureAwait(false);
-        }
+        public ValueTask DisposeAsync() => new(this.retirement.Value);
     }
 
     private sealed class ErrorLease(IMessageChannel channel) : IAsyncDisposable
@@ -349,6 +366,7 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
         private readonly ConcurrentDictionary<string, AttachedRelay> relays = new(StringComparer.Ordinal);
         private readonly CancellationTokenSource shutdown = new();
         private readonly object readLoopGate = new();
+        private readonly Lazy<Task> retirement;
         private Task? readLoop;
         private int disposed;
 
@@ -357,6 +375,7 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
             this.registrationChannel = registrationChannel;
             this.logger = logger;
             this.traceMetadata = traceMetadata;
+            this.retirement = new(this.RetireAsync);
         }
 
         public async Task<IAsyncDisposable> AttachLegacyAsync(
@@ -375,16 +394,26 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
             CancellationToken cancellationToken,
             string? diagnosticAttempt = null)
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposed) != 0, this);
-            this.EnsureReadLoopStarted();
-            var relay = new AttachedRelay(
-                this, relayChannel, authenticatedPeer, this.logger, this.traceMetadata, diagnosticAttempt);
-            if (!this.relays.TryAdd(relay.Prefix, relay))
+            AttachedRelay relay;
+            Task opening;
+            lock (this.readLoopGate)
             {
-                throw new TransportException("Could not allocate a reverse HTTP relay.");
+                ObjectDisposedException.ThrowIf(this.disposed != 0, this);
+                this.EnsureReadLoopStarted();
+                ObjectDisposedException.ThrowIf(this.disposed != 0, this);
+                relay = new AttachedRelay(
+                    this, relayChannel, authenticatedPeer, this.logger, this.traceMetadata, diagnosticAttempt);
+                if (!this.relays.TryAdd(relay.Prefix, relay))
+                    throw new TransportException("Could not allocate a reverse HTTP relay.");
+                opening = relay.StartAsync(cancellationToken);
             }
-
-            await relay.StartAsync(cancellationToken).ConfigureAwait(false);
+            try { await opening.ConfigureAwait(false); }
+            catch (Exception primary)
+            {
+                try { await relay.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception cleanup) { throw new AggregateException("Relay admission and retirement failed.", primary, cleanup); }
+                throw;
+            }
             return relay;
         }
 
@@ -397,32 +426,36 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
             return new LocalAttachment(relay, clientChannel);
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            if (Interlocked.Exchange(ref this.disposed, 1) != 0)
-            {
-                return;
-            }
+        public ValueTask DisposeAsync() => new(this.retirement.Value);
 
-            // Snapshot before cancellation: each relay's linked token stops its input pump, whose
-            // finally block removes the relay from this dictionary. Taking the snapshot afterward
-            // can therefore lose the relay before DisposeAsync sends channel-close to its caller,
-            // leaving a pre-SessionCreated Copilot turn stuck forever (#1594).
-            var relays = this.relays.Values.ToArray();
-            await this.shutdown.CancelAsync().ConfigureAwait(false);
+        private async Task RetireAsync()
+        {
+            AttachedRelay[] relays;
+            Task? reader;
+            lock (this.readLoopGate)
+            {
+                Volatile.Write(ref this.disposed, 1);
+                relays = this.relays.Values.ToArray();
+                reader = this.readLoop;
+            }
+            List<Exception> errors = [];
+            try { await this.shutdown.CancelAsync().ConfigureAwait(false); }
+            catch (Exception error) { errors.Add(error); }
             foreach (var relay in relays)
             {
-                await relay.DisposeAsync().ConfigureAwait(false);
+                try { await relay.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception error) { errors.Add(error); }
             }
-
-            this.relays.Clear();
-            await this.registrationChannel.DisposeAsync().ConfigureAwait(false);
-            if (this.readLoop is not null)
+            try { await this.registrationChannel.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) { errors.Add(error); }
+            if (reader is not null)
             {
-                await this.readLoop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                try { await reader.ConfigureAwait(false); }
+                catch (Exception error) { errors.Add(error); }
             }
-
+            this.relays.Clear();
             this.shutdown.Dispose();
+            if (errors.Count != 0) throw new AggregateException("Reverse registration retirement failed.", errors);
         }
 
         public async Task WriteToRegistrationAsync(JsonElement frame, CancellationToken cancellationToken)
@@ -433,6 +466,7 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
 
         private async Task RunReadLoopAsync()
         {
+            Exception? primaryFailure = null;
             try
             {
                 await foreach (var frame in this.registrationChannel.Reader.ReadAllAsync(this.shutdown.Token).ConfigureAwait(false))
@@ -445,7 +479,8 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
                             .ConfigureAwait(false);
                         relay.TraceResponse(response, started);
                     }
-                    else if (this.relays.Count == 1)
+                    // A retired relay's prefixed reply must never use legacy single-relay routing.
+                    else if (prefix.Length == 0 && this.relays.Count == 1)
                     {
                         var onlyRelay = this.relays.Values.Single();
                         var started = Stopwatch.GetTimestamp();
@@ -458,15 +493,30 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
             catch (OperationCanceledException) when (this.shutdown.IsCancellationRequested)
             {
             }
-            catch (ChannelClosedException)
+            catch (ChannelClosedException error) when (error.InnerException is null &&
+                !this.registrationChannel.Reader.Completion.IsFaulted)
             {
             }
+            catch (Exception error) { primaryFailure = error; }
             finally
             {
-                foreach (var relay in this.relays.Values.ToArray())
+                AttachedRelay[] owned;
+                lock (this.readLoopGate)
                 {
-                    await relay.DisposeAsync().ConfigureAwait(false);
+                    Volatile.Write(ref this.disposed, 1);
+                    owned = this.relays.Values.ToArray();
                 }
+                List<Exception> errors = [];
+                if (primaryFailure is not null) errors.Add(primaryFailure);
+                foreach (var relay in owned)
+                {
+                    try { await relay.DisposeAsync().ConfigureAwait(false); }
+                    catch (Exception error) { errors.Add(error); }
+                }
+                if (errors.Count == 1)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(errors[0]);
+                if (errors.Count > 1)
+                    throw new AggregateException("Reverse registration pump and owned relay retirement failed.", errors);
             }
         }
 
@@ -507,14 +557,18 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
             private readonly IMessageChannel channel;
             private readonly TransportPeerIdentity? authenticatedPeer;
             private readonly CancellationTokenSource shutdown;
+            private readonly CancellationToken responseCancellation;
+            private readonly SemaphoreSlim responseGate = new(1, 1);
             private readonly ConcurrentDictionary<string, byte> channelIds = new(StringComparer.Ordinal);
             private readonly ConcurrentDictionary<string, byte> streamIds = new(StringComparer.Ordinal);
             private readonly ConcurrentDictionary<string, string> attempts = new(StringComparer.Ordinal);
             private readonly ILogger logger;
             private readonly bool traceMetadata;
             private readonly string? diagnosticAttempt;
+            private readonly Lazy<Task> retirement;
+            private Task? opening;
             private Task? pump;
-            private int disposed;
+            private int retiring;
 
             public AttachedRelay(
                 RegisteredClient owner,
@@ -532,40 +586,79 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
                 this.diagnosticAttempt = diagnosticAttempt;
                 this.Prefix = Guid.NewGuid().ToString("N");
                 this.shutdown = CancellationTokenSource.CreateLinkedTokenSource(owner.shutdown.Token);
+                this.responseCancellation = this.shutdown.Token;
+                this.retirement = new(this.RetireAsync);
             }
 
             public string Prefix { get; }
 
             public IMessageChannel Channel => this.channel;
 
-            public async Task StartAsync(CancellationToken cancellationToken)
+            public Task StartAsync(CancellationToken cancellationToken)
+                => this.opening ??= this.StartCoreAsync(cancellationToken);
+
+            private async Task StartCoreAsync(CancellationToken cancellationToken)
             {
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken, this.responseCancellation);
                 using var ackDocument = JsonDocument.Parse("""{"type":"channel-open-ack"}""");
-                await this.channel.Writer.WriteAsync(ackDocument.RootElement.Clone(), cancellationToken).ConfigureAwait(false);
+                await this.channel.Writer.WriteAsync(ackDocument.RootElement.Clone(), lifetime.Token).ConfigureAwait(false);
+                lifetime.Token.ThrowIfCancellationRequested();
                 this.pump = this.RunInputLoopAsync();
             }
 
             public async Task WriteResponseAsync(JsonElement frame, CancellationToken cancellationToken)
-                => await this.channel.Writer.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
-
-            public async ValueTask DisposeAsync()
             {
-                if (Interlocked.Exchange(ref this.disposed, 1) != 0)
+                if (Volatile.Read(ref this.retiring) != 0) return;
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken, this.responseCancellation);
+                try
                 {
-                    return;
+                    await this.responseGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+                    try
+                    {
+                        if (Volatile.Read(ref this.retiring) == 0)
+                            await this.channel.Writer.WriteAsync(frame, lifetime.Token).ConfigureAwait(false);
+                    }
+                    finally { this.responseGate.Release(); }
                 }
+                catch (OperationCanceledException) when (this.responseCancellation.IsCancellationRequested &&
+                    Volatile.Read(ref this.retiring) != 0 && !cancellationToken.IsCancellationRequested)
+                {
+                    // This exact relay is retiring; its ownership stays tracked through actual drain.
+                }
+            }
 
+            public ValueTask DisposeAsync() => new(this.retirement.Value);
+
+            private async Task RetireAsync()
+            {
+                Volatile.Write(ref this.retiring, 1);
                 this.logger.LogInformation("Reverse relay closed; outcome disconnected.");
-                this.owner.Remove(this.Prefix);
-                await this.shutdown.CancelAsync().ConfigureAwait(false);
+                List<Exception> errors = [];
+                try { await this.shutdown.CancelAsync().ConfigureAwait(false); }
+                catch (Exception error) { errors.Add(error); }
+                if (this.opening is { } opening)
+                {
+                    try { await opening.ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (this.responseCancellation.IsCancellationRequested) { }
+                    catch (Exception error) { errors.Add(error); }
+                }
                 if (this.pump is not null)
                 {
-                    await this.pump.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    try { await this.pump.ConfigureAwait(false); }
+                    catch (Exception error) { errors.Add(error); }
                 }
+                await this.responseGate.WaitAsync().ConfigureAwait(false);
+                this.responseGate.Release();
 
-                await this.CloseLogicalConnectionsAsync().ConfigureAwait(false);
-                await this.channel.DisposeAsync().ConfigureAwait(false);
+                try { await this.CloseLogicalConnectionsAsync().ConfigureAwait(false); }
+                catch (Exception error) { errors.Add(error); }
+                try { await this.channel.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception error) { errors.Add(error); }
+                this.owner.Remove(this.Prefix);
                 this.shutdown.Dispose();
+                if (errors.Count != 0) throw new AggregateException("Reverse relay retirement failed.", errors);
             }
 
             private async Task RunInputLoopAsync()
@@ -574,12 +667,16 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
                 {
                     await foreach (var frame in this.channel.Reader.ReadAllAsync(this.shutdown.Token).ConfigureAwait(false))
                     {
-                        this.TrackCorrelationId(frame);
+                        var closing = frame.TryGetProperty("type", out var type) &&
+                            type.GetString() is "channel-close" or "stream-close";
+                        if (!closing) this.TrackCorrelationId(frame);
                         var marker = this.MarkerFor(frame);
                         var routed = RewriteCorrelationId(frame, this.Prefix, addPrefix: true,
                             this.authenticatedPeer, this.diagnosticAttempt);
                         var started = Stopwatch.GetTimestamp();
                         await this.owner.WriteToRegistrationAsync(routed, this.shutdown.Token).ConfigureAwait(false);
+                        // Failed/cancelled close forwarding must remain in the parent-loss fan-out.
+                        if (closing) this.TrackCorrelationId(frame);
                         this.TraceHop("caller-to-worker", marker, frame, started);
                     }
                 }
@@ -588,10 +685,6 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
                 }
                 catch (ChannelClosedException)
                 {
-                }
-                finally
-                {
-                    this.owner.Remove(this.Prefix);
                 }
             }
 
@@ -612,7 +705,9 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
                     }
                     else
                     {
-                        this.channelIds[channelId] = 0;
+                        var acknowledged = frame.TryGetProperty("acknowledged-lifetime", out var lifetime)
+                            && lifetime.ValueKind == JsonValueKind.True;
+                        if (type == "channel-open") this.channelIds[channelId] = acknowledged ? (byte)1 : (byte)0;
                     }
                 }
 
@@ -663,6 +758,36 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
 
             private async Task CloseLogicalConnectionsAsync()
             {
+                List<Exception> errors = [];
+                // Caller-side EOF is not executor ownership retirement. Forward each exact outer
+                // allocation close, preserving acknowledged lifetime; signed tickets stay nested.
+                foreach (var allocation in this.channelIds)
+                {
+                    var close = JsonSerializer.SerializeToElement(new Dictionary<string, object>
+                    {
+                        ["type"] = "channel-close",
+                        ["channelId"] = allocation.Key,
+                        ["acknowledged-lifetime"] = allocation.Value != 0,
+                    });
+                    try
+                    {
+                        await this.owner.WriteToRegistrationAsync(
+                            RewriteCorrelationId(close, this.Prefix, addPrefix: true),
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception error) { errors.Add(error); }
+                }
+                foreach (var streamId in this.streamIds.Keys)
+                {
+                    var close = JsonSerializer.SerializeToElement(new { type = "stream-close", streamId });
+                    try
+                    {
+                        await this.owner.WriteToRegistrationAsync(
+                            RewriteCorrelationId(close, this.Prefix, addPrefix: true),
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception error) { errors.Add(error); }
+                }
                 try
                 {
                     using var closeDocument = JsonDocument.Parse("""{"type":"channel-close"}""");
@@ -706,6 +831,7 @@ public sealed class ReverseHttpServerTransportFactory : ITransportListener
                     {
                     }
                 }
+                if (errors.Count != 0) throw new AggregateException("Executor allocation close forwarding failed.", errors);
             }
         }
 

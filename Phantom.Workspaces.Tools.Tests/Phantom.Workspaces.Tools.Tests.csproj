@@ -22,4 +22,5 @@
     <ProjectReference Include="..\Phantom.Workspaces\Phantom.Workspaces.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
   </ItemGroup>
+  <Import Project="..\scripts\TestStorageXunit2.targets" />
 </Project>

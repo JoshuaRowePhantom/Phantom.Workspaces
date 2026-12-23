@@ -2,7 +2,9 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Diagnostics;
 using Microsoft.Win32.SafeHandles;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Testing.Processes;
 
@@ -157,6 +159,10 @@ public static class WindowsChildProcessTestHarness
         if (!File.Exists(probePath))
             throw new FileNotFoundException("The fixed Windows process probe is not present.", probePath);
 
+        using var storage = TempDirectory.ForTest("windows-probe");
+        var owner = TestStorageBroker.GetOwnedScope(storage.Path);
+        var startInfo = new ProcessStartInfo(probePath);
+        owner.ConfigureChildProcess(startInfo);
         using var stdoutRead = CreateOutputPipe(out var stdoutWrite);
         using var stderrRead = CreateOutputPipe(out var stderrWrite);
         using var stdoutWriteLifetime = stdoutWrite;
@@ -178,20 +184,33 @@ public static class WindowsChildProcessTestHarness
             .Append(" --mechanism ").Append(request.LaunchMechanism)
             .Append(" --timeout-ms ").Append(checked((long)request.Timeout.TotalMilliseconds));
         ProcessInformation processInfo = default;
-        var created = CreateProcess(
-            probePath,
-            commandLine,
-            IntPtr.Zero,
-            IntPtr.Zero,
-            true,
-            CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment,
-            IntPtr.Zero,
-            null,
-            ref startup,
-            out processInfo);
-        int? createError = created ? null : Marshal.GetLastWin32Error();
+        SyntheticCopilotEnvironment.ValidateChildProcessEnvironment(startInfo);
+        var environment = Marshal.StringToHGlobalUni(string.Join("\0", startInfo.Environment
+            .Where(entry => entry.Value is not null).OrderBy(entry => entry.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(entry => entry.Key + "=" + entry.Value)) + "\0\0");
+        bool created;
+        int? createError;
+        var use = owner.AcquireUse("Windows probe process exit and both output pipes");
+        try
+        {
+            created = CreateProcess(
+                probePath,
+                commandLine,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                true,
+                CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment,
+                environment,
+                startInfo.WorkingDirectory,
+                ref startup,
+                out processInfo);
+            createError = created ? null : Marshal.GetLastWin32Error();
+        }
+        catch { use.Dispose(); throw; }
+        finally { Marshal.FreeHGlobal(environment); }
         if (!created)
         {
+            use.Dispose();
             return FailedBrokerResult(request, createError);
         }
 
@@ -199,6 +218,9 @@ public static class WindowsChildProcessTestHarness
         using var thread = new SafeWaitHandle(processInfo.Thread, ownsHandle: true);
         var jobAssigned = false;
         var resumed = false;
+        Task<string>? stdoutTask = null;
+        Task<string>? stderrTask = null;
+        Exception? primaryFailure = null;
         try
         {
             if (!AssignProcessToJobObject(job, process))
@@ -224,8 +246,8 @@ public static class WindowsChildProcessTestHarness
                     cancellationToken).ConfigureAwait(false);
             }
 
-            var stdoutTask = ReadAllAsync(stdoutRead, cancellationToken);
-            var stderrTask = ReadAllAsync(stderrRead, cancellationToken);
+            stdoutTask = ReadAllAsync(stdoutRead, CancellationToken.None);
+            stderrTask = ReadAllAsync(stderrRead, CancellationToken.None);
 
             using var timeoutSource = new CancellationTokenSource(request.Timeout + TimeSpan.FromSeconds(5));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
@@ -261,11 +283,32 @@ public static class WindowsChildProcessTestHarness
                 StandardError = string.Concat(result.StandardError, stderr),
             };
         }
+        catch (Exception error)
+        {
+            primaryFailure = error;
+            throw;
+        }
         finally
         {
-            if (!process.IsClosed
-                && (!GetExitCodeProcess(process, out var exitCode) || exitCode == StillActive))
-                TerminateProcess(process, 0xC000013A);
+            try
+            {
+                stdoutWrite.Dispose();
+                stderrWrite.Dispose();
+                job.Dispose();
+                if (!process.IsClosed)
+                {
+                    if (!GetExitCodeProcess(process, out var exitCode) || exitCode == StillActive)
+                        if (!TerminateProcess(process, 0xC000013A))
+                            throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to terminate the owned probe.");
+                    await WaitForProcessAsync(process, CancellationToken.None).ConfigureAwait(false);
+                }
+                await Task.WhenAll(new[] { stdoutTask, stderrTask }.OfType<Task>()).ConfigureAwait(false);
+                use.Dispose();
+            }
+            catch (Exception cleanupFailure) when (primaryFailure is not null)
+            {
+                throw new AggregateException("Probe operation and retirement failed.", primaryFailure, cleanupFailure);
+            }
         }
     }
 
@@ -277,15 +320,20 @@ public static class WindowsChildProcessTestHarness
             SafeFileHandle stdoutHandle,
             SafeFileHandle stderrHandle,
             CancellationToken cancellationToken)
+    {
+        using var stdout = new StreamReader(
+            new FileStream(stdoutHandle, FileAccess.Read, 4096, isAsync: false),
+            Encoding.UTF8);
+        using var stderr = new StreamReader(
+            new FileStream(stderrHandle, FileAccess.Read, 4096, isAsync: false),
+            Encoding.UTF8);
+        var stderrTask = stderr.ReadToEndAsync();
+        var readinessTask = stdout.ReadLineAsync();
+        Task<string>? remainingOutputTask = null;
+        Exception? primaryFailure = null;
+        try
         {
-            using var stdout = new StreamReader(
-                new FileStream(stdoutHandle, FileAccess.Read, 4096, isAsync: false),
-                Encoding.UTF8);
-            using var stderr = new StreamReader(
-                new FileStream(stderrHandle, FileAccess.Read, 4096, isAsync: false),
-                Encoding.UTF8);
-            var stderrTask = stderr.ReadToEndAsync(cancellationToken);
-            var readiness = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            var readiness = await readinessTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             if (readiness is null || !readiness.StartsWith("TIMEOUT_READY:", StringComparison.Ordinal))
                 throw new InvalidDataException("The timeout probe did not report its process tree.");
 
@@ -321,7 +369,8 @@ public static class WindowsChildProcessTestHarness
                 WaitForProcessAsync(broker, CancellationToken.None),
                 WaitForProcessAsync(child, CancellationToken.None),
                 WaitForProcessAsync(descendant, CancellationToken.None)).ConfigureAwait(false);
-            var remainingOutput = await stdout.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            remainingOutputTask = stdout.ReadToEndAsync();
+            var remainingOutput = await remainingOutputTask.ConfigureAwait(false);
             var error = await stderrTask.ConfigureAwait(false);
 
             stdout.Dispose();
@@ -373,6 +422,24 @@ public static class WindowsChildProcessTestHarness
                 OutputHandleClosed = stdoutHandle.IsClosed,
                 AttributeListReleased = true,
             };
+        }
+        catch (Exception error) { primaryFailure = error; throw; }
+        finally
+        {
+            try
+            {
+                job.Dispose();
+                if (!broker.IsClosed)
+                    await WaitForProcessAsync(broker, CancellationToken.None).ConfigureAwait(false);
+                await readinessTask.ConfigureAwait(false);
+                remainingOutputTask ??= stdout.ReadToEndAsync();
+                await Task.WhenAll(remainingOutputTask, stderrTask).ConfigureAwait(false);
+            }
+            catch (Exception cleanupFailure) when (primaryFailure is not null)
+            {
+                throw new AggregateException("Timeout probe operation and retirement failed.", primaryFailure, cleanupFailure);
+            }
+        }
     }
 
     public static string? NormalizeUnsignedNtStatus(int? exitCode) =>
@@ -381,42 +448,42 @@ public static class WindowsChildProcessTestHarness
     private static WindowsChildProcessProbeResult FailedBrokerResult(
         WindowsChildProcessProbeRequest request,
         int? error) => new()
-    {
-        BrokerCreateProcessSucceeded = false,
-        BrokerCreateProcessWin32Error = error,
-        CreationStatusAvailable = true,
-        CreateProcessSucceeded = false,
-        CreateProcessWin32Error = null,
-        ExitCode = null,
-        UnsignedNtStatus = null,
-        StandardOutput = string.Empty,
-        StandardError = string.Empty,
-        TerminalOutput = string.Empty,
-        ExecutableImageIdentity = null,
-        TimedOut = false,
-        ReadinessHandshakeObserved = false,
-        PathCategory = request.PathCategory,
-        LaunchMechanism = request.LaunchMechanism,
-        Containment = request.Containment,
-        BrokerJobConfigured = true,
-        BrokerJobAssigned = false,
-        BrokerResumeSucceeded = false,
-        SdkSpawnSucceeded = null,
-        JobConfigured = null,
-        JobAssigned = null,
-        ResumeSucceeded = null,
-        InnerJobAssigned = null,
-        CleanupCompleted = null,
-        ChildExitObserved = true,
-        DescendantExitObserved = true,
-        ProcessHandleClosed = true,
-        ThreadHandleClosed = true,
-        JobHandleClosed = true,
-        PseudoConsoleHandleClosed = true,
-        InputHandleClosed = true,
-        OutputHandleClosed = true,
-        AttributeListReleased = true,
-    };
+        {
+            BrokerCreateProcessSucceeded = false,
+            BrokerCreateProcessWin32Error = error,
+            CreationStatusAvailable = true,
+            CreateProcessSucceeded = false,
+            CreateProcessWin32Error = null,
+            ExitCode = null,
+            UnsignedNtStatus = null,
+            StandardOutput = string.Empty,
+            StandardError = string.Empty,
+            TerminalOutput = string.Empty,
+            ExecutableImageIdentity = null,
+            TimedOut = false,
+            ReadinessHandshakeObserved = false,
+            PathCategory = request.PathCategory,
+            LaunchMechanism = request.LaunchMechanism,
+            Containment = request.Containment,
+            BrokerJobConfigured = true,
+            BrokerJobAssigned = false,
+            BrokerResumeSucceeded = false,
+            SdkSpawnSucceeded = null,
+            JobConfigured = null,
+            JobAssigned = null,
+            ResumeSucceeded = null,
+            InnerJobAssigned = null,
+            CleanupCompleted = null,
+            ChildExitObserved = true,
+            DescendantExitObserved = true,
+            ProcessHandleClosed = true,
+            ThreadHandleClosed = true,
+            JobHandleClosed = true,
+            PseudoConsoleHandleClosed = true,
+            InputHandleClosed = true,
+            OutputHandleClosed = true,
+            AttributeListReleased = true,
+        };
 
     private static SafeFileHandle CreateOutputPipe(out SafeFileHandle write)
     {

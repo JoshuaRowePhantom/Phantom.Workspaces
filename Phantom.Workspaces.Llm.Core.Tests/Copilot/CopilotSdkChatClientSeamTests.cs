@@ -1,4 +1,7 @@
 using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using GitHub.Copilot;
@@ -9,6 +12,38 @@ namespace Phantom.Workspaces.Llm.Core.Tests.Copilot;
 
 public sealed class CopilotSdkChatClientSeamTests
 {
+    [Theory]
+    [InlineData(2, true, true)]
+    [InlineData(3, true, true)]
+    [InlineData(5, true, false)]
+    [InlineData(2, false, false)]
+    public async Task CopilotSdkChatClient_ExplicitPayloadLaunchFailure_PreservesMissingRuntimeDiagnostic(
+        int nativeError, bool payloadPath, bool missing)
+    {
+        var runtime = payloadPath
+            ? Path.Combine(AppContext.BaseDirectory, "runtimes",
+                RuntimeInformation.RuntimeIdentifier, "native", "copilot.exe")
+            : "custom-cli.exe";
+        var failure = new Win32Exception(nativeError, $"Error starting process '{runtime}'.");
+        var fakeClient = new FakeCopilotClient(new FakeCopilotSession()) { StartException = failure };
+        await using var client = new Llm.CopilotSdkChatClient(
+            "gpt-5", "GitHub Copilot", gitHubToken: null, loggerFactory: null);
+        client.SetCopilotClientFactoryForTest(new FakeCopilotClientFactory(fakeClient));
+
+        var error = await Record.ExceptionAsync(() => client.ListModelsAsync(CancellationToken.None));
+
+        if (missing)
+        {
+            var diagnostic = Assert.IsType<InvalidOperationException>(error);
+            Assert.Equal(Llm.CopilotSdkChatClient.RuntimeMissingMessage, diagnostic.Message);
+            Assert.Same(failure, diagnostic.InnerException);
+        }
+        else
+        {
+            Assert.Same(failure, error);
+        }
+    }
+
     [Fact]
     public void CopilotSdkChatClient_DefaultFactory_UsesRealFactory()
     {

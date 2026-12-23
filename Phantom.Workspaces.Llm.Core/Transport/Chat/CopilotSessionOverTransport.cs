@@ -221,7 +221,7 @@ internal sealed class CopilotSessionOverTransport : ICopilotSession
             [CopilotSessionTransportFrames.TypeProperty] = CopilotSessionTransportFrames.SendType,
             [CopilotSessionTransportFrames.OptionsProperty] = CopilotSessionTransportFrames.SerializeMessageOptions(options),
         };
-        this.ArmTerminalTimeout();
+        this.ArmTerminalTimeout(forStreamingSend: true);
         try
         {
             await this.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
@@ -575,11 +575,15 @@ internal sealed class CopilotSessionOverTransport : ICopilotSession
         }
     }
 
-    private void ArmTerminalTimeout()
+    private void ArmTerminalTimeout(bool forStreamingSend = false)
     {
         lock (this.terminalTimerLock)
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposed) != 0, this);
+            if (Volatile.Read(ref this.disposed) != 0)
+            {
+                if (forStreamingSend) throw new CopilotSendNotDispatchedException();
+                throw new ObjectDisposedException(nameof(CopilotSessionOverTransport));
+            }
             this.terminalTimer ??= this.timeProvider.CreateTimer(
                 static state => ((CopilotSessionOverTransport)state!).OnTerminalTimeout(),
                 this,

@@ -149,6 +149,14 @@ internal static class AgentManifestSessionLauncher
                         stageToken => openAgentSessionShortcutHandler.RunningAgentChatTable.AcquireAsync(
                         new AcquireAgentChatRequest
                         {
+                            UseBoundedDisplayHistory = true,
+                            ObserveInitializingChat = chat =>
+                            {
+                                if (!deadlineToken.IsCancellationRequested)
+                                    loadingTab.StartupProgress.Observe(chat);
+                            },
+                            ProgressCancellation = loadingTab.StartupCancellation,
+                            CancelStartup = openAgentSessionShortcutHandler.CreateStartupCancellationAction(mainWindowViewModel, loadingTab),
                             AgentSessionId = new AgentSessionId(agentSessionId),
                             AgentSessionEntity = acquisition.Entity,
                             AgentManifest = agentManifest,
@@ -198,6 +206,14 @@ internal static class AgentManifestSessionLauncher
                         stageToken => openAgentSessionShortcutHandler.RunningAgentChatTable.AcquireAsync(
                         new AcquireAgentChatRequest
                         {
+                            UseBoundedDisplayHistory = true,
+                            ObserveInitializingChat = chat =>
+                            {
+                                if (!deadlineToken.IsCancellationRequested)
+                                    loadingTab.StartupProgress.Observe(chat);
+                            },
+                            ProgressCancellation = loadingTab.StartupCancellation,
+                            CancelStartup = openAgentSessionShortcutHandler.CreateStartupCancellationAction(mainWindowViewModel, loadingTab),
                             AgentSessionId = new AgentSessionId(agentSessionId),
                             AgentSessionEntity = acquisition.Entity,
                             AgentDefinition = agentDefinition,
@@ -262,14 +278,21 @@ internal static class AgentManifestSessionLauncher
         AgentSessionWorkspaceTabViewModel loadingTab,
         TaskScheduler foregroundScheduler,
         CancellationToken lifetimeToken,
-        TimeSpan? loadingDeadline = null,
         TimeProvider? timeProvider = null)
     {
         var clock = timeProvider ?? TimeProvider.System;
-        using var timer = new CancellationTokenSource(loadingDeadline ?? TimeSpan.FromSeconds(90), clock);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken, timer.Token);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken, loadingTab.StartupCancellation);
         using var scope = Phantom.Workspaces.Transport.SessionAttachDiagnosticScope.Begin();
         var attempt = Phantom.Workspaces.Transport.SessionAttachDiagnosticScope.CurrentAttempt!;
+        var sessionEntityId = createdAgentSessionEntity.EntityId.ToString();
+        var agentSessionId = loadingTab.AgentSessionId
+            ?? (createdAgentSessionEntity.Data is JsonElement data
+                ? ReadStringProperty(data, "agent-session-id")
+                : null)
+            ?? "unknown";
+        var ownerProfileEntityId = createdAgentSessionEntity.Data is JsonElement ownerData
+            ? ReadOwnerProfileEntityId(ownerData) ?? "unknown"
+            : "unknown";
         var started = clock.GetTimestamp();
         var stage = "service-initialization";
         var logger = mainWindowViewModel.ApplicationServices.LoggerFactory
@@ -277,9 +300,16 @@ internal static class AgentManifestSessionLauncher
         void ReportStage(string value)
         {
             stage = value;
+            loadingTab.StartupProgress.Report(loadingTab.Title, value);
             logger.LogInformation(
-                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; outcome started.",
-                attempt, stage, clock.GetElapsedTime(started).TotalMilliseconds);
+                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; outcome started. "
+                + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}.",
+                attempt,
+                stage,
+                clock.GetElapsedTime(started).TotalMilliseconds,
+                sessionEntityId,
+                agentSessionId,
+                ownerProfileEntityId);
         }
         RunningAgentChatLease? lease = null;
         var transferred = false;
@@ -316,32 +346,62 @@ internal static class AgentManifestSessionLauncher
             loadingTab.SetReady(agent, loggerFactory);
             transferred = true;
         }
-        catch (OperationCanceledException) when (lifetimeToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
+            logger.LogInformation(
+                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; outcome cancelled. "
+                + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}.",
+                attempt,
+                stage,
+                clock.GetElapsedTime(started).TotalMilliseconds,
+                sessionEntityId,
+                agentSessionId,
+                ownerProfileEntityId);
         }
-        catch (OperationCanceledException) when (timer.IsCancellationRequested)
+        catch (TimeoutException error)
         {
-            logger.LogWarning(
-                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; reason session-load-timeout.",
-                attempt, stage, clock.GetElapsedTime(started).TotalMilliseconds);
-            if (loadingTab.State == AgentTabState.Loading)
-                loadingTab.SetFailed($"Session loading timed out at {stage}. Check remote reachability and retry opening the session.");
-        }
-        catch (TimeoutException)
-        {
-            logger.LogWarning(
-                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; reason stage-timeout.",
-                attempt, stage, clock.GetElapsedTime(started).TotalMilliseconds);
+            logger.LogWarning(error,
+                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; reason stage-timeout. "
+                + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}.",
+                attempt,
+                stage,
+                clock.GetElapsedTime(started).TotalMilliseconds,
+                sessionEntityId,
+                agentSessionId,
+                ownerProfileEntityId);
             if (loadingTab.State == AgentTabState.Loading)
                 loadingTab.SetFailed($"Session loading timed out at {stage}. Check remote reachability and retry opening the session.");
         }
         catch (Exception error)
         {
-            logger.LogWarning(
-                "Session loading; attempt {Attempt}; stage {Stage}; reason {Reason}.",
-                attempt, stage, error is RemoteAgentStatusException status ? status.ReasonCode : "session-load-failure");
+            var diagnosticId = error is RemoteAgentSessionException remote
+                ? remote.CorrelationId.ToString("D")
+                : "none";
+            var reason = error is RemoteAgentStatusException status ? status.ReasonCode : "session-load-failure";
+            var snapshot = SessionLoadingDiagnostics.CaptureOperationalSnapshot(
+                stage, attempt, sessionEntityId, agentSessionId, ownerProfileEntityId,
+                clock.GetElapsedTime(started).TotalMilliseconds,
+                createdAgentSessionEntity.Data, diagnosticId, reason);
+            logger.LogWarning(error,
+                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; reason {Reason}. "
+                + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}; diagnostic-id {DiagnosticId}; "
+                + "operational-snapshot {Snapshot}.",
+                attempt,
+                stage,
+                clock.GetElapsedTime(started).TotalMilliseconds,
+                reason,
+                sessionEntityId,
+                agentSessionId,
+                ownerProfileEntityId,
+                diagnosticId,
+                snapshot);
             if (loadingTab.State == AgentTabState.Loading)
-                loadingTab.SetFailed($"Session loading failed at {stage}. Check remote reachability and retry opening the session.");
+            {
+                var diagnosticSuffix = error is RemoteAgentSessionException remoteSession
+                    ? $" Diagnostic id: {remoteSession.CorrelationId:D}."
+                    : string.Empty;
+                loadingTab.SetFailed($"Session loading failed at {stage}. Check remote reachability and retry opening the session.{diagnosticSuffix}");
+            }
         }
         finally
         {
@@ -349,6 +409,16 @@ internal static class AgentManifestSessionLauncher
                 await openAgentSessionShortcutHandler.AwaitLoadingCleanupAsync(lease.DisposeAsync().AsTask(), logger);
         }
     }
+
+    private static string? ReadStringProperty(JsonElement data, string propertyName)
+        => data.TryGetProperty(propertyName, out var value)
+            && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+
+    private static string? ReadOwnerProfileEntityId(JsonElement entityData)
+        => ReadStringProperty(entityData, "host-profile-entity-id")
+            ?? ReadStringProperty(entityData, "owning-profile-entity-id");
 
     private static async Task DisposeLateLeaseAsync(
         Task<(RunningAgentChatLease Lease, ObservableLoggerFactory LoggerFactory)> task,

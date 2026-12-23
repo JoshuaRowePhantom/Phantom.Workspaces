@@ -196,6 +196,67 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
     }
 
     [Fact]
+    public async Task ActiveWriteFailure_MainCreditAbortCannotPoisonCapturedOwnerPublication()
+    {
+        var chat = Chat();
+        var channel = new DelayedWriteFailureChannel();
+        RemoteAgentSessionLease lease = null!;
+        Exception? capturedPublicationFailure = null;
+        var failureObserved = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var publisherFinalized = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        lease = Lease(true, chat.Object, publisherLifetimeHooks: new AttachmentPublisherLifetimeHooks
+        {
+            AfterDeliveryAborted = ownerGateHeld =>
+            {
+                chat.Raise(value => value.ToolsChanged += null, EventArgs.Empty);
+                // Without owner serialization, force the captured publication through the
+                // partially closed publisher while its failed ledger is still visible.
+                if (!ownerGateHeld)
+                {
+                    try { lease.DrainPublicationsAsync().GetAwaiter().GetResult(); }
+                    catch (Exception error) { capturedPublicationFailure = error; }
+                }
+                failureObserved.TrySetResult(ownerGateHeld);
+            },
+            BeforeCancellationDisposed = () => publisherFinalized.TrySetResult(),
+        });
+        lease.FaultObservations = new System.Collections.Concurrent.ConcurrentQueue<RemoteSessionFaultRecord>();
+        await using var ownedLease = lease;
+        var attachment = lease.Attach(new AttachRemoteAgentSessionRequest
+        {
+            AttachmentToken = "credit-failure",
+            AttachmentGenerationId = Guid.NewGuid(),
+            MainAdmissionCredit = true,
+            Channel = channel,
+        });
+        var publication = lease.PublishAsync(new BusyChangedEvent { IsBusy = true },
+            ct: TestContext.Current.CancellationToken).AsTask();
+        await channel.WriteStarted;
+        channel.FailWrite();
+        var originalFailure = await Assert.ThrowsAsync<InvalidOperationException>(() => publication);
+        var ownerGateHeld = await failureObserved.Task;
+        await publisherFinalized.Task;
+        Assert.Same(originalFailure, Assert.Single(lease.FaultObservations).Error);
+        Assert.Null(capturedPublicationFailure);
+        Assert.True(ownerGateHeld);
+        await lease.DrainPublicationsAsync();
+        await lease.WrittenPublicationsReleased;
+        Assert.False(lease.IsFenced);
+        Assert.Equal(0, lease.PendingPublications.Records);
+        await using var replacement = lease.Attach(new AttachRemoteAgentSessionRequest
+        {
+            AttachmentToken = "credit-failure",
+            AttachmentGenerationId = Guid.NewGuid(),
+            MainAdmissionCredit = true,
+            Channel = new TestChannel(),
+        });
+        await attachment.DisposeAsync();
+        Assert.Equal(1, lease.ViewerCount);
+    }
+
+    [Fact]
     public async Task ActiveWriteFailure_StalePublisherCallbackCannotDisconnectReplacementGeneration()
     {
         var time = new FakeTimeProvider();
@@ -608,7 +669,7 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
     }
 
     [Fact]
-    public async Task RuntimeDispose_CleanupFailure_IsReportedAfterTerminalAndChannelCleanup()
+    public async Task RuntimeDispose_CleanupFailure_ClosesChannelsWithoutSuccessfulTerminalOrPersistence()
     {
         TestChannel? channel = null;
         channel = new TestChannel(() =>
@@ -616,15 +677,22 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
             var sawTerminal = false;
             while (channel!.Reader.TryRead(out var frame))
                 sawTerminal |= frame.GetRawText().Contains("session-terminal", StringComparison.Ordinal);
-            Assert.True(sawTerminal);
+            Assert.False(sawTerminal);
         });
         var runtimeTree = new Mock<IAsyncDisposable>();
         runtimeTree.Setup(value => value.DisposeAsync())
             .ThrowsAsync(new InvalidOperationException("runtime cleanup failed"));
+        var persisted = 0;
+        var terminated = 0;
         var lease = new RemoteAgentSessionLease(
             "session", 1, Epoch(), Chat().Object, true, () => null!,
-            persistTerminalAsync: _ => ValueTask.CompletedTask,
+            persistTerminalAsync: _ =>
+            {
+                Interlocked.Increment(ref persisted);
+                return ValueTask.CompletedTask;
+            },
             runtimeLifetime: runtimeTree.Object);
+        lease.Terminated += (_, _) => Interlocked.Increment(ref terminated);
         lease.Attach(new AttachRemoteAgentSessionRequest
         {
             AttachmentToken = "active",
@@ -638,7 +706,12 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
         Assert.True(lease.IsFenced);
         Assert.Contains(failure.InnerExceptions,
             error => error.Message == "runtime cleanup failed");
-        Assert.True(lease.HasTerminated);
+        Assert.False(lease.HasTerminated);
+        Assert.Equal(0, persisted);
+        Assert.Equal(0, terminated);
+        runtimeTree.Verify(value => value.DisposeAsync(), Times.Once);
+        await Assert.ThrowsAsync<AggregateException>(() => lease.DisposeAsync().AsTask());
+        runtimeTree.Verify(value => value.DisposeAsync(), Times.Once);
     }
 
     [Fact]
@@ -749,6 +822,66 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
     }
 
     [Fact]
+    public async Task RuntimeDispose_FencedOpenTerminalWriterFails_PreservesOriginalFailure()
+    {
+        await using var fixture = new RemoteAgentSessionHostTests.HostFixture();
+        var expected = new InvalidOperationException("owned terminal writer failed");
+        await using var channel = new RemoteAgentSessionHostTests.GatedOpenChannel { TerminalFailure = expected };
+        var open = fixture.Host.OpenAsync(fixture.Request(AgentSessionOpenIntent.Attach) with { Channel = channel },
+            TestContext.Current.CancellationToken);
+        await channel.InitialWriteStarted.WaitAsync(TestContext.Current.CancellationToken);
+        var serializationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseSerialization = new ManualResetEventSlim();
+        fixture.Runtime.BeforePublicationSerialization = _ =>
+        {
+            serializationEntered.TrySetResult();
+            releaseSerialization.Wait(TestContext.Current.CancellationToken);
+        };
+        fixture.Runtime.BeforeFencedOpenDrainAsync = _ =>
+        {
+            activated.TrySetResult();
+            return Task.CompletedTask;
+        };
+        var disposal = fixture.Runtime.DisposeAsync().AsTask();
+        var concurrent = fixture.Runtime.DisposeAsync().AsTask();
+        try
+        {
+            await serializationEntered.Task.WaitAsync(TestContext.Current.CancellationToken);
+            channel.AllowInitialWrite();
+            await activated.Task.WaitAsync(TestContext.Current.CancellationToken);
+            releaseSerialization.Set();
+            await channel.TerminalWriteStarted.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.False(disposal.IsCompleted);
+            Assert.False(concurrent.IsCompleted);
+            Assert.False(channel.IsDisposed);
+            channel.AllowTerminalWrite();
+            var failure = await Assert.ThrowsAsync<AggregateException>(() => disposal);
+            Assert.Contains(failure.InnerExceptions, error => ReferenceEquals(expected, error));
+            Assert.DoesNotContain(failure.InnerExceptions, error => error is ObjectDisposedException);
+            Assert.Same(failure, await Record.ExceptionAsync(() => concurrent));
+            Assert.Same(failure, await Record.ExceptionAsync(() => open));
+            Assert.Same(failure, await Record.ExceptionAsync(() => fixture.Runtime.DisposeAsync().AsTask()));
+            Assert.True(channel.IsDisposed);
+            Assert.True(fixture.Runtime.IsFenced);
+            Assert.Equal(0, fixture.Runtime.ViewerCount);
+            var snapshot = AgentSessionProtocolCodec.DeserializeFrame(await channel.Output.ReadAsync(
+                TestContext.Current.CancellationToken));
+            Assert.Equal("session-snapshot", snapshot.Type);
+            Assert.False(channel.Output.TryRead(out _));
+        }
+        finally
+        {
+            releaseSerialization.Set();
+            channel.AllowInitialWrite();
+            channel.AllowTerminalWrite();
+            await Record.ExceptionAsync(() => open);
+            await Record.ExceptionAsync(() => disposal);
+            await Record.ExceptionAsync(() => concurrent);
+        }
+    }
+
+    [Fact]
     public async Task RuntimeDispose_AwaitsTerminalWriteBeforeClosingChannel()
     {
         var channel = new BlockingWriteChannel();
@@ -825,11 +958,11 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
             () => lease.DisposeAsync().AsTask());
 
         Assert.Equal(
-            ["interrupt", "runtime", "persist", "failing-channel", "remaining-channel"],
+            ["interrupt", "runtime", "failing-channel", "remaining-channel"],
             order);
         Assert.Equal(2, failure.InnerExceptions.Count);
         Assert.True(remaining.IsDisposed);
-        Assert.True(lease.HasTerminated);
+        Assert.False(lease.HasTerminated);
     }
 
     [Fact]
@@ -874,7 +1007,7 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
             },
             _ => ValueTask.CompletedTask,
             _ => ValueTask.CompletedTask);
-        ownership.Start(new(time.GetUtcNow(), time.GetUtcNow() + TimeSpan.FromSeconds(30)));
+        ownership.Start(new(time.GetUtcNow(), time.GetUtcNow() + TimeSpan.FromSeconds(30), time.GetTimestamp()));
         await using var lease = new RemoteAgentSessionLease(
             "session", 1, Epoch(), Chat().Object, true, () => null!,
             persistTerminalAsync: _ =>

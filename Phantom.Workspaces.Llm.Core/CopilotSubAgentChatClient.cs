@@ -20,6 +20,11 @@ internal sealed class CopilotSubAgentChatClient : IChatClient, ICopilotSubAgentR
     private readonly object channelGate = new();
     private bool completed;
 
+    internal bool HasCompletedInvocation
+    {
+        get { lock (this.channelGate) return this.completed; }
+    }
+
     /// <inheritdoc/>
     public void Push(ChatResponseUpdate update)
     {

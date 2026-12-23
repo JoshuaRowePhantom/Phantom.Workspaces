@@ -16,7 +16,7 @@ public sealed class SettingsDialogWindowTests
     {
         // #1349: a Save-path exception (here, persistence failure) must never reach the dispatcher.
         // The dialog must stay open, remain unsaved, and surface the failure in the in-dialog banner.
-        var tempFile = Path.Combine(Path.GetTempPath(), $"phantom-settings-{Guid.NewGuid():N}.tmp");
+        var tempFile = MainTestStorage.File("phantom-settings", "subject.tmp");
         File.WriteAllText(tempFile, "occupied");
         try
         {
@@ -39,7 +39,7 @@ public sealed class SettingsDialogWindowTests
         }
         finally
         {
-            File.Delete(tempFile);
+            MainTestStorage.RequestCleanup(tempFile);
         }
     }
 

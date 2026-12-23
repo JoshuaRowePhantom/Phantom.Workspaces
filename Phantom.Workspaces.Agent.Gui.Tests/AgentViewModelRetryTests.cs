@@ -103,15 +103,38 @@ public sealed class AgentViewModelRetryTests
                 (Func<ValueTask>)(() => ValueTask.CompletedTask),
                 localChat,
                 null,
+                null,
             ],
             culture: null)!;
         await using var remoteChat = new RemoteAgentChatProxy(localChat);
+        var remoteLease = (RunningAgentChatLease)Activator.CreateInstance(
+            typeof(RunningAgentChatLease),
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            binder: null,
+            args:
+            [
+                new AgentSessionId("remote-lease"),
+                remoteChat,
+                (Func<ValueTask>)(() => ValueTask.CompletedTask),
+                null,
+                null,
+                null,
+            ],
+            culture: null)!;
         await using var vm = this.CreateViewModel(remoteChat, loggerFactory);
 
         Assert.IsAssignableFrom<IAgentChat>(lease.AgentChat);
         Assert.Same(localChat, lease.AgentChat);
+        Assert.Same(localChat, lease.LocalAgentChat);
+        Assert.False(lease.IsRuntimeTerminal);
+        Assert.IsAssignableFrom<IAgentChat>(remoteLease.AgentChat);
+        Assert.Same(remoteChat, remoteLease.AgentChat);
+        Assert.Throws<InvalidOperationException>(() => remoteLease.LocalAgentChat);
+        Assert.False(remoteLease.IsRuntimeTerminal);
+        Assert.Same(remoteLease.AgentChat, vm.AgentChat);
         Assert.NotNull(vm.InputQueue);
         await lease.DisposeAsync();
+        await remoteLease.DisposeAsync();
     }
 
     [Fact]
@@ -406,12 +429,6 @@ public sealed class AgentViewModelRetryTests
             });
         await using var vm = this.CreateViewModel(chat, loggerFactory);
         var command = Assert.IsType<AsyncRelayCommand>(vm.InterruptCommand);
-        var pendingCleared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        vm.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName == nameof(AgentViewModel.IsInterruptPending) && !vm.IsInterruptPending)
-                pendingCleared.TrySetResult();
-        };
 
         command.Execute(null);
         var firstExecution = command.LastExecutionTask;
@@ -425,7 +442,6 @@ public sealed class AgentViewModelRetryTests
 
         firstCompletion.SetResult();
         await firstExecution!;
-        await pendingCleared.Task;
 
         Assert.False(vm.IsInterruptPending);
         Assert.False(command.IsExecuting);
@@ -456,6 +472,7 @@ public sealed class AgentViewModelRetryTests
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(
             async () => await command.LastExecutionTask!);
         Assert.Equal("owner rejected", failure.Message);
+        Assert.False(vm.IsInterruptPending);
         Assert.False(command.IsExecuting);
         Assert.True(command.CanExecute(null));
 
@@ -466,6 +483,7 @@ public sealed class AgentViewModelRetryTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             async () => await command.LastExecutionTask!);
+        Assert.False(vm.IsInterruptPending);
         Assert.False(command.IsExecuting);
         Assert.True(command.CanExecute(null));
     }

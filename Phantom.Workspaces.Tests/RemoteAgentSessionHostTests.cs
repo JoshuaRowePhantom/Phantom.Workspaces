@@ -5,7 +5,7 @@ using Phantom.Workspaces.Transport;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed partial class RemoteAgentSessionHostTests
+public sealed partial class RemoteAgentSessionHostTests : MainGuiTest
 {
     [Fact]
     public async Task GetStatusAsync_UnauthorizedPeer_ReturnsUnavailableWithoutRuntimeLookup()
@@ -57,7 +57,7 @@ public sealed partial class RemoteAgentSessionHostTests
 
     private static AgentSessionOpenRequest Open(AgentSessionOpenIntent intent) => new()
     {
-        ProtocolVersion = 1,
+        ProtocolVersion = AgentSessionProtocol.Version,
         AgentSessionId = "session",
         ExpectedOwningProfileEntityId = "22222222-2222-2222-2222-222222222222",
         ExpectedOwnershipGeneration = 1,

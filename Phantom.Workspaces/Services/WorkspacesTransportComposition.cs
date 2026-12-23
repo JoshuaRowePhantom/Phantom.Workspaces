@@ -121,7 +121,10 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
                 AgentSessionRuntimeContextFactory.FromProvider(effectiveRegistryProvider),
                 TimeProvider.System,
                 remoteHostServices);
-            var host = new RemoteAgentSessionHost(authorizer, runtimeRegistry, runtimeFactory);
+            var host = new RemoteAgentSessionHost(authorizer, runtimeRegistry, runtimeFactory,
+                loggerFactory.CreateLogger<RemoteAgentSessionHost>());
+            if (runningAgentChats is RunningAgentChatTable ownerTable)
+                ownerTable.ConfigureOwnerRuntime(host, localPeer);
             var listener = new AgentSessionTransportListener(
                 host,
                 peerIdentities,

@@ -1078,14 +1078,17 @@ touch the developer's actual install or processes (respecting "don't kill my pro
   (`Publish_IncludesCopilotRuntime_ForEachRid`) and the GitHub Copilot CLI `LICENSE.md` beside it
   (`Distribution_IncludesCopilotCliLicense`), and — for the host-arch RID — launches the bundled
   `copilot.exe` and confirms its expected server-mode argument validation, then starts a genuine
-  SDK `CopilotClient` from the published or ZIP-extracted layout. A 20-second cancellation token
+  SDK `CopilotClient` from the published or ZIP-extracted layout. The probe explicitly sets
+  `RuntimeConnection.ForStdio` to the absolute payload `runtimes\<host-rid>\native\copilot.exe`
+  path, so inherited `COPILOT_CLI_PATH` or `COPILOT_SDK_DEFAULT_CONNECTION` settings cannot
+  substitute the invoking CLI's runtime or transport (issue #1808). A 20-second cancellation token
   bounds startup, and an outer 90-second process-tree deadline bounds restore, launch, startup
   and teardown. No credentials are passed to the probe, which performs only the SDK startup
   handshake (not a model turn); cached user authentication may still be visible on the host.
   This does not prove an authenticated chat turn or a deployed remote worker connection.
-  Wired into `release.yml` (release gate) and `publish-validation.yml`. Rationale: the SDK resolves
-  the CLI strictly from `AppContext.BaseDirectory\runtimes\<rid>\native\copilot.exe` (no PATH
-  search); single-file publish drops that Content-registered binary, so it must be re-added as a
+  Wired into `release.yml` (release gate) and `publish-validation.yml`. Rationale: the payload must
+  contain `AppContext.BaseDirectory\runtimes\<rid>\native\copilot.exe` (no PATH search);
+  single-file publish drops that Content-registered binary, so it must be re-added as a
   loose file (issue #1376). The startup smoke is skipped for the cross-arch payload because the
   bundled binary only executes on a matching CPU.
   After deployment, rerun the same validator with `-PayloadDirectory` pointing to the worker's

@@ -19,10 +19,11 @@ public sealed class AgentRunningItems
 
     public AgentChatRunningItem Create(params AgentChatHistoryItem[] items)
     {
+        using var batch = AgentChatProjectionBatch.Begin();
         lock (this.gate)
         {
             var runningItem = new AgentChatRunningItem();
-            SyncItems(runningItem.Items, items);
+            runningItem.OwnedItems.Synchronize(items);
             this.items.Add(runningItem);
             return runningItem;
         }
@@ -32,18 +33,29 @@ public sealed class AgentRunningItems
     {
         ArgumentNullException.ThrowIfNull(runningItem);
         ArgumentNullException.ThrowIfNull(items);
+        using var batch = AgentChatProjectionBatch.Begin();
         lock (this.gate)
         {
             // SyncItems raises fine-grained Add/Remove/Replace notifications on runningItem.Items.
             // The outer AgentChatRunningItemCollection no longer needs a synthetic Replace
             // notification, since the running item's identity has not changed.
-            SyncItems(runningItem.Items, items);
+            runningItem.OwnedItems.Synchronize(items);
         }
+    }
+
+    internal bool ApplyDeltas(AgentChatRunningItem runningItem, RunningDeltaEnvelope envelope)
+    {
+        ArgumentNullException.ThrowIfNull(runningItem);
+        ArgumentNullException.ThrowIfNull(envelope);
+        using var batch = AgentChatProjectionBatch.Begin();
+        lock (this.gate)
+            return runningItem.OwnedItems.ApplyDeltas(envelope);
     }
 
     public void Remove(AgentChatRunningItem item)
     {
         ArgumentNullException.ThrowIfNull(item);
+        using var batch = AgentChatProjectionBatch.Begin();
         lock (this.gate)
             this.items.Remove(item);
     }
@@ -54,6 +66,25 @@ public sealed class AgentRunningItems
         ArgumentNullException.ThrowIfNull(runningItem);
         lock (this.gate)
             return runningItem.Items.ToImmutableArray();
+    }
+
+    internal AgentChatHistoryPromotion[] CapturePromotions(
+        AgentChatRunningItem runningItem, int start, int count)
+    {
+        ArgumentNullException.ThrowIfNull(runningItem);
+        lock (this.gate)
+            return runningItem.OwnedItems.CaptureTokens(start, count)
+                .Select(token => new AgentChatHistoryPromotion(runningItem,
+                    runningItem.OwnedItems.Revision, token).Capture()).ToArray();
+    }
+
+    internal (ImmutableArray<AgentChatHistoryItem> Items, AgentChatHistoryPromotion[] Promotions)
+        CapturePromotionSnapshot(AgentChatRunningItem runningItem)
+    {
+        ArgumentNullException.ThrowIfNull(runningItem);
+        lock (this.gate)
+            return (runningItem.Items.ToImmutableArray(),
+                this.CapturePromotions(runningItem, 0, runningItem.Items.Count));
     }
 
     internal void SubscribeAndCapture(
@@ -112,40 +143,4 @@ public sealed class AgentRunningItems
         }
     }
 
-    private static bool SyncItems(ObservableCollection<AgentChatHistoryItem> target, IReadOnlyList<AgentChatHistoryItem> source)
-    {
-        if (source.Count == 0)
-        {
-            if (target.Count == 0)
-                return false;
-            target.Clear();
-            return true;
-        }
-
-        var changed = false;
-        for (var index = 0; index < source.Count; index++)
-        {
-            if (index < target.Count)
-            {
-                if (!ReferenceEquals(target[index], source[index]))
-                {
-                    target[index] = source[index];
-                    changed = true;
-                }
-            }
-            else
-            {
-                target.Add(source[index]);
-                changed = true;
-            }
-        }
-
-        while (target.Count > source.Count)
-        {
-            target.RemoveAt(target.Count - 1);
-            changed = true;
-        }
-
-        return changed;
-    }
 }

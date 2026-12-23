@@ -179,7 +179,7 @@ public sealed class ScriptedByokChatServerTests
             "connection": {
               "kind": "key",
               "endpoint": "{{server.BaseUrl}}",
-              "apiKey": "test-key"
+              "apiKey": "${MODEL_KEY}"
             },
             "options": {
               "additionalProperties": {
@@ -190,7 +190,12 @@ public sealed class ScriptedByokChatServerTests
         }
         """);
 
-        var result = AgentFactory.CreateChatClient(definition);
+        var broker = new AgentAccessTestBroker { Material = "test-key" };
+        var result = await AgentFactory.CreateChatClientAsync(definition, new AgentServices
+        {
+            AccessBroker = broker,
+            CopilotClientFactory = IsolatedCopilotClientFactory.Instance,
+        });
         await using var chatClient = Assert.IsType<CopilotSdkChatClient>(result.ChatClient);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));

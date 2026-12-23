@@ -5,6 +5,8 @@ using ModelContextProtocol.Protocol;
 using Phantom.Workspaces.Llm.Mcp;
 using Phantom.Workspaces.Llm.Processes;
 using Phantom.Workspaces.Services.Logging;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
@@ -21,7 +23,7 @@ public sealed class ProcessExecutorBackedClientTransportTests
     public async Task ProcessExecutorBackedClientTransport_StderrContainsSecret_DoesNotLogOrThrowSecret()
     {
         const string secret = "private-stderr-token-and-prompt";
-        var directory = Path.Combine(AppContext.BaseDirectory, "mcp-trace-tests", Guid.NewGuid().ToString("N"));
+        var directory = TempDirectory.ForTest("mcp-trace").Path;
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -48,7 +50,7 @@ public sealed class ProcessExecutorBackedClientTransportTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                TempDirectory.RequestCleanup(directory);
         }
     }
 
@@ -106,11 +108,18 @@ public sealed class ProcessExecutorBackedClientTransportTests
     public async Task ConnectAsync_Streams_McpHandshakeCompletes()
     {
         var executablePath = TestMcpServerProcess.GetMcpExecutablePath();
+        using var storage = TempDirectory.ForTest("mcp-stdio");
+        var scope = TestStorageBroker.GetOwnedScope(storage.Path);
+        var startInfo = new System.Diagnostics.ProcessStartInfo(executablePath);
+        scope.ConfigureChildProcess(startInfo);
+        using var use = scope.AcquireUse("MCP stdio client exit and transport retirement");
         var transport = new ProcessExecutorBackedClientTransport(
             "test-mcp-stdio",
             new ProcessExecutionRequest(executablePath, ["--mode", "stdio"])
             {
-                WorkingDirectory = Path.GetDirectoryName(executablePath),
+                WorkingDirectory = startInfo.WorkingDirectory,
+                Environment = startInfo.Environment.Where(entry => entry.Value is not null)
+                    .ToDictionary(entry => entry.Key, entry => entry.Value!),
             },
             new ProcessExecutor(),
             NullLoggerFactory.Instance);

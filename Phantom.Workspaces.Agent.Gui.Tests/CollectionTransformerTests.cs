@@ -6,6 +6,29 @@ namespace Phantom.Workspaces.Agent.Gui.Tests;
 public sealed class CollectionTransformerTests
 {
     [Fact]
+    public void SourceAddRange_TailBatch_PreservesOrderAndExistingIdentity()
+    {
+        var source = new RangeSource { new("a", "A") };
+        var target = new List<TargetItem>();
+        using var transformer = new TestCollectionTransformer(source, target);
+        var original = target[0];
+        source.AddRange([new("b", "B"), new("c", "C"), new("d", "D")]);
+        Assert.Same(original, target[0]);
+        Assert.Equal(["a", "b", "c", "d"], target.Select(item => item.Id));
+    }
+
+    private sealed class RangeSource : ObservableCollection<SourceItem>
+    {
+        public void AddRange(SourceItem[] items)
+        {
+            var start = this.Count;
+            foreach (var item in items) this.Items.Add(item);
+            this.OnCollectionChanged(new System.Collections.Specialized.NotifyCollectionChangedEventArgs(
+                System.Collections.Specialized.NotifyCollectionChangedAction.Add, items, start));
+        }
+    }
+
+    [Fact]
     public void SourceInsert_UpdatesTargetCollection()
     {
         var source = new ObservableCollection<SourceItem>

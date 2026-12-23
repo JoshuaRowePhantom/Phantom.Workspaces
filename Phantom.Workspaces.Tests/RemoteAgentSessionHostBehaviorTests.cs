@@ -1,4 +1,5 @@
 #pragma warning disable xUnit1051
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
@@ -22,6 +23,62 @@ namespace Phantom.Workspaces.Tests;
 
 public sealed partial class RemoteAgentSessionHostTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ConditionalDetach_ConcurrentSubmissionOrder_OnlyIdleExactEpochReleases(bool submitFirst, bool keepAttached)
+    {
+        await using var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
+        {
+            AgentDefinition = AgentDefinitionLoader.LoadAgentFromJson("""
+                {"kind":"prompt","name":"release","model":{"id":"echo","provider":"echo","apiType":"Echo"},"tools":[]}
+                """),
+        });
+        var held = chat.QueueManager.CreateInputQueue("Held", AgentInputQueueImmediacy.Held);
+        await using var runtime = new RemoteAgentSessionLease("session", 1,
+            new RuntimeEpoch { Value = Guid.NewGuid() }, chat, false, Snapshot);
+        await using var channel = new DuplexChannel();
+        await using var attachment = runtime.Attach(new AttachRemoteAgentSessionRequest
+        {
+            AttachmentToken = "idle-close", Channel = channel,
+        });
+        var command = new DetachIfIdleCommand
+        {
+            CommandId = Guid.NewGuid(), CorrelationId = Guid.NewGuid(), RuntimeEpoch = runtime.Epoch,
+            KeepAttached = keepAttached,
+        };
+        if (submitFirst)
+            chat.EnqueueUserMessage("accepted first", held);
+        Assert.False(await attachment.TryReleaseIdleAsync(command with
+        {
+            RuntimeEpoch = new RuntimeEpoch { Value = Guid.NewGuid() },
+        }));
+        Assert.Equal(1, runtime.ViewerCount);
+        var released = await attachment.TryReleaseIdleAsync(command);
+        Assert.Equal(!submitFirst, released);
+        Assert.Equal(submitFirst || keepAttached ? 1 : 0, runtime.ViewerCount);
+        if (!submitFirst)
+        {
+            var frame = AgentSessionProtocolCodec.DeserializeFrame(await channel.Output.ReadAsync());
+            Assert.Equal("command-completed", frame.Type);
+            if (keepAttached)
+            {
+                chat.EnqueueUserMessage("other viewer remains", held);
+                Assert.Single(held.Queue.Items);
+                Assert.False(runtime.HasTerminated);
+            }
+            else
+            {
+                Assert.Throws<ObjectDisposedException>(() => chat.EnqueueUserMessage("too late", held));
+                Assert.True(runtime.HasTerminated);
+            }
+        }
+        else
+            Assert.Single(held.Queue.Items);
+    }
+
     [Fact]
     public async Task OpenAsync_Start_CreatesOneRuntimeAndSnapshot()
     {
@@ -73,13 +130,17 @@ public sealed partial class RemoteAgentSessionHostTests
     }
 
     [Fact]
-    public async Task OpenAsync_ReconnectExpiredCursor_SendsSnapshotWithoutRelaunch()
+    public async Task OpenAsync_ReconnectUnprovenCursor_ReturnsSnapshotWithoutRestartHandoffOrRelaunch()
     {
         await using var fixture = new HostFixture();
         var cursor = new ProtocolReplayCursor { Epoch = new RuntimeEpoch { Value = Guid.NewGuid() }, Sequence = 0 };
         await using var attachment = await fixture.Host.OpenAsync(
             fixture.Request(AgentSessionOpenIntent.Attach, cursor: cursor));
-        Assert.Contains("session-snapshot", (await fixture.Channel.Output.ReadAsync()).GetRawText());
+        var frame = AgentSessionProtocolCodec.DeserializeFrame(
+            await fixture.Channel.Output.ReadAsync(TestContext.Current.CancellationToken));
+        Assert.Equal("session-snapshot", frame.Type);
+        Assert.Equal(fixture.Runtime.Epoch, frame.RuntimeEpoch);
+        Assert.Null(frame.ReplayResetCursor);
         Assert.Equal(0, fixture.FactoryStarts);
     }
 
@@ -215,31 +276,175 @@ public sealed partial class RemoteAgentSessionHostTests
     }
 
     [Fact]
-    public async Task OpenAsync_BufferedWriteFailsAfterSnapshot_ReleasesStagedViewer()
+    public Task OpenAsync_BufferedWriteFailsAfterSnapshot_ReleasesStagedViewer()
+        => AssertBufferedWriteFailureAsync(pausePreparation: false, afterActivation: false);
+
+    [Fact]
+    public Task OpenAsync_DelayedDeltaPreparation_WaitsForStagedAdmissionBeforeReleasingSnapshot()
+        => AssertBufferedWriteFailureAsync(pausePreparation: true, afterActivation: false);
+
+    [Fact]
+    public Task OpenAsync_DeltaWriteFailsAfterActivation_FaultsPublicationWithoutRetroactivelyFailingOpen()
+        => AssertBufferedWriteFailureAsync(pausePreparation: false, afterActivation: true);
+
+    private static async Task AssertBufferedWriteFailureAsync(bool pausePreparation, bool afterActivation)
     {
-        await using var fixture = new HostFixture();
-        await using var channel = new BufferedWriteThrowingChannel();
-        var open = fixture.Host.OpenAsync(new OpenAgentSessionHostRequest
+        var fixture = new HostFixture();
+        var channel = new BufferedWriteThrowingChannel();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var allowPreparation = new ManualResetEventSlim(!pausePreparation);
+        var preparationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var faults = new ConcurrentQueue<RemoteSessionFaultRecord>();
+        fixture.Host.FaultObservations = faults;
+        Task<RemoteAgentAttachmentLease>? open = null;
+        Task? delta = null;
+        CancellationTokenRegistration disconnectRegistration = default;
+        var cleanupFailures = new List<Exception>();
+        var correlationId = Guid.NewGuid();
+        var value = new BusyChangedEvent { IsBusy = true };
+        var primary = await Record.ExceptionAsync(async () =>
         {
-            Peer = Peer(),
-            OpenRequest = Open(AgentSessionOpenIntent.Attach) with
+            open = fixture.Host.OpenAsync(new OpenAgentSessionHostRequest
             {
-                AttachmentToken = "buffer-failed-staged",
-            },
-            Channel = channel,
+                Peer = Peer(),
+                OpenRequest = Open(AgentSessionOpenIntent.Attach) with
+                {
+                    AttachmentToken = "buffer-failed-staged",
+                },
+                Channel = channel,
+            }, cancellation.Token);
+            await channel.InitialWriteStarted.WaitAsync(cancellation.Token);
+            disconnectRegistration = fixture.Runtime.GetReceiveCancellationToken("buffer-failed-staged", 1)
+                .Register(() => disconnected.TrySetResult());
+
+            if (afterActivation)
+            {
+                channel.AllowInitialWrite();
+                var attachment = await open;
+                Assert.True(open.IsCompletedSuccessfully);
+                Assert.Equal(1, attachment.Generation);
+                Assert.Equal(1, fixture.Runtime.ViewerCount);
+            }
+
+            fixture.Runtime.BeforePublicationSerialization = held =>
+            {
+                Assert.False(held);
+                preparationEntered.TrySetResult();
+                // This seam runs on the ordered worker outside the lease gate, never the UI thread.
+                allowPreparation.Wait(cancellation.Token);
+            };
+            delta = fixture.Runtime.PublishAsync(value, correlationId, cancellation.Token).AsTask();
+            await preparationEntered.Task.WaitAsync(cancellation.Token);
+            var prepared = fixture.Runtime.DrainPublicationsAsync();
+            if (pausePreparation)
+            {
+                Assert.False(prepared.IsCompleted);
+                Assert.False(open.IsCompleted);
+                Assert.False(delta.IsCompleted);
+                Assert.False(channel.Output.TryRead(out _));
+                allowPreparation.Set();
+            }
+
+            // This drains preparation/QueueUnderLock, not transport writes blocked by the snapshot.
+            await prepared.WaitAsync(cancellation.Token);
+            fixture.Runtime.BeforePublicationSerialization = null;
+            if (!afterActivation)
+            {
+                Assert.False(open.IsCompleted);
+                Assert.False(delta.IsCompleted);
+                Assert.False(channel.Output.TryRead(out _));
+                channel.AllowInitialWrite();
+                Assert.Same(channel.Failure, await Assert.ThrowsAsync<InvalidOperationException>(() => open));
+            }
+
+            Assert.Same(channel.Failure, await Assert.ThrowsAsync<InvalidOperationException>(() => delta));
+            await disconnected.Task.WaitAsync(cancellation.Token);
+            var publisherFault = Assert.Single(faults, item => item.Boundary == "lease-publisher");
+            Assert.Same(channel.Failure, publisherFault.Error);
+            Assert.Same(channel, publisherFault.Channel);
+            Assert.Equal("buffer-failed-staged", publisherFault.AttachmentToken);
+            Assert.Equal(1, publisherFault.AttachmentGeneration);
+            Assert.Equal(1, publisherFault.OwnershipGeneration);
+            Assert.Equal(fixture.Runtime.Epoch, publisherFault.Epoch);
+            Assert.NotNull(publisherFault.PublicationReceipt);
+            Assert.Same(channel.Failure, Assert.Single(publisherFault.PublicationReceipt.Exception!.InnerExceptions));
+            Assert.NotNull(publisherFault.Receipt);
+            await publisherFault.Receipt.WaitAsync(cancellation.Token);
+            Assert.True(publisherFault.Receipt.IsCompletedSuccessfully);
+            Assert.Equal(channel.FailedFrame.GetRawText(), publisherFault.Raw!.Value.GetRawText());
+
+            var snapshot = AgentSessionProtocolCodec.DeserializeFrame(await channel.Output.ReadAsync(cancellation.Token));
+            var failed = AgentSessionProtocolCodec.DeserializeFrame(channel.FailedFrame);
+            Assert.Equal("session-snapshot", snapshot.Type);
+            Assert.Equal(fixture.Runtime.Epoch, snapshot.RuntimeEpoch);
+            Assert.Equal(snapshot.Sequence + 1, failed.Sequence);
+            Assert.Equal(correlationId, failed.CorrelationId);
+            Assert.Equal(
+                AgentSessionProtocolCodec.SerializeFrame(
+                    AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+                        fixture.Runtime.Epoch, failed.Sequence, correlationId, value)).GetRawText(),
+                channel.FailedFrame.GetRawText());
+            Assert.False(channel.Output.TryRead(out _));
+            Assert.Equal(0, fixture.Runtime.ViewerCount);
+            Assert.False(fixture.Runtime.IsFenced);
+            Assert.False(fixture.Runtime.HasTerminated);
+            Assert.Equal(AgentSessionRemoteStatus.Running, await fixture.Host.GetStatusAsync(
+                Peer(), Open(AgentSessionOpenIntent.Status), cancellation.Token));
+            if (afterActivation)
+            {
+                Assert.True(open.IsCompletedSuccessfully);
+                Assert.DoesNotContain(faults, item => item.Boundary == "host-open/pre-abort");
+                var attachment = await open;
+                Assert.Throws<ObjectDisposedException>(attachment.EnsureConnected);
+                var released = attachment.Released;
+                await attachment.ReleaseExplicitlyAsync();
+                await released.WaitAsync(cancellation.Token);
+            }
+            else
+                Assert.Same(channel.Failure, Assert.Single(
+                    faults, item => item.Boundary == "host-open/pre-abort").Error);
         });
-        await channel.InitialWriteStarted;
-        var delta = fixture.Runtime.PublishAsync(new BusyChangedEvent { IsBusy = true }).AsTask();
-
-        channel.AllowInitialWrite();
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() => open);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => delta);
-        var snapshot = AgentSessionProtocolCodec.DeserializeFrame(await channel.Output.ReadAsync());
-        Assert.Equal("session-snapshot", snapshot.Type);
-        Assert.False(channel.Output.TryRead(out _));
-        Assert.Equal(0, fixture.Runtime.ViewerCount);
-        Assert.False(fixture.Runtime.IsFenced);
+        try
+        {
+            if (primary is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primary).Throw();
+        }
+        finally
+        {
+            fixture.Runtime.BeforePublicationSerialization = null;
+            allowPreparation.Set();
+            channel.AllowInitialWrite();
+            cancellation.Cancel();
+            disconnectRegistration.Dispose();
+            foreach (var task in new Task?[] { open, delta })
+            {
+                if (task is null) continue;
+                var error = await Record.ExceptionAsync(() => task);
+                if (error is not null && !ReferenceEquals(error, channel.Failure)
+                    && !(error is OperationCanceledException canceled
+                        && canceled.CancellationToken == cancellation.Token))
+                    cleanupFailures.Add(error);
+            }
+            if (open?.IsCompletedSuccessfully == true)
+            {
+                var attachment = await open;
+                var error = await Record.ExceptionAsync(() => attachment.DisposeAsync().AsTask());
+                if (error is not null) cleanupFailures.Add(error);
+            }
+            foreach (var dispose in new Func<Task>[]
+            {
+                () => fixture.DisposeAsync().AsTask(),
+                () => channel.DisposeAsync().AsTask(),
+            })
+            {
+                var error = await Record.ExceptionAsync(dispose);
+                if (error is not null) cleanupFailures.Add(error);
+            }
+            if (cleanupFailures.Count != 0)
+                throw new AggregateException("Buffered-write test cleanup failed.",
+                    primary is null ? cleanupFailures : new[] { primary }.Concat(cleanupFailures));
+        }
     }
 
     [Fact]
@@ -253,7 +458,12 @@ public sealed partial class RemoteAgentSessionHostTests
                 AttachmentToken = "detached-staged",
                 Channel = channel,
             });
+        var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        runtime.BeforePublicationSerialization = _ => preparing.TrySetResult();
         var queued = runtime.PublishAsync(new BusyChangedEvent { IsBusy = true }).AsTask();
+        await preparing.Task;
+        await runtime.DrainPublicationsAsync();
+        runtime.BeforePublicationSerialization = null;
 
         await initial.Attachment.ReleaseExplicitlyAsync();
 
@@ -275,7 +485,12 @@ public sealed partial class RemoteAgentSessionHostTests
                 AttachmentToken = "lost-staged",
                 Channel = channel,
             });
+        var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        runtime.BeforePublicationSerialization = _ => preparing.TrySetResult();
         var queued = runtime.PublishAsync(new BusyChangedEvent { IsBusy = true }).AsTask();
+        await preparing.Task;
+        await runtime.DrainPublicationsAsync();
+        runtime.BeforePublicationSerialization = null;
 
         await initial.Attachment.MarkTransportLostAsync();
 
@@ -651,6 +866,7 @@ public sealed partial class RemoteAgentSessionHostTests
         Assert.Equal(childIntent.OwningProfileEntityId, descriptor.OwningProfileEntityId);
         Assert.Equal(childIntent.OwnershipGeneration, descriptor.OwnershipGeneration);
         Assert.Equal(childRuntime.Epoch, descriptor.RuntimeEpoch);
+        fixture.Factory.Verify(value => value.LoadIntentAsync("child", It.IsAny<CancellationToken>()), Times.Once);
 
         await using var childChannel = new DuplexChannel();
         await using var childAttachment = await fixture.Host.OpenAsync(new OpenAgentSessionHostRequest
@@ -776,6 +992,40 @@ public sealed partial class RemoteAgentSessionHostTests
     }
 
     [Fact]
+    public async Task Command_CachedErrorRetry_RebindsCorrelationWithoutReexecuting()
+    {
+        await using var fixture = new HostFixture();
+        var command = Command();
+        var original = new OperationErrorEvent
+        {
+            Error = new RemoteAgentOperationError
+            {
+                Code = "conflict", Operation = command.Type, IsRetryable = true,
+                Message = "The queue changed before this command was applied.",
+                CorrelationId = command.CorrelationId,
+            },
+        };
+        var executions = 0;
+        Task<AgentSessionServerEvent> Execute(CancellationToken _)
+        {
+            executions++;
+            return Task.FromResult<AgentSessionServerEvent>(original);
+        }
+
+        var first = Assert.IsType<OperationErrorEvent>(
+            await fixture.Runtime.ExecuteCommandOnceAsync(command, Execute, default));
+        var retry = command with { CorrelationId = Guid.NewGuid() };
+        var second = Assert.IsType<OperationErrorEvent>(
+            await fixture.Runtime.ExecuteCommandOnceAsync(retry, Execute, default));
+
+        Assert.Equal(1, executions);
+        Assert.Equal(command.CorrelationId, first.Error.CorrelationId);
+        Assert.Equal(retry.CorrelationId, second.Error.CorrelationId);
+        Assert.Equal(original.Error with { CorrelationId = retry.CorrelationId }, second.Error);
+        Assert.Equal(command.CorrelationId, original.Error.CorrelationId);
+    }
+
+    [Fact]
     public async Task Command_DuplicateIdDifferentPayload_ReturnsConflict()
     {
         await using var fixture = new HostFixture();
@@ -889,7 +1139,7 @@ public sealed partial class RemoteAgentSessionHostTests
         await secondChannel.Output.ReadAsync();
         await fixture.Host.DispatchCommandAsync(
             Peer(), Open(AgentSessionOpenIntent.Attach), fixture.Runtime, first,
-            Command(fixture.Runtime.Epoch));
+            Command(fixture.Runtime.Epoch) with { ExpectedRevision = fixture.Queues.Object.Snapshot.Revision });
         var firstDelta = AgentSessionProtocolCodec.DeserializeFrame(await fixture.Channel.Output.ReadAsync());
         var secondDelta = AgentSessionProtocolCodec.DeserializeFrame(await secondChannel.Output.ReadAsync());
         Assert.Equal(firstDelta.Sequence, secondDelta.Sequence);
@@ -907,7 +1157,7 @@ public sealed partial class RemoteAgentSessionHostTests
         await fixture.Channel.Output.ReadAsync();
         await fixture.Host.DispatchCommandAsync(
             Peer(), Open(AgentSessionOpenIntent.Attach), fixture.Runtime, attachment,
-            Command(fixture.Runtime.Epoch));
+            Command(fixture.Runtime.Epoch) with { ExpectedRevision = fixture.Queues.Object.Snapshot.Revision });
         var delta = AgentSessionProtocolCodec.DeserializeFrame(await fixture.Channel.Output.ReadAsync());
         var completed = AgentSessionProtocolCodec.DeserializeFrame(await fixture.Channel.Output.ReadAsync());
         Assert.IsType<QueueChangedEvent>(
@@ -1105,7 +1355,7 @@ public sealed partial class RemoteAgentSessionHostTests
             time, _ => ValueTask.FromResult<AgentSessionOwnershipLeasePeriod?>(null),
             _ => { order.Add("stopped"); stopped.SetResult(); return ValueTask.CompletedTask; },
             _ => ValueTask.CompletedTask);
-        ownership.Start(new(time.GetUtcNow(), time.GetUtcNow() + TimeSpan.FromSeconds(14)));
+        ownership.Start(new(time.GetUtcNow(), time.GetUtcNow() + TimeSpan.FromSeconds(14), time.GetTimestamp()));
         time.Advance(TimeSpan.FromSeconds(10));
         await stopped.Task;
         order.Add("replacement");
@@ -1292,6 +1542,42 @@ public sealed partial class RemoteAgentSessionHostTests
     }
 
     [Theory]
+    [InlineData(256, 1)]
+    [InlineData(512, 1)]
+    [InlineData(256, 8)]
+    [InlineData(512, 8)]
+    public async Task OwnerStreamingLifecycle_GrowingOrderedSnapshot_VisitsOnlyChangedOccurrences(int count, int batchSize)
+    {
+        await using var fixture = new HostFixture();
+        var manager = new AgentRunningItems(fixture.RunningItems);
+        var running = manager.Create([]);
+        var items = new List<AgentChatHistoryItem>();
+        var visits = fixture.Runtime.RunningMetadataVisits;
+        for (var start = 0; start < count; start += batchSize)
+        {
+            for (var index = start; index < Math.Min(count, start + batchSize); index++)
+                items.Add(new() { Role = ChatRole.Assistant,
+                    Contents = [new FunctionCallContent($"call-{index}", $"tool-{index}")] });
+            manager.Update(running, items.ToArray());
+        }
+        Assert.Equal(count, fixture.Runtime.RunningMetadataVisits - visits);
+        var snapshot = Assert.Single((await fixture.Runtime.CaptureSnapshotAsync()).RunningItems);
+        var wireItems = snapshot.GetProperty("items");
+        Assert.Equal(count, wireItems.GetArrayLength());
+        Assert.Equal(JsonSerializer.SerializeToElement(new { Items = items.ToImmutableArray() },
+            AIJsonUtilities.DefaultOptions).GetProperty("items").GetRawText(),
+            wireItems.GetRawText());
+        running.Items.Move(count - 1, 0);
+        Assert.Equal(count + 1, fixture.Runtime.RunningMetadataVisits - visits);
+        Assert.Equal(JsonSerializer.SerializeToElement(new { Items = running.Items.ToImmutableArray() },
+            AIJsonUtilities.DefaultOptions).GetProperty("items").GetRawText(),
+            Assert.Single((await fixture.Runtime.CaptureSnapshotAsync()).RunningItems).GetProperty("items").GetRawText());
+        manager.Update(running, []);
+        Assert.Equal(count * 2 + 1, fixture.Runtime.RunningMetadataVisits - visits);
+        Assert.Empty(Assert.Single((await fixture.Runtime.CaptureSnapshotAsync()).RunningItems).GetProperty("items").EnumerateArray());
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task OwnerStreamingLifecycle_BulkClearPublishesPromotedHistoryExactlyOnce(bool promoteBeforeClear)
@@ -1341,6 +1627,47 @@ public sealed partial class RemoteAgentSessionHostTests
     }
 
     [Fact]
+    public async Task OwnerStreamingLifecycle_SharedRepeatedOccurrences_ReleaseOnlyAfterLastOwner()
+    {
+        await using var fixture = new HostFixture();
+        await using var attachment = await fixture.Host.OpenAsync(fixture.Request(AgentSessionOpenIntent.Attach));
+        await fixture.Channel.Output.ReadAsync(TestContext.Current.CancellationToken);
+        var manager = new AgentRunningItems(fixture.RunningItems);
+        var shared = new AgentChatHistoryItem { Role = ChatRole.Assistant, Contents = [new TextContent("shared-answer")] };
+        var first = manager.Create(shared, shared);
+        var second = manager.Create(shared);
+        var history = Assert.IsType<AgentChatHistoryCollection>(fixture.Chat.Object.History);
+        history.Add(shared);
+        history.Add(shared);
+        manager.Update(first, [shared]);
+        manager.Update(first, []);
+        await fixture.Runtime.PublishAsync(new SessionTerminalEvent
+        {
+            Reason = "first-owner-barrier", CompletionState = JsonSerializer.SerializeToElement(new { completed = false }),
+        });
+        async Task<List<AgentSessionServerFrame>> ReadThroughBarrierAsync()
+        {
+            var frames = new List<AgentSessionServerFrame>();
+            while (true)
+            {
+                var frame = AgentSessionProtocolCodec.DeserializeFrame(
+                    await fixture.Channel.Output.ReadAsync(TestContext.Current.CancellationToken));
+                if (frame.Type == "session-terminal") return frames;
+                frames.Add(frame);
+            }
+        }
+        Assert.DoesNotContain(await ReadThroughBarrierAsync(), frame => frame.Type == "history-appended");
+        manager.Update(second, []);
+        await fixture.Runtime.PublishAsync(new SessionTerminalEvent
+        {
+            Reason = "last-owner-barrier", CompletionState = JsonSerializer.SerializeToElement(new { completed = true }),
+        });
+        var released = await ReadThroughBarrierAsync();
+        Assert.Equal(2, released.Count(frame => frame.Type == "history-appended"));
+        AssertOrdered(released);
+    }
+
+    [Fact]
     public async Task CaptureSnapshot_RunningItemRegistrationLag_AssignsStableRunId()
     {
         await using var fixture = new HostFixture();
@@ -1362,8 +1689,8 @@ public sealed partial class RemoteAgentSessionHostTests
                 registrationsField.GetValue(fixture.Runtime));
         registrations.Clear();
 
-        var first = fixture.Runtime.CaptureSnapshot();
-        var second = fixture.Runtime.CaptureSnapshot();
+        var first = await fixture.Runtime.CaptureSnapshotAsync();
+        var second = await fixture.Runtime.CaptureSnapshotAsync();
         var firstRunId = Assert.Single(first.RunningItems)
             .GetProperty("runId")
             .GetString();
@@ -1381,8 +1708,8 @@ public sealed partial class RemoteAgentSessionHostTests
         await using var runtime = RuntimeWithCaptureMutation(
             (operations, _) => operations.Create(RunningText("outer-added")));
 
-        var first = runtime.CaptureSnapshot();
-        var second = runtime.CaptureSnapshot();
+        var first = await runtime.CaptureSnapshotAsync();
+        var second = await runtime.CaptureSnapshotAsync();
 
         Assert.Equal(
             ["initial", "outer-added"],
@@ -1400,8 +1727,8 @@ public sealed partial class RemoteAgentSessionHostTests
                 initial,
                 [RunningText("initial"), RunningText("inner-added")]));
 
-        var first = runtime.CaptureSnapshot();
-        var second = runtime.CaptureSnapshot();
+        var first = await runtime.CaptureSnapshotAsync();
+        var second = await runtime.CaptureSnapshotAsync();
 
         Assert.Equal(
             ["initial", "inner-added"],
@@ -1431,12 +1758,15 @@ public sealed partial class RemoteAgentSessionHostTests
 
     private static void SetupAppliedQueue(HostFixture fixture, long revision)
     {
+        var currentRevision = revision - 1;
         fixture.Queues.SetupGet(value => value.Snapshot).Returns(() =>
-            new AgentInputQueuesSnapshot { Revision = revision, Queues = [] });
+            new AgentInputQueuesSnapshot { Revision = currentRevision, Queues = [] });
         fixture.Queues.Setup(value => value.CreateQueueAsync(
                 It.IsAny<CreateAgentInputQueueRequest>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((CreateAgentInputQueueRequest request, CancellationToken _) =>
             {
+                Assert.Equal(currentRevision, request.ExpectedRevision);
+                currentRevision = revision;
                 fixture.Queues.Raise(value => value.Changed += null, EventArgs.Empty);
                 return new AgentInputQueueCommandResult
                 {
@@ -1701,11 +2031,13 @@ public sealed partial class RemoteAgentSessionHostTests
         internal readonly RemoteAgentSessionHost Host;
         internal int FactoryStarts;
 
-        internal HostFixture(bool started = true, Action<ObservableCollection<IRunningSubAgent>>? beforeLease = null)
+        internal HostFixture(bool started = true, Action<ObservableCollection<IRunningSubAgent>>? beforeLease = null,
+            Action<AgentChatHistoryCollection>? beforeHistoryLease = null)
         {
             beforeLease?.Invoke(this.Subagents);
             this.Queues.SetupGet(value => value.Snapshot).Returns(new AgentInputQueuesSnapshot { Revision = 0, Queues = [] });
             this.Chat = RemoteAgentSessionHostTests.Chat(this.Queues, this.RunningItems, this.Subagents);
+            beforeHistoryLease?.Invoke(this.Chat.Object.History);
             this.Runtime = new RemoteAgentSessionLease(
                 "session", 1, new RuntimeEpoch { Value = Guid.NewGuid() }, this.Chat.Object, true,
                 () => Snapshot() with { InputQueues = this.Queues.Object.Snapshot });
@@ -1772,10 +2104,12 @@ public sealed partial class RemoteAgentSessionHostTests
         private readonly TaskCompletionSource allowInitialWrite =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly BlockingFirstWriter writer;
+        private readonly Func<JsonElement, bool>? blockWrite;
         private int writes;
 
-        internal InitialWriteBlockingChannel()
+        internal InitialWriteBlockingChannel(Func<JsonElement, bool>? blockWrite = null)
         {
+            this.blockWrite = blockWrite;
             this.writer = new BlockingFirstWriter(this);
         }
 
@@ -1783,7 +2117,9 @@ public sealed partial class RemoteAgentSessionHostTests
         public ChannelReader<JsonElement> Reader => this.input.Reader;
         internal ChannelReader<JsonElement> Output => this.output.Reader;
         internal Task InitialWriteStarted => this.initialWriteStarted.Task;
+        internal JsonElement InitialFrame { get; private set; }
         internal void AllowInitialWrite() => this.allowInitialWrite.SetResult();
+        internal void FailInitialWrite(Exception error) => this.allowInitialWrite.SetException(error);
 
         public ValueTask DisposeAsync()
         {
@@ -1809,13 +2145,15 @@ public sealed partial class RemoteAgentSessionHostTests
             public override ValueTask WriteAsync(
                 JsonElement item,
                 CancellationToken cancellationToken = default)
-                => Interlocked.Increment(ref owner.writes) == 1
+                => (owner.blockWrite?.Invoke(item) ?? true)
+                    && Interlocked.Increment(ref owner.writes) == 1
                     ? new(owner.WriteInitialAsync(item, cancellationToken))
                     : owner.output.Writer.WriteAsync(item, cancellationToken);
         }
 
         private async Task WriteInitialAsync(JsonElement item, CancellationToken cancellationToken)
         {
+            this.InitialFrame = item;
             this.initialWriteStarted.TrySetResult();
             await this.allowInitialWrite.Task.WaitAsync(cancellationToken);
             await this.output.Writer.WriteAsync(item, cancellationToken);
@@ -1872,7 +2210,9 @@ public sealed partial class RemoteAgentSessionHostTests
         public ChannelReader<JsonElement> Reader => this.input.Reader;
         internal ChannelReader<JsonElement> Output => this.output.Reader;
         internal Task InitialWriteStarted => this.initialWriteStarted.Task;
-        internal void AllowInitialWrite() => this.allowInitialWrite.SetResult();
+        internal InvalidOperationException Failure { get; } = new("buffered write failed");
+        internal JsonElement FailedFrame { get; private set; }
+        internal void AllowInitialWrite() => this.allowInitialWrite.TrySetResult();
 
         public ValueTask DisposeAsync()
         {
@@ -1894,10 +2234,12 @@ public sealed partial class RemoteAgentSessionHostTests
             public override ValueTask WriteAsync(
                 JsonElement item,
                 CancellationToken cancellationToken = default)
-                => Interlocked.Increment(ref owner.writes) == 1
-                    ? new(owner.WriteInitialAsync(item, cancellationToken))
-                    : ValueTask.FromException(
-                        new InvalidOperationException("buffered write failed"));
+            {
+                if (Interlocked.Increment(ref owner.writes) == 1)
+                    return new(owner.WriteInitialAsync(item, cancellationToken));
+                owner.FailedFrame = item;
+                return ValueTask.FromException(owner.Failure);
+            }
         }
 
         private async Task WriteInitialAsync(JsonElement item, CancellationToken cancellationToken)

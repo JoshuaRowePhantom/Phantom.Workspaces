@@ -20,7 +20,7 @@ namespace Phantom.Workspaces.Tests;
 /// instance actually rendered under a <see cref="WorkspaceContentDock"/>, with no stale duplicate
 /// instance left reachable in the tree.
 /// </summary>
-public sealed class WorkspaceDockPersistenceIntegrationTests
+public sealed class WorkspaceDockPersistenceIntegrationTests : MainGuiTest
 {
     [AvaloniaFact(Timeout = 30_000)]
     public async Task NotificationNavigate_RestoredInactiveSplitWorkspace_ActivatesCanonicalOuterAndOwningInnerDock()

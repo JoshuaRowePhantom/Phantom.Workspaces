@@ -29,20 +29,22 @@ namespace Phantom.Workspaces.Tests;
 /// <see cref="WorkspacesPaneDock"/> header template (and glyph indicator templates)
 /// that render the aggregated pulsating-brain / exclamation glyphs on outer tabs.
 /// </summary>
-public sealed class MainWindowDockTemplateTests
+public sealed class MainWindowDockTemplateTests : MainGuiTest
 {
     [AvaloniaFact(Timeout = 15_000)]
-    public void MainWindowDockControl_TopLevelDockControl_DisablesAutoCreateDataTemplates()
+    public async Task MainWindowDockControl_TopLevelDockControl_DisablesAutoCreateDataTemplates()
     {
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         Assert.False(topLevelDockControl.AutoCreateDataTemplates);
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void MainWindowDockControl_TopLevelDockControl_HasWorkspacesPaneDockTemplate()
+    public async Task MainWindowDockControl_TopLevelDockControl_HasWorkspacesPaneDockTemplate()
     {
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         var paneDock = new WorkspacesPaneDock();
         var matching = topLevelDockControl.DataTemplates
@@ -53,7 +55,7 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void MainWindowDockControl_TopLevelDockControl_HasTabHeaderGlyphTemplates()
+    public async Task MainWindowDockControl_TopLevelDockControl_HasTabHeaderGlyphTemplates()
     {
         // #1196: The outer tab-header body is a single keyed resource
         // (TabHeaderTemplate) referenced explicitly via
@@ -61,7 +63,8 @@ public sealed class MainWindowDockTemplateTests
         // and the two indicator DataTemplates live in Application.Resources
         // (TabHeaderItemTemplates.axaml), referenced via {StaticResource} from
         // inside the TabHeaderTemplate. Verify all three wiring points.
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         // The implicit vm:TabHeaderViewModel DataTemplate must NOT live on the
         // DockControl any more — the tab-strip scope could not reach it, which
@@ -81,12 +84,13 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void MainWindowDockControl_TopLevelDockControl_HasProportionalDockTemplate()
+    public async Task MainWindowDockControl_TopLevelDockControl_HasProportionalDockTemplate()
     {
         // #1130: TopLevelDockControl.DataTemplates must contain a template whose
         // Match(new ProportionalDock()) is true so the "New Horizontal/Vertical Dock"
         // command renders a real control instead of the raw type name.
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         var proportional = new ProportionalDock();
         var matching = topLevelDockControl.DataTemplates
@@ -97,7 +101,7 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void WorkspacePaneDockControl_InnerDockControl_HasRootDockTemplate()
+    public async Task WorkspacePaneDockControl_InnerDockControl_HasRootDockTemplate()
     {
         // #1334: the inner workspace-pane DockControl has its own scoped, non-inheriting template
         // set (AutoCreateDataTemplates="False", per #1130 lookup does not walk up to ancestor
@@ -106,7 +110,8 @@ public sealed class MainWindowDockTemplateTests
         // of WorkspaceContentDock leaves. Without a local IRootDock template the restored root (and
         // its nested leaves) fall through to the generic IDocumentDock fallback (no HeaderTemplate),
         // so BOTH regions render headerless. Guard the inner scope owns the IRootDock key.
-        var innerDockControl = BuildInnerWorkspacePaneDockControl();
+        await using var dockOwner = CreateBootedMainWindowViewModel();
+        var innerDockControl = BuildInnerWorkspacePaneDockControl(dockOwner);
 
         var rootDock = new global::Dock.Model.Mvvm.Controls.RootDock();
         var matching = innerDockControl.DataTemplates
@@ -117,12 +122,13 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void WorkspacePaneDockControl_InnerDockControl_HasProportionalDockTemplate()
+    public async Task WorkspacePaneDockControl_InnerDockControl_HasProportionalDockTemplate()
     {
         // #1130: The inner workspace-pane DockControl (produced by the WorkspacePaneDocument
         // template inside DockDataTemplates) has its own scoped, non-inheriting template set,
         // so it must also carry a ProportionalDock template.
-        var innerDockControl = BuildInnerWorkspacePaneDockControl();
+        await using var dockOwner = CreateBootedMainWindowViewModel();
+        var innerDockControl = BuildInnerWorkspacePaneDockControl(dockOwner);
 
         var proportional = new ProportionalDock();
         var matching = innerDockControl.DataTemplates
@@ -133,13 +139,14 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void WorkspacePaneDocumentTemplate_DockControl_DeclaresInstallOnTopLevelTrue()
+    public async Task WorkspacePaneDocumentTemplate_DockControl_DeclaresInstallOnTopLevelTrue()
     {
         // #1329: the inner WorkspacePaneDocument DockControl must opt into top-level key
         // sourcing (InstallOnTopLevel=True) exactly like the outer TopLevelDockControl, so the
         // Alt+Digit chord fires regardless of where focus currently lives — symmetric with the
         // outer Alt+Shift+Digit chord. Guards the XAML gap from silently returning.
-        var innerDockControl = BuildInnerWorkspacePaneDockControl();
+        await using var dockOwner = CreateBootedMainWindowViewModel();
+        var innerDockControl = BuildInnerWorkspacePaneDockControl(dockOwner);
 
         Assert.True(
             Phantom.Dock.Avalonia.TabSwitching.DockTabSwitch.GetInstallOnTopLevel(innerDockControl));
@@ -148,10 +155,11 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void DockDataTemplates_ProportionalDock_ResolvesProportionalDockControl()
+    public async Task DockDataTemplates_ProportionalDock_ResolvesProportionalDockControl()
     {
         // #1130: The matched template builds a ProportionalDockControl (not raw text).
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         var proportional = new ProportionalDock();
         var matching = topLevelDockControl.DataTemplates
@@ -163,7 +171,7 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void NewHorizontalDock_WhenInvoked_CreatesProportionalDockRenderedAsControl()
+    public async Task NewHorizontalDock_WhenInvoked_CreatesProportionalDockRenderedAsControl()
     {
         // #1130: The factory's CreateProportionalDock (invoked by the "New Horizontal Dock"
         // context-menu command) yields a ProportionalDock whose template renders a real
@@ -171,7 +179,8 @@ public sealed class MainWindowDockTemplateTests
         var factory = new global::Dock.Model.Mvvm.Factory();
         var proportional = factory.CreateProportionalDock();
 
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
         var matching = topLevelDockControl.DataTemplates
             .OfType<IDataTemplate>()
             .First(t => t.Match(proportional));
@@ -181,13 +190,14 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void NewVerticalDock_WhenInvoked_CreatesProportionalDockRenderedAsControl()
+    public async Task NewVerticalDock_WhenInvoked_CreatesProportionalDockRenderedAsControl()
     {
         // #1130: The sibling "New Vertical Dock" command likewise renders a real dock control.
         var factory = new global::Dock.Model.Mvvm.Factory();
         var proportional = factory.CreateProportionalDock();
 
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
         var matching = topLevelDockControl.DataTemplates
             .OfType<IDataTemplate>()
             .First(t => t.Match(proportional));
@@ -197,7 +207,7 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void SplitDock_WhenCreated_DoesNotRenderRawTypeName()
+    public async Task SplitDock_WhenCreated_DoesNotRenderRawTypeName()
     {
         // #1130: A layout containing a ProportionalDock must not render its ToString()
         // ("Dock.Model.Mvvm.Controls.ProportionalDock") as visible text; a real
@@ -205,7 +215,8 @@ public sealed class MainWindowDockTemplateTests
         var factory = new global::Dock.Model.Mvvm.Factory();
         var proportional = factory.CreateProportionalDock();
 
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
         var matching = topLevelDockControl.DataTemplates
             .OfType<IDataTemplate>()
             .FirstOrDefault(t => t.Match(proportional));
@@ -242,12 +253,13 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void MainWindowDockControl_TopLevelDockControl_HasProportionalDockSplitterTemplate()
+    public async Task MainWindowDockControl_TopLevelDockControl_HasProportionalDockSplitterTemplate()
     {
         // #1130 (reopened): TopLevelDockControl.DataTemplates must contain a template whose
         // Match(new ProportionalDockSplitter()) is true, otherwise a runtime split renders
         // the raw type name Dock.Model.Mvvm.Controls.ProportionalDockSplitter.
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         var splitter = new ProportionalDockSplitter();
         var matching = topLevelDockControl.DataTemplates
@@ -258,13 +270,14 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void MainWindowDockControl_TopLevelDockControl_HasDocumentDockTemplate()
+    public async Task MainWindowDockControl_TopLevelDockControl_HasDocumentDockTemplate()
     {
         // #1130 (reopened): TopLevelDockControl.DataTemplates must contain a template whose
         // Match(new DocumentDock()) is true. The typed subclasses WorkspaceContentDock /
         // WorkspacesPaneDock do not cover the plain base DocumentDock produced by a
         // runtime split via CreateDocumentDock().
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         var doc = new DocumentDock();
         var matching = topLevelDockControl.DataTemplates
@@ -275,11 +288,12 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void WorkspacePaneDockControl_InnerDockControl_HasProportionalDockSplitterTemplate()
+    public async Task WorkspacePaneDockControl_InnerDockControl_HasProportionalDockSplitterTemplate()
     {
         // #1130 (reopened): inner workspace-pane DockControl has its own scoped,
         // non-inheriting template set and must also carry a splitter template.
-        var innerDockControl = BuildInnerWorkspacePaneDockControl();
+        await using var dockOwner = CreateBootedMainWindowViewModel();
+        var innerDockControl = BuildInnerWorkspacePaneDockControl(dockOwner);
 
         var splitter = new ProportionalDockSplitter();
         var matching = innerDockControl.DataTemplates
@@ -290,11 +304,12 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void WorkspacePaneDockControl_InnerDockControl_HasDocumentDockTemplate()
+    public async Task WorkspacePaneDockControl_InnerDockControl_HasDocumentDockTemplate()
     {
         // #1130 (reopened): inner workspace-pane DockControl must also resolve the
         // base DocumentDock.
-        var innerDockControl = BuildInnerWorkspacePaneDockControl();
+        await using var dockOwner = CreateBootedMainWindowViewModel();
+        var innerDockControl = BuildInnerWorkspacePaneDockControl(dockOwner);
 
         var doc = new DocumentDock();
         var matching = innerDockControl.DataTemplates
@@ -347,7 +362,8 @@ public sealed class MainWindowDockTemplateTests
         var factory = GetDockFactory(viewModel);
 
         var splitCreated = factory.CreateDocumentDock();
-        var innerDockControl = BuildInnerWorkspacePaneDockControl();
+        await using var dockOwner = CreateBootedMainWindowViewModel();
+        var innerDockControl = BuildInnerWorkspacePaneDockControl(dockOwner);
 
         var matching = innerDockControl.DataTemplates
             .OfType<IDataTemplate>()
@@ -361,11 +377,12 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void DockDataTemplates_ProportionalDockSplitter_ResolvesProportionalStackPanelSplitter()
+    public async Task DockDataTemplates_ProportionalDockSplitter_ResolvesProportionalStackPanelSplitter()
     {
         // #1130 (reopened): the matched template builds the ProportionalStackPanelSplitter
         // primitive that participates correctly in ProportionalDockControl's layout.
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         var splitter = new ProportionalDockSplitter();
         var matching = topLevelDockControl.DataTemplates
@@ -377,11 +394,12 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void DockDataTemplates_DocumentDock_ResolvesDocumentDockControl()
+    public async Task DockDataTemplates_DocumentDock_ResolvesDocumentDockControl()
     {
         // #1130 (reopened): the matched template builds a real DocumentDockControl
         // (not raw text) for a plain DocumentDock instance.
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
 
         var doc = new DocumentDock();
         var matching = topLevelDockControl.DataTemplates
@@ -393,14 +411,15 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void SplitDock_WhenCreated_SplitterDoesNotRenderRawTypeName()
+    public async Task SplitDock_WhenCreated_SplitterDoesNotRenderRawTypeName()
     {
         // #1130 (reopened): factory.CreateProportionalDockSplitter() must not render
         // its raw type name Dock.Model.Mvvm.Controls.ProportionalDockSplitter.
         var factory = new global::Dock.Model.Mvvm.Factory();
         var splitter = factory.CreateProportionalDockSplitter();
 
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
         var matching = topLevelDockControl.DataTemplates
             .OfType<IDataTemplate>()
             .FirstOrDefault(t => t.Match(splitter));
@@ -412,14 +431,15 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void SplitDock_WhenCreated_DocumentDockDoesNotRenderRawTypeName()
+    public async Task SplitDock_WhenCreated_DocumentDockDoesNotRenderRawTypeName()
     {
         // #1130 (reopened): factory.CreateDocumentDock() (plain
         // Dock.Model.Mvvm.Controls.DocumentDock) must not render its raw type name.
         var factory = new global::Dock.Model.Mvvm.Factory();
         var doc = factory.CreateDocumentDock();
 
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
         var matching = topLevelDockControl.DataTemplates
             .OfType<IDataTemplate>()
             .FirstOrDefault(t => t.Match(doc));
@@ -431,7 +451,7 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void NewHorizontalDock_WhenSplitPopulated_AllChildrenRenderAsControls()
+    public async Task NewHorizontalDock_WhenSplitPopulated_AllChildrenRenderAsControls()
     {
         // #1130 (reopened): given a ProportionalDock populated with
         // [DocumentDock, ProportionalDockSplitter, DocumentDock] (matching the shape
@@ -445,7 +465,8 @@ public sealed class MainWindowDockTemplateTests
         var rightDoc = factory.CreateDocumentDock();
         proportional.VisibleDockables = factory.CreateList<IDockable>(leftDoc, splitter, rightDoc);
 
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
         var dataTemplates = topLevelDockControl.DataTemplates.OfType<IDataTemplate>().ToList();
 
         foreach (var child in proportional.VisibleDockables!)
@@ -464,11 +485,12 @@ public sealed class MainWindowDockTemplateTests
     // ── #1196: Complete-template-set / instance-sharing / floating-host tests ─
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void MainWindowDockControl_HasCompleteDockDataTemplateSet()
+    public async Task MainWindowDockControl_HasCompleteDockDataTemplateSet()
     {
         // MainWindow.TopLevelDockControl.DataTemplates must contain a template
         // that Matches every DataType produced by new DockDataTemplates().
-        var topLevelDockControl = GetTopLevelDockControl();
+        await using var dockOwner = CreateTestMainWindowViewModel();
+        var topLevelDockControl = GetTopLevelDockControl(dockOwner);
         var reference = new DockDataTemplates().OfType<IDataTemplate>().ToList();
 
         foreach (var referenceTemplate in reference)
@@ -1619,7 +1641,7 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void InnerWorkspacePaneDockControl_HasOnlyItsScopedSixTemplateSubset()
+    public async Task InnerWorkspacePaneDockControl_HasOnlyItsScopedSixTemplateSubset()
     {
         // #1130: the inner-pane DockControl has a hand-picked template subset
         // declared in-XAML on DockDataTemplates.axaml (WorkspaceContentDock,
@@ -1627,7 +1649,8 @@ public sealed class MainWindowDockTemplateTests
         // IDocumentDock). #1196 must NOT overwrite it. #1334 added a sixth key,
         // IRootDock, so the restore-time wholesale Layout swap resolves the
         // restored root (and its nested multi-region leaves) against this scope.
-        var innerDockControl = BuildInnerWorkspacePaneDockControl();
+        await using var dockOwner = CreateBootedMainWindowViewModel();
+        var innerDockControl = BuildInnerWorkspacePaneDockControl(dockOwner);
 
         Assert.Equal(6, innerDockControl.DataTemplates.Count);
 
@@ -1640,13 +1663,13 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void MainWindow_AddDockDataTemplates_SharesInstancesBetweenWindowAndTopLevelDockControl()
+    public async Task MainWindow_AddDockDataTemplates_SharesInstancesBetweenWindowAndTopLevelDockControl()
     {
         // Every template registered on MainWindow.DataTemplates must be the
         // SAME IDataTemplate instance as the corresponding entry on
         // TopLevelDockControl.DataTemplates — a single new DockDataTemplates()
         // shared across both scopes.
-        var viewModel = CreateTestMainWindowViewModel();
+        await using var viewModel = CreateTestMainWindowViewModel();
         var window = new MainWindow(viewModel);
 
         var topLevelDockControl = window.GetLogicalDescendants()
@@ -1703,13 +1726,14 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void PhantomHostWindow_AfterOnApplyTemplate_InnerPaneDockControlIsNotOverwritten()
+    public async Task PhantomHostWindow_AfterOnApplyTemplate_InnerPaneDockControlIsNotOverwritten()
     {
         // Inner-pane DockControl (built by the WorkspacePaneDocument template)
         // declares its own scoped 6-template subset (#1334 added IRootDock).
         // PhantomHostWindow's OnApplyTemplate must skip any DockControl whose
         // DataTemplates.Count > 0.
-        var innerDockControl = BuildInnerWorkspacePaneDockControl();
+        await using var dockOwner = CreateBootedMainWindowViewModel();
+        var innerDockControl = BuildInnerWorkspacePaneDockControl(dockOwner);
         Assert.Equal(6, innerDockControl.DataTemplates.Count);
         var originalTemplates = innerDockControl.DataTemplates.ToList();
 
@@ -1761,13 +1785,13 @@ public sealed class MainWindowDockTemplateTests
     // ── #1196 Cross-host invariants: "no host silently lacks its templates" ──
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void EveryOpenDockControl_HasExactlyTheTemplatesItsHostRoleRequires()
+    public async Task EveryOpenDockControl_HasExactlyTheTemplatesItsHostRoleRequires()
     {
         // Enumerate every DockControl reachable from every open Window and
         // classify by role. Outer DockControls must match the full DockDataTemplates
         // universe; inner-pane DockControls must have exactly the scoped
         // 6-template subset (#1334 added IRootDock).
-        var viewModel = CreateTestMainWindowViewModel();
+        await using var viewModel = CreateTestMainWindowViewModel();
         var window = new MainWindow(viewModel);
         window.Show();
         try
@@ -1805,11 +1829,11 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void EveryOuterFloatingDockControl_SharesTemplateInstancesWithSourceDockControl()
+    public async Task EveryOuterFloatingDockControl_SharesTemplateInstancesWithSourceDockControl()
     {
         // Every open PhantomHostWindow's DataTemplates entries must be reference-
         // equal to entries in MainWindow.TopLevelDockControl.DataTemplates.
-        var viewModel = CreateTestMainWindowViewModel();
+        await using var viewModel = CreateTestMainWindowViewModel();
         var window = new MainWindow(viewModel);
         window.Show();
         try
@@ -1842,11 +1866,11 @@ public sealed class MainWindowDockTemplateTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public void EveryOpenDockControl_ResolvesSharedIndicatorResourcesViaStaticResource()
+    public async Task EveryOpenDockControl_ResolvesSharedIndicatorResourcesViaStaticResource()
     {
         // The Application-level MergedDictionaries wiring must expose the two
         // keyed indicator DataTemplates to every open Window.
-        var viewModel = CreateTestMainWindowViewModel();
+        await using var viewModel = CreateTestMainWindowViewModel();
         var window = new MainWindow(viewModel);
         window.Show();
         try
@@ -2092,24 +2116,17 @@ public sealed class MainWindowDockTemplateTests
 
     private static MainWindowViewModel CreateBootedMainWindowViewModel()
     {
-        return new MainWindowViewModel(
-            new UnknownRepositorySource(),
-            new WorkspacesConfiguration { SkipStartupWorkspace = false },
-            new ProfileStore(CreateTempProfileStorePath()),
-            applicationServices: null);
+        return MainWindowIntegrationTests.CreateTestMainWindowViewModel(
+            profileStore: new ProfileStore(CreateTempProfileStorePath()),
+            configuration: new WorkspacesConfiguration { SkipStartupWorkspace = false });
     }
 
-    private static DockControl BuildInnerWorkspacePaneDockControl()
+    private static DockControl BuildInnerWorkspacePaneDockControl(MainWindowViewModel viewModel)
     {
         var templates = new DockDataTemplates();
 
         // Materialize a MainWindow with an initial workspace pane so the inner DockControl
         // (produced by the WorkspacePaneDocument template) exists in the logical tree.
-        var viewModel = new MainWindowViewModel(
-            new UnknownRepositorySource(),
-            new WorkspacesConfiguration { SkipStartupWorkspace = false },
-            new ProfileStore(CreateTempProfileStorePath()),
-            applicationServices: null);
         var window = new MainWindow(viewModel);
 
         var paneDoc = window.GetLogicalDescendants()
@@ -2134,9 +2151,8 @@ public sealed class MainWindowDockTemplateTests
         return Assert.IsType<DockControl>(built);
     }
 
-    private static DockControl GetTopLevelDockControl()
+    private static DockControl GetTopLevelDockControl(MainWindowViewModel viewModel)
     {
-        var viewModel = CreateTestMainWindowViewModel();
         var window = new MainWindow(viewModel);
 
         return window.GetLogicalDescendants()
@@ -2146,20 +2162,13 @@ public sealed class MainWindowDockTemplateTests
 
     private static MainWindowViewModel CreateTestMainWindowViewModel()
     {
-        return new MainWindowViewModel(
-            new UnknownRepositorySource(),
-            new WorkspacesConfiguration { SkipStartupWorkspace = true },
-            new ProfileStore(CreateTempProfileStorePath()),
-            applicationServices: null);
+        return MainWindowIntegrationTests.CreateTestMainWindowViewModel(
+            profileStore: new ProfileStore(CreateTempProfileStorePath()),
+            configuration: new WorkspacesConfiguration { SkipStartupWorkspace = true });
     }
 
     private static string CreateTempProfileStorePath()
     {
-        return System.IO.Path.Combine(
-            System.IO.Path.GetTempPath(),
-            "Phantom.Workspaces.Tests",
-            System.Guid.NewGuid().ToString("N"),
-            "profile.json");
+        return MainTestStorage.Path("profile", "profile.json");
     }
 }
-

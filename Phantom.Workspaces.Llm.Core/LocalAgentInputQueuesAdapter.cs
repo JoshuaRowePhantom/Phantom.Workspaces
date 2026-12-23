@@ -18,7 +18,7 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
     private const string ImmediateQueueDisplayName = "Immediate Queue";
     private const string DefaultQueueDisplayName = "Default Queue";
 
-    private readonly object stateLock = new();
+    private readonly object stateLock;
     private readonly AgentInputQueueManager manager;
     private readonly AgentInputQueue defaultQueue;
     private readonly TaskScheduler foregroundScheduler;
@@ -30,8 +30,12 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
     private int nextUserPriority = 10;
     private bool disposed;
     private bool commandInProgress;
+    private bool notificationScheduled;
+    private long lastNotifiedRevision;
 
     public event EventHandler? Changed;
+
+    internal bool IsOwnedBy(AgentInputQueueManager owner) => ReferenceEquals(this.manager, owner);
 
     public LocalAgentInputQueuesAdapter(
         AgentInputQueueManager manager,
@@ -41,14 +45,21 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
         ArgumentNullException.ThrowIfNull(manager);
         ArgumentNullException.ThrowIfNull(defaultQueue);
         this.manager = manager;
+        this.stateLock = manager.SyncRoot;
         this.defaultQueue = defaultQueue;
         this.foregroundScheduler = foregroundScheduler ?? TaskScheduler.Current;
 
-        manager.SetQueueName(manager.ImmediateQueue.QueueId, ImmediateQueueDisplayName);
-        manager.SetQueueName(defaultQueue.QueueId, DefaultQueueDisplayName);
+        var immediateName = manager.GetQueueName(manager.ImmediateQueue.QueueId);
+        if (string.IsNullOrWhiteSpace(immediateName))
+            immediateName = ImmediateQueueDisplayName;
+        var defaultName = manager.GetQueueName(defaultQueue.QueueId);
+        if (string.IsNullOrWhiteSpace(defaultName))
+            defaultName = DefaultQueueDisplayName;
+        manager.SetQueueName(manager.ImmediateQueue.QueueId, immediateName);
+        manager.SetQueueName(defaultQueue.QueueId, defaultName);
 
-        var immediate = new LocalAgentInputQueue(this, manager.ImmediateQueue, ImmediateQueueDisplayName, isDefault: false, isImmediate: true);
-        var def = new LocalAgentInputQueue(this, defaultQueue, DefaultQueueDisplayName, isDefault: true, isImmediate: false);
+        var immediate = new LocalAgentInputQueue(this, manager.ImmediateQueue, immediateName, isDefault: false, isImmediate: true);
+        var def = new LocalAgentInputQueue(this, defaultQueue, defaultName, isDefault: true, isImmediate: false);
         this.queues.Add(immediate);
         this.queues.Add(def);
         this.queuesById[immediate.QueueId] = immediate;
@@ -80,7 +91,9 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
         manager.QueuePublished += this.OnManagerQueuePublished;
         manager.QueueRegistered += this.OnManagerQueueRegistered;
         manager.QueueUnregistered += this.OnManagerQueueUnregistered;
+        manager.MutationCompleted += this.OnManagerMutationCompleted;
         this.snapshot = this.BuildSnapshot();
+        this.lastNotifiedRevision = this.snapshot.Revision;
     }
 
     public AgentInputQueuesSnapshot Snapshot
@@ -111,15 +124,19 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
 
     public void Dispose()
     {
-        if (this.disposed)
+        lock (this.stateLock)
         {
-            return;
+            if (this.disposed)
+            {
+                return;
+            }
+            this.disposed = true;
+            this.manager.QueueStateChanged -= this.OnManagerQueueStateChanged;
+            this.manager.QueuePublished -= this.OnManagerQueuePublished;
+            this.manager.QueueRegistered -= this.OnManagerQueueRegistered;
+            this.manager.QueueUnregistered -= this.OnManagerQueueUnregistered;
+            this.manager.MutationCompleted -= this.OnManagerMutationCompleted;
         }
-        this.disposed = true;
-        this.manager.QueueStateChanged -= this.OnManagerQueueStateChanged;
-        this.manager.QueuePublished -= this.OnManagerQueuePublished;
-        this.manager.QueueRegistered -= this.OnManagerQueueRegistered;
-        this.manager.QueueUnregistered -= this.OnManagerQueueUnregistered;
     }
 
     public Task<AgentInputQueueCommandResult> CreateQueueAsync(
@@ -160,7 +177,7 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
                 this.manager.RegisterInputQueue(underlying);
                 this.EnsureQueueWrappedLocked(underlying, request.Configuration.Name, isDefault: false, isImmediate: false);
 
-                var revision = this.manager.BumpAggregateRevision();
+                var revision = this.manager.AggregateRevision;
                 this.RefreshSnapshotLocked();
                 return new AgentInputQueueCommandResult
                 {
@@ -210,7 +227,7 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
                 this.queuesById.Remove(queue.QueueId);
                 this.queues.Remove(queue);
 
-                var revision = this.manager.BumpAggregateRevision();
+                var revision = this.manager.AggregateRevision;
                 this.RefreshSnapshotLocked();
                 return new AgentInputQueueCommandResult
                 {
@@ -320,6 +337,8 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
                         return Reject(request.CommandId, AgentInputQueueErrorCodes.UnknownItem, queueId: request.QueueId, itemId: request.ItemId);
                     }
                     var replacement = expected[index] with { Messages = CopyMessagesForOwner(request.Messages) };
+                    if (expected[index].DeliveryState != AgentInputDeliveryState.Pending)
+                        return Reject(request.CommandId, AgentInputQueueErrorCodes.ItemAlreadyConsumed, request.QueueId, request.ItemId);
                     if (queue.Underlying.TryUpdateAt(ref expected, index, replacement))
                     {
                         break;
@@ -371,6 +390,8 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
                     {
                         return Reject(request.CommandId, AgentInputQueueErrorCodes.UnknownItem, queueId: request.QueueId, itemId: request.ItemId);
                     }
+                    if (target.DeliveryState is AgentInputDeliveryState.Sending or AgentInputDeliveryState.AwaitingOrderedReceipt)
+                        return Reject(request.CommandId, AgentInputQueueErrorCodes.ItemAlreadyConsumed, request.QueueId, request.ItemId);
                     if (queue.Underlying.TryRemove(ref expected, target))
                     {
                         break;
@@ -420,6 +441,9 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
                 {
                     return Reject(request.CommandId, AgentInputQueueErrorCodes.UnknownQueue, queueId: request.TargetQueueId, itemId: request.ItemId);
                 }
+                if (source.Underlying.Items.Any(item => item.ItemId == request.ItemId
+                    && item.DeliveryState != AgentInputDeliveryState.Pending))
+                    return Reject(request.CommandId, AgentInputQueueErrorCodes.ItemAlreadyConsumed, request.SourceQueueId, request.ItemId);
                 if (!string.IsNullOrEmpty(request.BeforeItemId)
                     && (string.Equals(request.BeforeItemId, request.ItemId, StringComparison.Ordinal)
                         || !target.Underlying.Items.Any(
@@ -639,47 +663,63 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
         var payload = JsonSerializer.Serialize(request, AIJsonUtilities.DefaultOptions);
 
         AgentInputQueueCommandResult result;
-        lock (this.stateLock)
+        try
         {
-            if (this.commandLog.TryGetValue(commandId, out var prior))
+            lock (this.stateLock)
             {
-                return string.Equals(prior.Payload, payload, StringComparison.Ordinal)
-                    ? prior.Result with { Status = AgentInputQueueCommandStatus.Duplicate }
-                    : new AgentInputQueueCommandResult
+                ObjectDisposedException.ThrowIf(this.disposed, this);
+                if (this.manager.IsRuntimeHandoff)
+                    return this.Reject(commandId, AgentInputQueueErrorCodes.RuntimeHandoff, null, null);
+                if (this.commandLog.TryGetValue(commandId, out var prior))
+                {
+                    return string.Equals(prior.Payload, payload, StringComparison.Ordinal)
+                        ? prior.Result with { Status = AgentInputQueueCommandStatus.Duplicate }
+                        : new AgentInputQueueCommandResult
+                        {
+                            CommandId = commandId,
+                            Status = AgentInputQueueCommandStatus.Conflict,
+                            Revision = this.manager.AggregateRevision,
+                            CurrentSnapshot = this.snapshot,
+                        };
+                }
+
+                var currentRevision = this.manager.AggregateRevision;
+                if (currentRevision != expectedRevision)
+                {
+                    var conflict = new AgentInputQueueCommandResult
                     {
                         CommandId = commandId,
                         Status = AgentInputQueueCommandStatus.Conflict,
-                        Revision = this.manager.AggregateRevision,
+                        Revision = currentRevision,
                         CurrentSnapshot = this.snapshot,
                     };
-            }
+                    this.commandLog[commandId] = (payload, conflict);
+                    return conflict;
+                }
 
-            var currentRevision = this.manager.AggregateRevision;
-            if (currentRevision != expectedRevision)
-            {
-                var conflict = new AgentInputQueueCommandResult
+                try
                 {
-                    CommandId = commandId,
-                    Status = AgentInputQueueCommandStatus.Conflict,
-                    Revision = currentRevision,
-                    CurrentSnapshot = this.snapshot,
+                    this.commandInProgress = true;
+                    result = apply();
+                }
+                finally
+                {
+                    // A fallible owner publication may have left an explicit terminal item.
+                    // Capture it even when the command cannot return a successful result.
+                    try { this.RefreshSnapshotLocked(); }
+                    finally { this.commandInProgress = false; }
+                }
+                result = result with
+                {
+                    Revision = this.snapshot.Revision,
+                    CurrentSnapshot = result.Status == AgentInputQueueCommandStatus.Applied
+                        ? this.snapshot
+                        : result.CurrentSnapshot,
                 };
-                this.commandLog[commandId] = (payload, conflict);
-                return conflict;
+                this.commandLog[commandId] = (payload, result);
             }
-
-            try
-            {
-                this.commandInProgress = true;
-                result = apply();
-            }
-            finally
-            {
-                this.commandInProgress = false;
-            }
-            this.commandLog[commandId] = (payload, result);
         }
-        if (result.Status == AgentInputQueueCommandStatus.Applied)
+        finally
         {
             this.RaiseChanged();
         }
@@ -724,10 +764,6 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
     private void RefreshSnapshotLocked()
     {
         this.snapshot = this.BuildSnapshotLocked();
-        foreach (var q in this.queues)
-        {
-            q.RaiseChanged();
-        }
     }
 
     private AgentInputQueuesSnapshot BuildSnapshot()
@@ -771,38 +807,92 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
 
     private void RaiseChanged()
     {
-        var handler = this.Changed;
-        if (handler is null)
+        lock (this.stateLock)
         {
-            return;
+            if (this.disposed || this.commandInProgress || this.notificationScheduled
+                || this.snapshot.Revision <= this.lastNotifiedRevision)
+            {
+                return;
+            }
+            this.notificationScheduled = true;
         }
         if (TaskScheduler.Current == this.foregroundScheduler)
         {
-            handler.Invoke(this, EventArgs.Empty);
+            this.DrainNotifications();
             return;
         }
 
         _ = Task.Factory.StartNew(
-            () => this.Changed?.Invoke(this, EventArgs.Empty),
+            this.DrainNotifications,
             CancellationToken.None,
             TaskCreationOptions.DenyChildAttach,
             this.foregroundScheduler);
     }
 
-    private void OnManagerQueueStateChanged(object? sender, AgentInputQueueManager.QueueStateChangedEventArgs e)
+    private void DrainNotifications()
     {
-        if (this.commandInProgress || this.disposed)
+        var finished = false;
+        try
         {
-            return;
-        }
+            while (true)
+            {
+                AgentInputQueuesSnapshot published;
+                LocalAgentInputQueue[] publishedQueues;
+                lock (this.stateLock)
+                {
+                    if (this.disposed || this.snapshot.Revision <= this.lastNotifiedRevision)
+                    {
+                        this.notificationScheduled = false;
+                        finished = true;
+                        return;
+                    }
+                    published = this.snapshot;
+                    publishedQueues = this.queues.ToArray();
+                    this.lastNotifiedRevision = published.Revision;
+                }
 
-        // The change may have originated outside our command surface (e.g. the owner's Copilot
-        // dequeue path). Re-snapshot so external consumers observe a fresh aggregate.
+                // Snapshot capture and the idempotency log are complete before observers run.
+                // Reentrant mutations are drained afterward, never recursively published.
+                this.Changed?.Invoke(this, new AgentInputQueuesChangedEventArgs(published));
+                foreach (var queue in publishedQueues)
+                {
+                    queue.RaiseChanged();
+                }
+            }
+        }
+        finally
+        {
+            if (!finished)
+            {
+                lock (this.stateLock)
+                {
+                    this.notificationScheduled = false;
+                }
+            }
+        }
+    }
+
+    private void OnManagerMutationCompleted(object? sender, EventArgs e)
+    {
         lock (this.stateLock)
         {
+            if (this.disposed || this.commandInProgress)
+                return;
             this.RefreshSnapshotLocked();
         }
         this.RaiseChanged();
+    }
+
+    private void OnManagerQueueStateChanged(object? sender, AgentInputQueueManager.QueueStateChangedEventArgs e)
+    {
+        lock (this.stateLock)
+        {
+            if (this.commandInProgress || this.disposed)
+            {
+                return;
+            }
+            this.RefreshSnapshotLocked();
+        }
     }
 
     private void OnManagerQueuePublished(object? sender, AgentInputQueueManager.QueuePublishedEventArgs e)
@@ -831,8 +921,6 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
             this.EnsureQueueWrappedLocked(e.Queue, name, isDefault: false, isImmediate: false);
             this.RefreshSnapshotLocked();
         }
-
-        this.RaiseChanged();
     }
 
     private void OnManagerQueueUnregistered(object? sender, AgentInputQueueManager.QueueRegistrationChangedEventArgs e)
@@ -854,8 +942,6 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
             this.queues.Remove(queue);
             this.RefreshSnapshotLocked();
         }
-
-        this.RaiseChanged();
     }
 
     private sealed class LocalAgentInputQueue : IAgentInputQueue
@@ -937,6 +1023,7 @@ internal sealed class LocalAgentInputQueuesAdapter : IAgentInputQueues, IDisposa
                 {
                     ItemId = item.ItemId,
                     Messages = CloneMessages(item.Messages),
+                    DeliveryState = item.DeliveryState,
                 });
             }
 

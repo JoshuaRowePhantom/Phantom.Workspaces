@@ -16,6 +16,37 @@ namespace Phantom.Workspaces.Transport.Tests;
 
 public class HttpTransportTests
 {
+    [Theory]
+    [InlineData("not-found", false)]
+    [InlineData("unauthorized", false)]
+    [InlineData("listener-error", false)]
+    [InlineData("not-found", true)]
+    [InlineData("no-listener", true)]
+    public async Task DiscoveryRejection_HttpPreservesExactChannelCorrelationAndCode(string code, bool diagnostics)
+    {
+        using var socket = new TestWebSocket();
+        await using var transport = new HttpTransport(socket, TimeSpan.FromHours(1));
+        var correlation = Guid.NewGuid();
+        await using var rejected = await transport.ConnectToMessageChannelAsync(JsonSerializer.SerializeToElement(
+            new Dictionary<string, object?> { [ChannelOpenRejectedException.CorrelationProperty] = correlation }));
+        var opened = await socket.ReadSentFrameAsync();
+        await using var other = await transport.ConnectToMessageChannelAsync(Json("{}"));
+        await socket.ReadSentFrameAsync();
+        var details = diagnostics
+            ? TransportErrorDetails.FromException(new UnauthorizedAccessException("Synthetic genuine route rejection.")) : null;
+        await socket.ReceiveTextAsync(new TransportFrame
+        {
+            Type = TransportFrame.Types.ChannelOpenError, ChannelId = opened.ChannelId,
+            ErrorCode = code, Message = "Synthetic precise open rejection.", ErrorDetails = details,
+        });
+        var failure = await Assert.ThrowsAsync<ChannelOpenRejectedException>(() => rejected.Reader.Completion);
+        Assert.Equal(correlation, failure.CorrelationId);
+        Assert.Equal(opened.ChannelId, failure.ChannelId);
+        Assert.Equal(code, failure.ErrorCode);
+        Assert.Equal(details, failure.RemoteError);
+        Assert.False(other.Reader.Completion.IsCompleted);
+    }
+
     [Fact]
     public async Task HttpTransport_ChannelMessage_DeliveredToReader()
     {
@@ -108,6 +139,85 @@ public class HttpTransportTests
     }
 
     [Fact]
+    public async Task HttpTransport_PhysicalRetirementJoinsAdmittedOrdinaryCloseBeforeClosingSocket()
+    {
+        using var socket = new TestWebSocket();
+        var transport = new HttpTransport(socket, TimeSpan.FromHours(1));
+        var channel = await transport.ConnectToMessageChannelAsync(Json("{}"));
+        await socket.ReadSentFrameAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        socket.BeforeSendAsync = async frame =>
+        {
+            if (frame.Type != TransportFrame.Types.ChannelClose) return;
+            entered.TrySetResult();
+            await release.Task;
+        };
+        var channelRetirement = channel.DisposeAsync().AsTask();
+        Task? transportRetirement = null;
+        try
+        {
+            await entered.Task.WaitAsync(TestTimeout);
+            transportRetirement = transport.DisposeAsync().AsTask();
+            Assert.False(channelRetirement.IsCompleted);
+            Assert.False(transportRetirement.IsCompleted);
+            Assert.Equal(WebSocketState.Open, socket.State);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await channelRetirement;
+            if (transportRetirement is not null) await transportRetirement;
+            else await transport.DisposeAsync();
+        }
+        Assert.Equal(TransportFrame.Types.ChannelClose, (await socket.ReadSentFrameAsync()).Type);
+        Assert.Equal(TransportFrame.Types.TransportClose, (await socket.ReadSentFrameAsync()).Type);
+    }
+
+    [Fact]
+    public async Task HttpTransport_PhysicalCloseOwnsLaterOrdinaryRetirementWithoutSendingAfterCloseOutput()
+    {
+        using var socket = new TestWebSocket();
+        var transport = new HttpTransport(socket, TimeSpan.FromHours(1));
+        var channel = await transport.ConnectToMessageChannelAsync(Json("{}"));
+        await socket.ReadSentFrameAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ordinaryCloses = 0;
+        socket.BeforeSendAsync = frame =>
+        {
+            if (frame.Type == TransportFrame.Types.ChannelClose)
+            {
+                Interlocked.Increment(ref ordinaryCloses);
+                if (socket.State == WebSocketState.CloseSent)
+                    throw new WebSocketException("Synthetic actual close-output boundary rejects data writes.");
+            }
+            return Task.CompletedTask;
+        };
+        socket.BeforeCloseOutputCompletionAsync = async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+        };
+        var transportRetirement = transport.DisposeAsync().AsTask();
+        try
+        {
+            await entered.Task.WaitAsync(TestTimeout);
+            Assert.Equal(WebSocketState.CloseSent, socket.State);
+            await channel.DisposeAsync();
+            Assert.Equal(0, ordinaryCloses);
+            Assert.False(transportRetirement.IsCompleted);
+            Assert.False(channel.Reader.Completion.IsFaulted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await transportRetirement;
+        }
+        Assert.Equal(TransportFrame.Types.TransportClose, (await socket.ReadSentFrameAsync()).Type);
+    }
+
+    [Fact]
     public async Task HttpTransport_Dispose_DrainsAllBufferedInboundFramesBeforeFaulting()
     {
         // Regression for #1183: DisposeAsync must dispatch every frame that was
@@ -146,6 +256,28 @@ public class HttpTransportTests
         await Assert.ThrowsAsync<ObjectDisposedException>(async () => await channel.Reader.Completion.WaitAsync(TestTimeout));
     }
 
+    [Theory]
+    [InlineData(WebSocketState.Aborted)]
+    [InlineData(WebSocketState.Closed)]
+    [InlineData(WebSocketState.Open)]
+    [InlineData(WebSocketState.CloseSent)]
+    public async Task HttpTransport_DisposedReceiveIsInterruptionOnlyForPhysicallyEndedSocket(WebSocketState state)
+    {
+        using var socket = new TestWebSocket();
+        await using var transport = new HttpTransport(socket, TimeSpan.FromHours(1));
+        await using var channel = await transport.ConnectToMessageChannelAsync(Json("{}"));
+        await socket.ReadSentFrameAsync();
+        var failure = new ObjectDisposedException("Synthetic socket receive.");
+        await socket.FailReceiveAsync(failure, state);
+        var error = await Record.ExceptionAsync(() => channel.Reader.Completion.WaitAsync(TestTimeout));
+        if (state is WebSocketState.Aborted or WebSocketState.Closed)
+            Assert.Same(failure, Assert.IsType<TransportReceiveInterruptedException>(error).InnerException);
+        else Assert.Same(failure, error);
+        var ended = Assert.IsAssignableFrom<Task<Exception?>>(
+            Assert.IsAssignableFrom<IChannelRecoveryControlClient>(channel).CarrierEnded);
+        Assert.Same(error, await ended);
+    }
+
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(5);
 
     private static CancellationToken TestCancellationToken()
@@ -161,6 +293,8 @@ public class HttpTransportTests
         private readonly Channel<ReceiveMessage> received = Channel.CreateUnbounded<ReceiveMessage>();
         private readonly Channel<SentMessage> sent = Channel.CreateUnbounded<SentMessage>();
         private WebSocketState state = WebSocketState.Open;
+        internal Func<TransportFrame, Task>? BeforeSendAsync { get; set; }
+        internal Func<Task>? BeforeCloseOutputCompletionAsync { get; set; }
 
         public override WebSocketCloseStatus? CloseStatus => null;
 
@@ -174,6 +308,12 @@ public class HttpTransportTests
         {
             var bytes = JsonSerializer.SerializeToUtf8Bytes(frame);
             await this.received.Writer.WriteAsync(new ReceiveMessage(bytes, WebSocketMessageType.Text));
+        }
+
+        internal async Task FailReceiveAsync(Exception error, WebSocketState state)
+        {
+            this.state = state;
+            await this.received.Writer.WriteAsync(new ReceiveMessage([], WebSocketMessageType.Binary, error));
         }
 
         public async Task<TransportFrame> ReadSentFrameAsync()
@@ -202,10 +342,10 @@ public class HttpTransportTests
             return Task.CompletedTask;
         }
 
-        public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        public override async Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
         {
             this.state = WebSocketState.CloseSent;
-            return Task.CompletedTask;
+            if (this.BeforeCloseOutputCompletionAsync is { } beforeCompletion) await beforeCompletion();
         }
 
         public override void Dispose()
@@ -218,6 +358,7 @@ public class HttpTransportTests
         public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
         {
             var message = await this.received.Reader.ReadAsync(cancellationToken);
+            if (message.Failure is { } failure) throw failure;
             message.Payload.CopyTo(buffer.AsSpan());
             return new WebSocketReceiveResult(message.Payload.Length, message.MessageType, true);
         }
@@ -225,10 +366,12 @@ public class HttpTransportTests
         public override async Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
         {
             var payload = buffer.AsSpan().ToArray();
+            if (this.BeforeSendAsync is { } beforeSend)
+                await beforeSend(JsonSerializer.Deserialize<TransportFrame>(payload)!);
             await this.sent.Writer.WriteAsync(new SentMessage(payload, messageType), cancellationToken);
         }
 
-        private sealed record ReceiveMessage(byte[] Payload, WebSocketMessageType MessageType);
+        private sealed record ReceiveMessage(byte[] Payload, WebSocketMessageType MessageType, Exception? Failure = null);
 
         private sealed record SentMessage(byte[] Payload, WebSocketMessageType MessageType);
     }
@@ -776,4 +919,3 @@ public class HttpClientTransportFactoryTests
         }
     }
 }
-

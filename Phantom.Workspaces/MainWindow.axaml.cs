@@ -5,7 +5,8 @@ using Avalonia;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Phantom.Workspaces.Services;
-using Phantom.Workspaces.Services.Secrets;
+using Phantom.Workspaces.Services.Access;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Templates;
 using Phantom.Workspaces.ViewModels;
 using Phantom.Workspaces.ViewModels.Configuration;
@@ -14,6 +15,88 @@ namespace Phantom.Workspaces;
 
 public partial class MainWindow : Window
 {
+    private AccessHostServices? accessHost;
+    private readonly System.Collections.Generic.List<Task> accessAdministrationDisposals = [];
+    private bool accessAdministrationShuttingDown;
+    private AuthorizationRequestsPopupViewModel? authorizationRequests;
+    private AccessPresentationOwnerIdentifier? authorizationPresentationOwner;
+    private bool authorizationShellOpened;
+    internal Task AccessAdministrationReady { get; private set; } = Task.CompletedTask;
+    internal Func<AccessHostServices, AccessAdministrationWindow> AccessAdministrationWindowFactory { get; init; } =
+        host => new AccessAdministrationWindow(host);
+
+    public void AttachAccessHost(
+        AccessHostServices host,
+        AuthorizationRequestsPopupViewModel popup,
+        AccessPresentationOwnerIdentifier? presentationOwner = null)
+    {
+        if (!ReferenceEquals(host.AuthorizationRows, popup.Rows))
+        {
+            throw new ArgumentException("The popup must use the process authorization rows.", nameof(popup));
+        }
+        this.accessHost = host;
+        this.authorizationPresentationOwner = presentationOwner ?? host.PresentationOwner;
+        host.EnterRuntime();
+        this.AttachAuthorizationRequests(popup);
+    }
+
+    public void AttachAuthorizationRequests(AuthorizationRequestsPopupViewModel popup)
+    {
+        this.DetachAuthorizationPresentation();
+        this.authorizationRequests = popup;
+        popup.Rows.NewActionablePrompt += this.OnNewAuthorizationPrompt;
+        this.AuthorizationRequestsHost.DataContext = popup;
+        this.AuthorizationRequestsHost.IsVisible = true;
+        if (this.IsVisible) { this.StartAuthorizationPresentation(); }
+    }
+
+    private void StartAuthorizationPresentation()
+    {
+        if (this.accessAdministrationShuttingDown || this.authorizationRequests is not { } popup ||
+            !this.IsVisible || !this.authorizationShellOpened) { return; }
+        popup.Rows.NotifyPresentationOwnerAvailabilityChanged();
+        popup.Rows.SetPresentationMode(AuthorizationRowsPresentationMode.Runtime);
+    }
+
+    private void OnNewAuthorizationPrompt(object? sender, AuthorizationPromptEventArgs arguments)
+    {
+        if (arguments.Presentation is not null || this.accessAdministrationShuttingDown || !this.IsVisible || !this.authorizationShellOpened ||
+            arguments.PresentationOwner is { } owner && owner != this.authorizationPresentationOwner) { return; }
+        if (this.accessHost is not null)
+        {
+            arguments.Presentation = this.BeginOpenAccessAdministration(CredentialAccessPage.Requests, activate: false);
+        }
+        else if (this.authorizationRequests is { } popup)
+        {
+            popup.ShowRequests();
+            arguments.Presentation = Task.FromResult(true);
+        }
+    }
+
+    private void DetachAuthorizationPresentation()
+    {
+        if (this.authorizationRequests is { } popup)
+        {
+            popup.Rows.NewActionablePrompt -= this.OnNewAuthorizationPrompt;
+            // A hidden or closed shell must not hold any undelivered prompt.
+            popup.Rows.NotifyPresentationOwnerAvailabilityChanged();
+            popup.Rows.PresentFreshPrompts();
+        }
+    }
+
+    private void OnAuthorizationPopupKeyDown(object? sender, KeyEventArgs arguments)
+    {
+        if (arguments.Key != Key.Escape) { return; }
+        (this.AuthorizationRequestsHost.DataContext as AuthorizationRequestsPopupViewModel)?.Dismiss();
+        this.CredentialAccessKey.Focus();
+        arguments.Handled = true;
+    }
+
+    private void OnAuthorizationPopupClosed(object? sender, EventArgs arguments)
+    {
+        (this.AuthorizationRequestsHost.DataContext as AuthorizationRequestsPopupViewModel)?.NotifyLightDismissed();
+    }
+
     private bool ctrlIsDown;
     private bool navStackIntentSeenWhileCtrlDown;
 
@@ -28,7 +111,30 @@ public partial class MainWindow : Window
         InitializeComponent();
         AddDockDataTemplates();
         this.DataContext = viewModel;
-        viewModel.OpenCredentialManagerRequested += this.OnOpenCredentialManagerRequested;
+        viewModel.OpenAccessAdministrationRequested += this.OnOpenAccessAdministrationRequested;
+        this.Opened += (_, _) =>
+        {
+            if (this.authorizationShellOpened) { return; }
+            this.authorizationShellOpened = true;
+            this.StartAuthorizationPresentation();
+        };
+        this.PropertyChanged += (_, arguments) =>
+        {
+            if (arguments.Property != IsVisibleProperty) { return; }
+            if (this.IsVisible) { this.StartAuthorizationPresentation(); }
+            else if (this.authorizationRequests is { } popup)
+            {
+                popup.Rows.NotifyPresentationOwnerAvailabilityChanged();
+                popup.Rows.PresentFreshPrompts();
+            }
+        };
+        this.Closed += (_, _) =>
+        {
+            viewModel.OpenAccessAdministrationRequested -= this.OnOpenAccessAdministrationRequested;
+            this.accessAdministrationShuttingDown = true;
+            this.DetachAuthorizationPresentation();
+            this.LastAccessAdministrationWindow?.Close();
+        };
         this.AddHandler(InputElement.KeyDownEvent, this.OnPreviewKeyDown, RoutingStrategies.Tunnel);
         this.AddHandler(InputElement.KeyUpEvent, this.OnPreviewKeyUp, RoutingStrategies.Tunnel);
         this.Deactivated += (_, _) =>
@@ -57,6 +163,15 @@ public partial class MainWindow : Window
 
     private void OnPreviewKeyDown(object? sender, KeyEventArgs e)
     {
+        if (e.Key == Key.Escape &&
+            this.AuthorizationRequestsHost.DataContext is AuthorizationRequestsPopupViewModel { IsOpen: true } authorizationPopup)
+        {
+            authorizationPopup.Dismiss();
+            this.CredentialAccessKey.Focus();
+            e.Handled = true;
+            return;
+        }
+
         if (this.DataContext is not MainWindowViewModel viewModel)
         {
             return;
@@ -221,42 +336,138 @@ public partial class MainWindow : Window
         scheduledTasksViewModel.Dispose();
     }
 
-    private void OnOpenCredentialManagerClicked(
+    private void OnOpenAccessAdministrationClicked(
         object? sender,
         RoutedEventArgs e)
     {
-        if (this.DataContext is MainWindowViewModel viewModel)
+        if (this.accessHost is null && this.authorizationRequests is { } popup)
         {
-            viewModel.OpenCredentialManagerCommand.Execute(null);
-        }
-    }
-
-    private async void OnOpenCredentialManagerRequested()
-    {
-        await this.OpenCredentialManagerAsync();
-    }
-
-    /// <summary>The most recently opened credential-manager dialog window (test observation, #1267).</summary>
-    internal CredentialManagerDialogWindow? LastCredentialManagerDialog { get; private set; }
-
-    private async Task OpenCredentialManagerAsync()
-    {
-        if (this.DataContext is not MainWindowViewModel viewModel)
-        {
+            popup.ToggleOpen();
             return;
         }
+        if (this.DataContext is MainWindowViewModel viewModel)
+        {
+            viewModel.OpenAccessAdministrationCommand.Execute(null);
+        }
+    }
 
-        var services = viewModel.ApplicationServices;
-        var managerViewModel = new CredentialManagerDialogViewModel(
-            services.AllowedSecretsStore,
-            services.PlatformSecretStore,
-            services.CredentialPicker,
-            new SecretMemoryEnumerator(services.AllowedSecretsStore, services.PlatformSecretStore));
-        await managerViewModel.LoadAsync();
+    private void OnOpenAccessAdministrationRequested()
+    {
+        this.BeginOpenAccessAdministration(this.authorizationRequests?.ActionableCount > 0
+            ? CredentialAccessPage.Requests : CredentialAccessPage.SavedApprovals);
+    }
 
-        var window = new CredentialManagerDialogWindow(managerViewModel);
-        this.LastCredentialManagerDialog = window;
-        await window.ShowDialog(this);
+    private Task<bool> BeginOpenAccessAdministration(CredentialAccessPage page, bool activate = true)
+    {
+        var opening = this.OpenAccessAdministrationAsync(page, activate);
+        this.AccessAdministrationReady = Task.WhenAll(this.AccessAdministrationReady, opening);
+        return opening;
+    }
+
+    /// <summary>The most recently opened access-administration window.</summary>
+    internal AccessAdministrationWindow? LastAccessAdministrationWindow { get; private set; }
+
+    private async Task<bool> OpenAccessAdministrationAsync(CredentialAccessPage page, bool activate)
+    {
+        if (this.DataContext is not MainWindowViewModel || this.accessAdministrationShuttingDown)
+        {
+            return false;
+        }
+
+        if (this.accessHost is not { } host)
+        {
+            this.ReportAccessAdministrationFailure();
+            return false;
+        }
+        AccessAdministrationWindow? window = this.LastAccessAdministrationWindow;
+        var shown = window?.IsVisible == true;
+        try
+        {
+            if (window is null)
+            {
+                window = this.AccessAdministrationWindowFactory(host);
+                window.NavigateEntityAsync = reference => this.DataContext is MainWindowViewModel navigation
+                    ? navigation.OpenEntityByIdAsync(reference.Identifier.ToString("D")) : Task.CompletedTask;
+                this.LastAccessAdministrationWindow = window;
+                window.SelectPage(page);
+                var retainedWindow = window;
+                window.Closed += (_, _) => this.ReleaseAccessAdministration(retainedWindow);
+                window.KeyDown += (_, arguments) =>
+                {
+                    if (arguments.Key != Key.Escape) { return; }
+                    retainedWindow.Close();
+                    this.CredentialAccessKey.Focus();
+                    arguments.Handled = true;
+                };
+            }
+            else
+            {
+                if (!activate && page == CredentialAccessPage.Requests) { window.PresentRequestsWithoutActivation(); }
+                else { window.SelectPage(page); }
+            }
+            if (!window.IsVisible)
+            {
+                window.ShowActivated = activate;
+                window.Show(this);
+                shown = true;
+            }
+            else if (activate) { window.Activate(); }
+            await window.RefreshAsync();
+            return shown && !this.accessAdministrationShuttingDown;
+        }
+        catch (OperationCanceledException) when (window?.IsDisposed == true || this.accessAdministrationShuttingDown)
+        {
+            // Closing a successfully shown surface acknowledges presentation, even
+            // when its owned administration refresh is still being cancelled.
+            return shown && !this.accessAdministrationShuttingDown;
+        }
+        catch (Exception)
+        {
+            this.ReportAccessAdministrationFailure();
+            if (window is not null)
+            {
+                window.Close();
+                this.ReleaseAccessAdministration(window);
+            }
+        }
+        return false;
+    }
+
+    private void ReleaseAccessAdministration(AccessAdministrationWindow window)
+    {
+        if (!ReferenceEquals(this.LastAccessAdministrationWindow, window)) { return; }
+        this.LastAccessAdministrationWindow = null;
+        this.accessAdministrationDisposals.Add(this.DisposeAdministrationWindowAsync(window));
+    }
+
+    private async Task DisposeAdministrationWindowAsync(AccessAdministrationWindow window)
+    {
+        try { await window.DisposeAsync(); }
+        catch (Exception)
+        {
+            // Report only a fixed safe message, never backend/provider exception content.
+            this.ReportAccessAdministrationFailure();
+        }
+    }
+
+    private void ReportAccessAdministrationFailure()
+    {
+        if (this.DataContext is MainWindowViewModel viewModel)
+        {
+            viewModel.ReportAccessAdministrationFailure();
+        }
+    }
+
+    internal Task DisposeClosedAccessAdministrationAsync() =>
+        Task.WhenAll(this.accessAdministrationDisposals.ToArray());
+
+    internal async ValueTask DisposeAccessAdministrationAsync()
+    {
+        this.accessAdministrationShuttingDown = true;
+        this.DetachAuthorizationPresentation();
+        this.LastAccessAdministrationWindow?.Close();
+        await this.AccessAdministrationReady;
+        await this.DisposeClosedAccessAdministrationAsync();
     }
 
     private void OnPreviewKeyUp(object? sender, KeyEventArgs e)

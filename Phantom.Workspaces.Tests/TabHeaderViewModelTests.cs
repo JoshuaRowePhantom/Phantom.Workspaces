@@ -22,7 +22,7 @@ using Phantom.Workspaces.Testing.Gui;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class TabHeaderViewModelTests
+public sealed class TabHeaderViewModelTests : MainGuiTest
 {
     // ── FaviconTabHeaderItemViewModel ────────────────────────────────────────
 

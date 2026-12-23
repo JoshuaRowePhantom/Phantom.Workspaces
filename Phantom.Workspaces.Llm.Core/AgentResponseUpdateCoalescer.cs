@@ -16,54 +16,87 @@ internal static class AgentResponseUpdateCoalescer
         ArgumentNullException.ThrowIfNull(updates);
         ArgumentNullException.ThrowIfNull(timeProvider);
 
-        if (updates.Length == 0)
+        var accumulator = new Accumulator(timeProvider);
+        foreach (var update in updates)
+            accumulator.Append(update);
+        return accumulator.Items.Count == 0 ? [] : accumulator.Items.ToArray();
+    }
+
+    internal sealed class Accumulator(TimeProvider timeProvider,
+        Func<AgentChatHistoryItem, AgentChatHistoryItem>? decorate = null, Action? viewMaterialized = null)
+    {
+        private readonly List<AgentChatHistoryItem> items = [];
+        private MessageAccumulator? current;
+        private int currentIndex;
+        private long nextMessage;
+        private MessageOccurrence? reservedMessage;
+        internal IReadOnlyList<AgentChatHistoryItem> Items => this.items;
+        internal int StableCount => this.items.Count - (this.current is null ? 0 : 1);
+        internal long AcceptedUpdates { get; private set; }
+        internal long ContentVisits { get; private set; }
+        internal long FullViewMaterializations { get; private set; }
+
+        internal void CloseSegment() => this.current = null;
+        internal MessageOccurrence ReserveNextMessage()
+            => this.reservedMessage ??= new(++this.nextMessage);
+        internal void ReserveNextMessage(MessageOccurrence occurrence)
         {
-            return [];
+            this.nextMessage = Math.Max(this.nextMessage, occurrence.Value);
+            this.reservedMessage = occurrence;
+        }
+        internal void RetireReservedMessage() => this.reservedMessage = null;
+
+        internal RunningMessageDelta AppendItem(AgentChatHistoryItem item)
+        {
+            this.CloseSegment();
+            var message = this.TakeMessage();
+            var index = this.items.Count;
+            this.items.Add(item);
+            return new(message, RunningMessageChangeKind.Append, index, -1, item,
+                item.Contents.Select((content, position) => new RunningContentDelta(new(position + 1),
+                    RunningContentChangeKind.Append, position, content)).ToArray());
         }
 
-        var result = new List<AgentChatHistoryItem>();
-        MessageAccumulator? current = null;
-
-        foreach (var update in updates)
+        internal RunningMessageDelta? Append(AgentResponseUpdate update)
         {
+            this.AcceptedUpdates++;
             var contents = update.Contents;
             if (contents is null || contents.Count == 0)
             {
-                // Terminal / metadata-only update (e.g. FinishReason = Stop).
-                if (update.FinishReason is not null && current is not null)
-                {
-                    result.Add(current.Build(timeProvider));
-                    current = null;
-                }
-
-                continue;
+                if (update.FinishReason is not null) this.CloseSegment();
+                return null;
             }
 
-            if (current is null || !current.CanAccept(update))
+            var append = this.current is null || !this.current.CanAccept(update);
+            if (append)
             {
-                if (current is not null)
-                {
-                    result.Add(current.Build(timeProvider));
-                }
-
-                current = new MessageAccumulator(update);
+                this.current = new MessageAccumulator(update, timeProvider, () =>
+                    {
+                        this.FullViewMaterializations++;
+                        viewMaterialized?.Invoke();
+                    },
+                    this.TakeMessage());
+                this.currentIndex = this.items.Count;
+                this.items.Add(this.current.Build());
             }
-
-            current.Append(contents);
-
-            if (update.FinishReason is not null)
-            {
-                result.Add(current.Build(timeProvider));
-                current = null;
-            }
+            this.ContentVisits += contents.Count;
+            var changedContents = this.current!.Append(contents);
+            var item = this.current.Build();
+            if (decorate is not null) item = decorate(item);
+            this.items[this.currentIndex] = item;
+            var change = new RunningMessageDelta(this.current.Message,
+                append ? RunningMessageChangeKind.Append : RunningMessageChangeKind.Replace,
+                this.currentIndex, -1, item, changedContents);
+            if (update.FinishReason is not null) this.CloseSegment();
+            return change;
         }
 
-        if (current is not null)
+        private MessageOccurrence TakeMessage()
         {
-            result.Add(current.Build(timeProvider));
+            var message = this.reservedMessage ?? new(++this.nextMessage);
+            this.reservedMessage = null;
+            return message;
         }
-
-        return result.ToArray();
     }
 
     private sealed class MessageAccumulator
@@ -72,16 +105,24 @@ internal static class AgentResponseUpdateCoalescer
         private readonly string? authorName;
         private readonly string? agentId;
         private readonly string? messageId;
-        private readonly DateTimeOffset? earliestCreatedAt;
-        private readonly List<AIContent> contents = new();
+        private readonly DateTimeOffset timestamp;
+        private readonly Action materialized;
+        private AgentChatContentSnapshot contents = AgentChatContentSnapshot.Empty;
+        private long nextContent;
+        private ContentOccurrence tailOccurrence;
 
-        public MessageAccumulator(AgentResponseUpdate first)
+        internal MessageOccurrence Message { get; }
+
+        public MessageAccumulator(AgentResponseUpdate first, TimeProvider timeProvider, Action materialized,
+            MessageOccurrence message)
         {
             this.role = first.Role ?? ChatRole.Assistant;
             this.authorName = first.AuthorName;
             this.agentId = first.AgentId;
             this.messageId = first.MessageId;
-            this.earliestCreatedAt = first.CreatedAt;
+            this.timestamp = first.CreatedAt ?? timeProvider.GetUtcNow();
+            this.materialized = materialized;
+            this.Message = message;
         }
 
         // Two updates belong to the same message iff their Role, AuthorName, AgentId, and
@@ -112,32 +153,38 @@ internal static class AgentResponseUpdateCoalescer
             return true;
         }
 
-        public void Append(IList<AIContent> incoming)
+        public IReadOnlyList<RunningContentDelta> Append(IList<AIContent> incoming)
         {
+            var changes = new List<RunningContentDelta>(incoming.Count);
             foreach (var item in incoming)
             {
                 // Fold consecutive TextContent so History items stay compact.
                 if (item is TextContent text
                     && this.contents.Count > 0
-                    && this.contents[^1] is TextContent tail)
+                    && this.contents.Tail is TextContent tail)
                 {
-                    this.contents[^1] = new TextContent(tail.Text + text.Text)
+                    this.contents = this.contents.ReplaceTail(new TextContent(tail.Text + text.Text)
                     {
                         AdditionalProperties = tail.AdditionalProperties,
-                    };
+                    });
+                    changes.Add(new(this.tailOccurrence, RunningContentChangeKind.Replace,
+                        this.contents.Count - 1, this.contents.Tail));
                     continue;
                 }
 
-                this.contents.Add(item);
+                this.contents = this.contents.Append(item, this.materialized);
+                this.tailOccurrence = new(++this.nextContent);
+                changes.Add(new(this.tailOccurrence, RunningContentChangeKind.Append, this.contents.Count - 1, item));
             }
+            return changes;
         }
 
-        public AgentChatHistoryItem Build(TimeProvider timeProvider)
+        public AgentChatHistoryItem Build()
             => new()
             {
                 Role = this.role,
-                Contents = this.contents.ToArray(),
-                Timestamp = this.earliestCreatedAt ?? timeProvider.GetUtcNow(),
+                Contents = this.contents,
+                Timestamp = this.timestamp,
             };
     }
 }

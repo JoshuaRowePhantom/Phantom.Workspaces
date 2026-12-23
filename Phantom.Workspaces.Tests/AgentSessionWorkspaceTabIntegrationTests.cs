@@ -17,7 +17,7 @@ using Phantom.Workspaces.ViewModels;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class AgentSessionWorkspaceTabIntegrationTests
+public sealed class AgentSessionWorkspaceTabIntegrationTests : MainGuiTest
 {
     [AvaloniaFact(Timeout = 30_000)]
     public async Task OnAgentPropertyChanged_DuringDisposal_DoesNotThrowOnConcurrentHistory()

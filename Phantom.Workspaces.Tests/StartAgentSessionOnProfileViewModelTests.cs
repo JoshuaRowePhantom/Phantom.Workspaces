@@ -29,13 +29,12 @@ namespace Phantom.Workspaces.Tests;
 /// duplicate from persistence instead of returning the live in-memory instance. This is a
 /// prerequisite for #1306.
 /// </summary>
-public sealed class StartAgentSessionOnProfileViewModelTests
+public sealed class StartAgentSessionOnProfileViewModelTests : MainGuiTest
 {
     [AvaloniaFact(Timeout = 30_000)]
     public async Task StartAgentSessionOnProfileViewModel_ProductionSession_ReceivesExplicitLogger()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "profile-session-logging-tests",
-            Guid.NewGuid().ToString("N"));
+        var directory = MainTestStorage.Path("profile-session-logging-tests");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -68,7 +67,7 @@ public sealed class StartAgentSessionOnProfileViewModelTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
         }
     }
 
@@ -205,7 +204,8 @@ public sealed class StartAgentSessionOnProfileViewModelTests
     {
         var applicationServices = processLoggerFactory is null ? null : new ApplicationServices(
             MainWindowIntegrationTests.CreateTestRunningAgentChatTable(),
-            new AgentPersistenceStoreCache(), processLoggerFactory);
+            new AgentPersistenceStoreCache(), processLoggerFactory,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         var viewModel = MainWindowIntegrationTests.CreateTestMainWindowViewModel(
             applicationServices: applicationServices);
         await viewModel.InitializeAsync();

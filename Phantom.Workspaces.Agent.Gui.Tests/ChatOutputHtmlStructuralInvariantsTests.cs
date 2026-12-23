@@ -22,11 +22,16 @@ namespace Phantom.Workspaces.Agent.Gui.Tests;
 /// </summary>
 public sealed class ChatOutputHtmlStructuralInvariantsTests
 {
-    private sealed record Operation(string Kind, string Path, ChatOutputUpdateLocation Location, string Content);
+    private sealed record Operation(string Kind, string Path, ChatOutputUpdateLocation Location, string Content,
+        ChatOutputToolContentPatch? ToolPatch = null, ChatOutputContentMove? Move = null);
 
     private sealed class RecordingSink : IChatOutputHtmlSink
     {
         public List<Operation> Operations { get; } = [];
+        public void PatchToolContent(ChatOutputToolContentPatch patch)
+            => this.Operations.Add(new("patch", patch.Path, ChatOutputUpdateLocation.Replace, patch.BodyHtml, patch));
+        public void MoveContent(ChatOutputContentMove move)
+            => this.Operations.Add(new("move", move.Path, ChatOutputUpdateLocation.Append, "", Move: move));
 
         public void UpdateContent(string path, ChatOutputUpdateLocation location, string content)
             => this.Operations.Add(new Operation("update", path, location, content));
@@ -64,10 +69,10 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         item.Items.Add(ToolResultMessage("c1"));
         item.Items.Add(ToolResultMessage("c2"));
         var root = MiniDom.CreateShellRoot();
-        ReplayOperations(root, sink);
+        await ReplayOperationsAsync(root, sink, model);
         sink.Operations.Clear();
         item.Items[1] = TextMessage(ChatRole.Assistant, "parent reply") with { AssistantRunId = item.AssistantRunId };
-        ReplayOperations(root, sink);
+        await ReplayOperationsAsync(root, sink, model);
         var runId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
         var ids = root.AllIds().ToList();
         Assert.True(ids.IndexOf(runId + "-group-0") < ids.IndexOf(runId + "-msg-1"));
@@ -82,7 +87,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         Assert.True(ids.IndexOf(runId + "-msg-3") < ids.IndexOf(runId + "-msg-4"));
         sink.Operations.Clear();
         item.Items[1] = TextMessage(ChatRole.Assistant, " ") with { AssistantRunId = item.AssistantRunId };
-        ReplayOperations(root, sink);
+        await ReplayOperationsAsync(root, sink, model);
         Assert.Null(root.FindById(runId + "-msg-1"));
         Assert.Null(root.FindById(runId + "-group-2"));
         Assert.NotNull(root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-2", 0)));
@@ -105,27 +110,33 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         item.Items.Add(ToolCallMessage("write", "c2") with { AssistantRunId = item.AssistantRunId });
         item.Items.Add(ToolResultMessage("c2") with { AssistantRunId = item.AssistantRunId });
         var root = MiniDom.CreateShellRoot();
-        ReplayOperations(root, sink);
+        await ReplayOperationsAsync(root, sink, model);
         var runId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
         var firstResultId = ChatOutputHtmlRenderer.ContentId(runId + "-msg-0", 0) + "-result";
         var secondResultId = ChatOutputHtmlRenderer.ContentId(runId + "-msg-3", 0) + "-result";
+        var firstCall = root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-0", 0) + "-call");
+        var secondCall = root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-3", 0) + "-call");
+        Assert.NotNull(firstCall);
+        Assert.NotNull(secondCall);
         Assert.NotNull(root.FindById(runId + "-msg-2"));
         sink.Operations.Clear();
         item.Items.RemoveAt(1);
-        ReplayOperations(root, sink);
+        await ReplayOperationsAsync(root, sink, model);
         Assert.Null(root.FindById(runId + "-msg-2"));
         Assert.NotNull(root.FindById(firstResultId));
         Assert.NotNull(root.FindById(secondResultId));
+        Assert.Same(firstCall, root.FindById(firstCall.Id!));
+        Assert.Same(secondCall, root.FindById(secondCall.Id!));
         Assert.Null(root.FindById(runId + "-group-3"));
         sink.Operations.Clear();
         item.Items.RemoveAt(3);
-        ReplayOperations(root, sink);
+        await ReplayOperationsAsync(root, sink, model);
         Assert.Null(root.FindById(runId + "-msg-2"));
         Assert.NotNull(root.FindById(firstResultId));
         Assert.Null(root.FindById(secondResultId));
         sink.Operations.Clear();
         item.Items.RemoveAt(0);
-        ReplayOperations(root, sink);
+        await ReplayOperationsAsync(root, sink, model);
         Assert.NotNull(root.FindById(runId + "-msg-2"));
         Assert.Null(root.FindById(firstResultId));
         var ids = root.AllIds().ToList();
@@ -147,7 +158,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
             running.Add(item);
         }
         var root = MiniDom.CreateShellRoot();
-        ReplayOperations(root, sink);
+        await ReplayOperationsAsync(root, sink, model);
         var before = root.AllIds().ToList();
         foreach (var index in new[] { 1, 0, 2 })
         {
@@ -156,19 +167,20 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
             var contentId = ChatOutputHtmlRenderer.ContentId(ChatOutputHtmlRenderer.RunningMessageId(runId, 0), 0);
             root.RemoveById(contentId);
             model.NotifyInsertionFailed(contentId);
-            ReplayOperations(root, sink);
+            await ReplayOperationsAsync(root, sink, model);
             Assert.Equal(before, root.AllIds().ToList());
             Assert.DoesNotContain(sink.Operations, operation =>
                 operation.Kind == "remove" && operation.Path != runId);
             sink.Operations.Clear();
             running[index].Items[0] = TextMessage(ChatRole.Assistant, "repaired streaming");
-            ReplayOperations(root, sink);
+            await ReplayOperationsAsync(root, sink, model);
             Assert.Equal(before, root.AllIds().ToList());
         }
     }
 
-    private static void ReplayOperations(MiniDom root, RecordingSink sink)
+    private static async Task ReplayOperationsAsync(MiniDom root, RecordingSink sink, ChatOutputHtmlModel model)
     {
+        await model.DrainHistoryAsync();
         foreach (var operation in sink.Operations)
         {
             if (operation.Kind == "remove")
@@ -181,6 +193,13 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
                 Assert.True(target is not null, $"Missing DOM owner '{operation.Path}'.");
                 target!.Apply(operation.Location, MiniDom.ParseFragment(operation.Content));
             }
+            else if (operation.ToolPatch is { } patch)
+            {
+                var target = root.FindById(patch.Path);
+                Assert.NotNull(target);
+                target.ApplyDetailsPatch(patch);
+            }
+            else if (operation.Move is { } move) root.ApplyMove(move);
             var ids = root.AllIds().ToList();
             Assert.Equal(ids.Count, ids.Distinct().Count());
         }
@@ -202,16 +221,19 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         history.Add(ToolCallMessage("read", "c1") with { AssistantRunId = "run" });
         history.Add(ToolResultMessage("c1") with { AssistantRunId = "run" });
         history.Add(TextMessage(ChatRole.Assistant, "working") with { AssistantRunId = "run" });
+        await model.DrainHistoryAsync();
         Assert.DoesNotContain(sink.Operations, op => op.Path == ChatOutputHtmlRenderer.HistoryContainerId &&
             op.Content.Contains("id=\"tool-group-0\"", StringComparison.Ordinal));
 
         runningItem.Items.Clear();
         history.Add(ToolCallMessage("write", "c2") with { AssistantRunId = "run" });
         history.Add(ToolResultMessage("c2") with { AssistantRunId = "run" });
+        await model.DrainHistoryAsync();
         Assert.DoesNotContain(sink.Operations, op =>
             op.Path == ChatOutputHtmlRenderer.HistoryContainerId &&
             op.Content.Contains("id=\"tool-group-0\"", StringComparison.Ordinal));
         running.Remove(runningItem);
+        await model.DrainHistoryAsync();
 
         var groupId = ChatOutputHtmlRenderer.ToolGroupId(0);
         Assert.Contains(sink.Operations, op => op.Content.Contains($"id=\"{groupId}-details\"", StringComparison.Ordinal));
@@ -239,6 +261,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         using var live = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => true, liveSink);
         await live.HistoryLoaded;
         foreach (var item in items) history.Add(item);
+        await live.DrainHistoryAsync();
 
         var reloadSink = new RecordingSink();
         using var reload = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(items),
@@ -273,6 +296,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         using var live = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => true, liveSink);
         await live.HistoryLoaded;
         foreach (var item in items) history.Add(item);
+        await live.DrainHistoryAsync();
 
         var reloadSink = new RecordingSink();
         using var reload = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(items),
@@ -322,6 +346,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         using var live = new ChatOutputHtmlModel(liveHistory, new ObservableCollection<AgentChatRunningItem>(), () => true, liveSink);
         await live.HistoryLoaded;
         foreach (var item in items) liveHistory.Add(item);
+        await live.DrainHistoryAsync();
         var reloadSink = new RecordingSink();
         using var reload = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(items),
             new ObservableCollection<AgentChatRunningItem>(), () => true, reloadSink);
@@ -396,6 +421,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         // Completion transition: running item is removed and its content lands in history.
         running.RemoveAt(0);
         history.Add(TextMessage(ChatRole.Assistant, "completed turn"));
+        await model.DrainHistoryAsync();
 
         return (sink, model);
     }
@@ -496,6 +522,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
             Role = ChatRole.Assistant,
             Contents = [new FunctionCallContent("c2", "tool_b_renamed")],
         };
+        await model.DrainHistoryAsync();
 
         Assert.Contains(sink.Operations, op =>
             op.Kind == "update" &&
@@ -592,6 +619,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         await model.HistoryLoaded;
         history.Add(EmptyMessage());
         history.Add(ToolCallMessage("tool_b", "c2"));
+        await model.DrainHistoryAsync();
 
         // Replay the live operations into a mini DOM and assert the same grouped shape.
         var root = MiniDom.CreateShellRoot();
@@ -604,6 +632,9 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
                     break;
                 case "update":
                     root.FindById(op.Path)?.Apply(op.Location, MiniDom.ParseFragment(op.Content));
+                    break;
+                case "move":
+                    root.ApplyMove(Assert.IsType<ChatOutputContentMove>(op.Move));
                     break;
             }
         }
@@ -640,6 +671,9 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
                     var target = root.FindById(op.Path);
                     Assert.True(target is not null, $"Operation {op.Location} targeted missing element '{op.Path}'.");
                     target!.Apply(op.Location, MiniDom.ParseFragment(op.Content));
+                    break;
+                case "move":
+                    root.ApplyMove(Assert.IsType<ChatOutputContentMove>(op.Move));
                     break;
             }
         }
@@ -752,6 +786,44 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
                     this.SpliceIntoParent(fragment, offset: 0, removeSelf: false);
                     break;
             }
+        }
+
+        public void ApplyDetailsPatch(ChatOutputToolContentPatch patch)
+        {
+            Assert.Equal(this.Id, patch.Occurrence);
+            Assert.NotEmpty(this.children);
+            this.children[0].children.Clear();
+            foreach (var child in ParseFragment(patch.SummaryHtml)) this.children[0].AddChild(child);
+            if (this.children.Count == 1) this.AddChild(new());
+            this.children[1].children.Clear();
+            foreach (var child in ParseFragment(patch.BodyHtml)) this.children[1].AddChild(child);
+        }
+
+        public void ApplyMove(ChatOutputContentMove move)
+        {
+            var target = this.FindById(move.Path);
+            var destination = this.FindById(move.Destination);
+            Assert.NotNull(target);
+            Assert.NotNull(destination);
+            Assert.Equal(target.Id, move.Occurrence);
+            Assert.Equal(destination.Id, move.DestinationOccurrence);
+            var before = move.Before is null ? null : this.FindById(move.Before);
+            if (move.Before is not null)
+            {
+                Assert.NotNull(before);
+                Assert.Equal(before.Id, move.BeforeOccurrence);
+                Assert.Same(destination, before.parent);
+            }
+            for (var ancestor = destination; ancestor is not null; ancestor = ancestor.parent)
+                Assert.NotSame(target, ancestor);
+            if (ReferenceEquals(target, before)) return;
+            Assert.NotNull(target.parent);
+            Assert.True(target.parent.children.Remove(target));
+            var index = before is null ? destination.children.Count : destination.children.IndexOf(before);
+            Assert.InRange(index, 0, destination.children.Count);
+            destination.children.Insert(index, target);
+            target.parent = destination;
+            Assert.Same(target, this.FindById(move.Path));
         }
 
         public MiniDom? FindById(string id)

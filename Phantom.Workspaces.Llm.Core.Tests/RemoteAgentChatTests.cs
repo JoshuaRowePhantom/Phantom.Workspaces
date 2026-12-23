@@ -44,6 +44,30 @@ public sealed partial class RemoteAgentChatTests
     }
 
     [Fact]
+    public async Task InitialBoundedNegotiation_FullSnapshotWithoutSourceDoesNotRequireAnotherCommand()
+    {
+        var transport = new TestTransport();
+        var client = new RemoteAgentSessionClient(transport);
+        var attaching = RemoteAgentChat.AttachAsync(new()
+        {
+            Client = client,
+            OpenRequest = AgentSessionProtocolCodecTests.Open() with
+            {
+                Capabilities = ["bounded-history", "replay"],
+            },
+            ForegroundScheduler = TaskScheduler.Default,
+        });
+        var snapshot = AgentSessionProtocolCodecTests.Snapshot();
+        await transport.SendAsync(Frame(1, new SessionSnapshotEvent { Snapshot = snapshot }));
+        await using var chat = await attaching;
+        await chat.EnsureHistoryProjectionAsync(true, CancellationToken.None);
+        Assert.Null(chat.GetService(typeof(IAgentChatPresentationSource)));
+        Assert.Equal(snapshot.History.Count, chat.History.Count);
+        while (transport.Outgoing.TryRead(out var command))
+            Assert.IsNotType<AcquireHistoryProjectionCommand>(AgentSessionProtocolCodec.DeserializeCommand(command));
+    }
+
+    [Fact]
     public async Task AttachAsync_ActiveRunSnapshot_RetainsAssistantRunBoundary()
     {
         var transport = new TestTransport();
@@ -278,7 +302,19 @@ public sealed partial class RemoteAgentChatTests
         public bool ChannelDisposed => this.channel.Disposed;
         public ChannelReader<JsonElement> Outgoing => this.channel.Outgoing.Reader;
         public Task<IMessageChannel> ConnectToMessageChannelAsync(JsonElement request, CancellationToken ct = default)
-            => Task.FromResult<IMessageChannel>(this.channel);
+        {
+            if (request.GetProperty("type").GetString() == AgentSessionFeatureDiscovery.Route)
+            {
+                var probe = request.Deserialize<AgentSessionFeatureRequest>(AgentSessionProtocolCodec.Options)!;
+                var discovery = new TestMessageChannel();
+                discovery.Incoming.Writer.TryWrite(JsonSerializer.SerializeToElement(new AgentSessionFeatureResult(
+                    probe.CorrelationId, probe.Session.ProtocolVersion, probe.Session.AgentSessionId,
+                    probe.Session.ExpectedOwningProfileEntityId, probe.Session.ExpectedOwnershipGeneration,
+                    AgentSessionFeatureDiscovery.OpenSchemaVersion, []), AgentSessionProtocolCodec.Options));
+                return Task.FromResult<IMessageChannel>(discovery);
+            }
+            return Task.FromResult<IMessageChannel>(this.channel);
+        }
         public Task<Stream> ConnectToStreamAsync(JsonElement request, CancellationToken ct = default)
             => throw new NotSupportedException();
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

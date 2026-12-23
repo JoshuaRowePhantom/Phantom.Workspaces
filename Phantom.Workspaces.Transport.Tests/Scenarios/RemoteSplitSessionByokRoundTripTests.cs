@@ -13,6 +13,7 @@ using Phantom.Workspaces.Llm.Core.Manifest;
 using Phantom.Workspaces.Llm.Core.Tests;
 using Phantom.Workspaces.Llm.Core.Transport.Chat;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Testing;
 using Phantom.Workspaces.Transport.Chat;
 using Phantom.Workspaces.Transport.Http;
@@ -34,7 +35,7 @@ namespace Phantom.Workspaces.Transport.Tests.Scenarios;
 /// Every remote assertion includes the target marker and authenticated caller identity so a local
 /// fallback cannot accidentally satisfy the scenario.
 /// </summary>
-public sealed class RemoteSplitSessionByokRoundTripTests
+public sealed class RemoteSplitSessionByokRoundTripTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private static readonly EntityId ProfileA = new("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa1594");
     private static readonly EntityId ProfileB = new("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbb1594");
@@ -54,6 +55,39 @@ public sealed class RemoteSplitSessionByokRoundTripTests
           "tools": []
         }
         """;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoteWorkerStartup_FailureOrCancellation_RetiresChildAndBothPipes(bool canceled)
+    {
+        using var expected = TempDirectory.ForTest("expected-owner");
+        using var deadline = new CancellationTokenSource(StartupTimeout);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        if (canceled) cancellation.Cancel();
+        var configuration = new RemoteSplitWorkerConfiguration(
+            "http://[invalid", ProfileB.ToString(), "startup-control", "worker-byok",
+            "openai", "http://127.0.0.1/", "worker-test-key", "chat-completions", "gpt-test");
+        if (canceled)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                RemoteSplitWorkerProcess.StartAsync(configuration, cancellation.Token));
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RemoteSplitWorkerProcess.StartAsync(configuration, cancellation.Token));
+            Assert.Contains("exited before registration", failure.Message);
+            Assert.Contains("UriFormatException", failure.Message);
+        }
+        var path = Assert.Single(Directory.GetDirectories(
+            Path.GetDirectoryName(expected.Path)!, "copilot-client"));
+        Assert.True(File.Exists(Path.Combine(path, "gitconfig")));
+        var scope = Phantom.Workspaces.Testing.Storage.TestStorageBroker.GetOwnedScope(path);
+        var child = scope.CreateDirectory("retirement-proof");
+        Phantom.Workspaces.Testing.Storage.TestStorageBroker.DeleteOwnedDirectory(child);
+        Assert.False(Directory.Exists(child));
+    }
 
     [Fact]
     public async Task RemoteSplitSession_Byok_AtoB_CompletesRoundTripAndClearsRunningItems()
@@ -82,6 +116,35 @@ public sealed class RemoteSplitSessionByokRoundTripTests
     }
 
     [Fact]
+    public async Task RemoteSplitSession_Byok_CallerLease_RemainsUnreadAcrossRemoteProviderBinding()
+    {
+        var context = new AgentAccessTestBroker.LeaseContext { Authorized = false };
+        await using var credential = AgentAccessTestBroker.CreateLease("caller-credential-must-not-be-exported", context);
+        using var caller = new CapturingLoggerFactory();
+        using var hub = new CapturingLoggerFactory();
+        using var worker = new CapturingLoggerFactory();
+        await using var setup = await SplitSessionSetup.CreateWithDiagnosticsAsync(
+            ProfileA,
+            ProfileB,
+            caller,
+            hub,
+            worker,
+            credential);
+        setup.Session.EnqueueTextAndIdle("worker-owned-credential-route");
+
+        await using var chat = await setup.CreateChatAsync();
+        await CompleteTurnAsync(chat, "caller-lease-route instance-marker:worker-b");
+
+        AssertSuccessfulTurn(setup, chat, "worker-b", "worker-owned-credential-route", ProfileA);
+        Assert.Equal(0, context.Validations);
+        foreach (var factory in new[] { caller, hub, worker })
+        {
+            Assert.All(factory.Entries, entry =>
+                Assert.DoesNotContain("caller-credential-must-not-be-exported", entry.Message, StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
     public async Task RemoteSplitSession_Byok_CtoAtoB_RelaysRoundTripAndClearsRunningItems()
     {
         await using var setup = await SplitSessionSetup.CreateAsync(ProfileC, ProfileB, "worker-b");
@@ -101,7 +164,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
     [Fact]
     public async Task RemoteSplitSession_Byok_CtoAtoB_EmitsCorrelatedSafeHopEvents()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "split-metadata-tests", Guid.NewGuid().ToString("N"));
+        var directory = TempDirectory.ForTest("split-metadata").Path;
         try
         {
             using var source = HostFileLoggerFactory.Create(Path.Combine(directory, "SOURCE"));
@@ -112,7 +175,32 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             setup.Session.EnqueueTextAndIdle("private-worker-reply");
             await using var chat = await setup.CreateChatAsync();
 
-            await CompleteTurnAsync(chat, "private-source-prompt");
+            try
+            {
+                await CompleteTurnAsync(chat, "private-source-prompt");
+            }
+            catch (Exception failure)
+            {
+                output.WriteLine($"Original safe-hop caller-settlement wait failed: {failure.GetType().Name}; channel accepted={setup.ChannelAccepted.Status}; running={chat.RunningItems.Count}; dispatcher={setup.Harness.ExecutorDispatcher.Completion.Status}; registration reader={setup.Harness.ExecutorRegistrationChannel.Reader.Completion.Status}.");
+                foreach (var registrationFailure in setup.Harness.ExecutorRegistrationChannel.Reader.Completion.Exception?.Flatten().InnerExceptions.AsEnumerable() ?? [])
+                {
+                    output.WriteLine($"Original registration failure: {registrationFailure.GetType().Name}; disposed owner={(registrationFailure as ObjectDisposedException)?.ObjectName}.");
+                    foreach (var frame in (registrationFailure.StackTrace ?? "").Split('\n').Take(8))
+                        output.WriteLine(frame);
+                }
+                foreach (var owner in new[] { "SOURCE", "DAEMON", "SHADE" })
+                {
+                    var path = Path.Combine(directory, owner);
+                    if (Directory.Exists(path) && Directory.GetFiles(path, "phantom-workspaces-*.log").Length == 1)
+                        foreach (var line in ReadLog(path).Split('\n')
+                            .Where(line => line.Contains("Transport ", StringComparison.Ordinal)
+                                || line.Contains("Reverse ", StringComparison.Ordinal)).TakeLast(16))
+                            output.WriteLine($"{owner}: {line}");
+                    else
+                        output.WriteLine($"{owner}: diagnostic log not materialized.");
+                }
+                throw;
+            }
 
             Assert.Empty(chat.RunningItems);
             var sourceLog = ReadLog(Path.Combine(directory, "SOURCE"));
@@ -139,7 +227,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                TempDirectory.RequestCleanup(directory);
         }
     }
 
@@ -293,7 +381,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
     [Fact]
     public async Task RemoteSplitSession_Byok_TargetDisconnectsMidTurn_LogsTerminalHopAndOutcome()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "split-metadata-tests", Guid.NewGuid().ToString("N"));
+        var directory = TempDirectory.ForTest("split-metadata").Path;
         try
         {
             using var source = HostFileLoggerFactory.Create(Path.Combine(directory, "SOURCE"));
@@ -313,7 +401,32 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             await using var chat = await setup.CreateChatAsync();
 
             var completion = chat.EnqueueUserMessageWithCompletion("private-interrupted-prompt");
-            await setup.Session.ReadSentMessageAsync(TestToken());
+            try
+            {
+                await setup.Session.ReadSentMessageAsync(TestToken());
+            }
+            catch (Exception failure)
+            {
+                output.WriteLine($"Original worker-request wait failed: {failure.GetType().Name}; caller settlement={completion.Settlement.Status}; channel accepted={setup.ChannelAccepted.Status}; running={chat.RunningItems.Count}; dispatcher={setup.Harness.ExecutorDispatcher.Completion.Status}; registration reader={setup.Harness.ExecutorRegistrationChannel.Reader.Completion.Status}.");
+                foreach (var registrationFailure in setup.Harness.ExecutorRegistrationChannel.Reader.Completion.Exception?.Flatten().InnerExceptions.AsEnumerable() ?? [])
+                {
+                    output.WriteLine($"Original registration failure: {registrationFailure.GetType().Name}; disposed owner={(registrationFailure as ObjectDisposedException)?.ObjectName}.");
+                    foreach (var frame in (registrationFailure.StackTrace ?? "").Split('\n').Take(8))
+                        output.WriteLine(frame);
+                }
+                foreach (var owner in new[] { "SOURCE", "DAEMON", "SHADE" })
+                {
+                    var path = Path.Combine(directory, owner);
+                    if (Directory.Exists(path) && Directory.GetFiles(path, "phantom-workspaces-*.log").Length == 1)
+                        foreach (var line in ReadLog(path).Split('\n')
+                            .Where(line => line.Contains("Transport ", StringComparison.Ordinal)
+                                || line.Contains("Reverse ", StringComparison.Ordinal)).TakeLast(16))
+                            output.WriteLine($"{owner}: {line}");
+                    else
+                        output.WriteLine($"{owner}: diagnostic log not materialized.");
+                }
+                throw;
+            }
             await WaitForRunningTextAsync(chat, "private-partial-reply");
             await setup.Harness.CrashExecutorAsync();
             await completion.Settlement.WaitAsync(TestToken());
@@ -321,6 +434,11 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             Assert.Empty(chat.RunningItems);
             Assert.Contains("Reverse relay closed", ReadLog(Path.Combine(directory, "DAEMON")), StringComparison.Ordinal);
             var sourceLog = ReadLog(Path.Combine(directory, "SOURCE"));
+            foreach (var line in sourceLog.Split('\n').Where(line =>
+                line.Contains("Transport message received", StringComparison.Ordinal)
+                || line.Contains("Transport channel closing", StringComparison.Ordinal)
+                || line.Contains("Transport receiver terminal", StringComparison.Ordinal)).TakeLast(16))
+                output.WriteLine(line);
             Assert.Contains("Transport receiver terminal", sourceLog, StringComparison.Ordinal);
             Assert.DoesNotContain("private-interrupted-prompt", sourceLog, StringComparison.Ordinal);
             Assert.DoesNotContain("private-partial-reply", sourceLog, StringComparison.Ordinal);
@@ -329,7 +447,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                TempDirectory.RequestCleanup(directory);
         }
     }
 
@@ -397,19 +515,23 @@ public sealed class RemoteSplitSessionByokRoundTripTests
         stream.Complete();
 
         var definition = AgentDefinitionLoader.LoadAgentFromJson(AgentDefinitionJson);
-        var providerResolver = new FixedProviderResolver(new ProviderConfig
+        var providerCatalog = new FixedProviderCatalog(new RemoteCopilotProviderMetadata
         {
             Type = "openai",
             WireApi = "chat-completions",
             BaseUrl = server.BaseUrl,
-            ApiKey = "test-key",
-            ModelId = "gpt-test",
+            EnvironmentKeyName = "WORKER_KEY",
         });
         var peerIdentities = new TransportPeerIdentityProvider();
         var authenticatedCaller = Peer(ProfileA);
+        var providerBroker = new StoredSecretAccessTestBroker("test-key");
         var listener = new CopilotClientTransportListener(new AgentServices
         {
-            RemoteCopilotProviderResolver = providerResolver,
+            CopilotClientFactory = IsolatedCopilotClientFactory.Instance,
+            RemoteCopilotProviderCatalog = providerCatalog,
+            AccessBroker = providerBroker,
+            AccessRequestor = providerBroker.Requestor,
+            AccessLineage = providerBroker.Lineage,
         });
         var identityListener = new IdentityRecordingListener(listener, peerIdentities);
         var executorRegistry = new TransportRegistry();
@@ -438,6 +560,8 @@ public sealed class RemoteSplitSessionByokRoundTripTests
                 ["remoteProvider"] = "worker-byok",
             },
         };
+        var callerContext = new AgentAccessTestBroker.LeaseContext { Authorized = false };
+        await using var callerCredential = AgentAccessTestBroker.CreateLease("caller-test-key", callerContext);
         await using var remoteClient = new CopilotSdkChatClient(
             "gpt-test",
             "real BYOK worker B",
@@ -447,9 +571,11 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             {
                 Provider = "openai",
                 BaseUrl = server.BaseUrl,
-                ApiKey = "caller-test-key",
+                ApiKeyLease = callerCredential,
             },
             modelOptions: modelOptions);
+        remoteClient.SetCopilotClientFactoryForTest(
+            (ICopilotClientFactory)IsolatedCopilotClientFactory.Instance);
         remoteClient.ConfigureExecutorRouting(
             new ExecutorBindings
             {
@@ -468,6 +594,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             AgentDefinition = definition,
             AgentServices = new AgentServices
             {
+                CopilotClientFactory = IsolatedCopilotClientFactory.Instance,
                 RunningAgentChatFactory = new StubRunningAgentChatFactory(),
             },
             ConfiguredStore = store,
@@ -495,8 +622,9 @@ public sealed class RemoteSplitSessionByokRoundTripTests
                 item => item.Contents.OfType<TextContent>().Any(
                     text => text.Text.Contains("real-byok-reply", StringComparison.Ordinal))),
             diagnostic);
-        Assert.Equal("worker-byok", providerResolver.Reference);
+        Assert.Equal("worker-byok", providerCatalog.Reference);
         Assert.Equal(ProfileA.ToString(), identityListener.ObservedIdentity?.UserComputerProfileEntityId);
+        Assert.Equal(0, callerContext.Validations);
         Assert.DoesNotContain(
             routingRegistry.Descriptors,
             descriptor => descriptor.TryGetProperty("type", out var type) && type.GetString() == "local");
@@ -594,6 +722,8 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             },
         };
         var callerLogs = new CapturingLoggerFactory();
+        var callerContext = new AgentAccessTestBroker.LeaseContext { Authorized = false };
+        await using var callerCredential = AgentAccessTestBroker.CreateLease("caller-test-key", callerContext);
         await using var client = new CopilotSdkChatClient(
             "gpt-test",
             "process split tool owner",
@@ -603,9 +733,11 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             {
                 Provider = "openai",
                 BaseUrl = server.BaseUrl,
-                ApiKey = "caller-test-key",
+                ApiKeyLease = callerCredential,
             },
             modelOptions: modelOptions);
+        client.SetCopilotClientFactoryForTest(
+            (ICopilotClientFactory)IsolatedCopilotClientFactory.Instance);
         client.ConfigureExecutorRouting(
             new ExecutorBindings
             {
@@ -649,6 +781,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
         }
 
         Assert.Contains("tool-owner-roundtrip-complete", response.Text, StringComparison.Ordinal);
+        await worker.AssertRuntimeIsolationAsync(ct);
         Assert.True(
             callback.Task.IsCompletedSuccessfully,
             "Source callback was not invoked."
@@ -657,6 +790,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
         var invoked = await callback.Task;
         Assert.Equal(Environment.ProcessId, invoked.ProcessId);
         Assert.Equal("from-worker-cli", invoked.Value);
+        Assert.Equal(0, callerContext.Validations);
         var followUp = await conversation.GetRequestAsync(1).WaitAsync(ct);
         Assert.True(
             followUp.AnyMessageContains(
@@ -733,6 +867,8 @@ public sealed class RemoteSplitSessionByokRoundTripTests
                 ["remoteProvider"] = "worker-byok",
             },
         };
+        var callerContext = new AgentAccessTestBroker.LeaseContext { Authorized = false };
+        await using var callerCredential = AgentAccessTestBroker.CreateLease("caller-test-key", callerContext);
         await using var client = new CopilotSdkChatClient(
             "gpt-test",
             "process split BYOK",
@@ -742,9 +878,11 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             {
                 Provider = "openai",
                 BaseUrl = server.BaseUrl,
-                ApiKey = "caller-test-key",
+                ApiKeyLease = callerCredential,
             },
             modelOptions: modelOptions);
+        client.SetCopilotClientFactoryForTest(
+            (ICopilotClientFactory)IsolatedCopilotClientFactory.Instance);
         client.ConfigureExecutorRouting(
             new ExecutorBindings
             {
@@ -781,6 +919,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
         }
 
         Assert.Empty(chat.RunningItems);
+        await worker.AssertRuntimeIsolationAsync(ct);
         var request = await worker.RequestReceived.WaitAsync(ct);
         Assert.Equal(workerMarker, request.GetProperty("worker").GetString());
         Assert.Equal(source.ToString(), request.GetProperty("caller").GetString());
@@ -814,6 +953,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             ct);
         Assert.NotNull(restored);
         Assert.False(string.IsNullOrWhiteSpace(restored!.Value.CopilotSdkSessionId));
+        Assert.Equal(0, callerContext.Validations);
         Assert.Empty(server.Failures);
     }
 
@@ -993,19 +1133,17 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             ["agent-definition"] = definition.ToJson(),
         });
 
-    private sealed class FixedProviderResolver(ProviderConfig provider)
-        : IRemoteCopilotProviderResolver
+    private sealed class FixedProviderCatalog(RemoteCopilotProviderMetadata provider)
+        : IRemoteCopilotProviderCatalog
     {
         public string? Reference { get; private set; }
 
-        public Task<ProviderConfig?> ResolveAsync(
+        public Task<RemoteCopilotProviderMetadata?> GetMetadataAsync(
             string providerReference,
-            string modelId,
             CancellationToken cancellationToken)
         {
             this.Reference = providerReference;
-            provider.ModelId = modelId;
-            return Task.FromResult<ProviderConfig?>(provider);
+            return Task.FromResult<RemoteCopilotProviderMetadata?>(provider);
         }
     }
 
@@ -1070,8 +1208,11 @@ public sealed class RemoteSplitSessionByokRoundTripTests
     private sealed class RemoteSplitWorkerProcess : IAsyncDisposable
     {
         private readonly Process process;
+        private readonly SyntheticCopilotEnvironment environment;
+        private readonly IDisposable storageUse;
         private readonly Task outputPump;
         private readonly Task errorPump;
+        private bool disposed;
         private readonly System.Collections.Concurrent.ConcurrentQueue<string> outputLines = new();
         private readonly System.Collections.Concurrent.ConcurrentQueue<string> errorLines = new();
         private readonly System.Collections.Concurrent.ConcurrentQueue<JsonElement> events = new();
@@ -1079,10 +1220,14 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<JsonElement> requestReceived =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<string> runtimeSelection =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        private RemoteSplitWorkerProcess(Process process)
+        private RemoteSplitWorkerProcess(Process process, SyntheticCopilotEnvironment environment, IDisposable storageUse)
         {
             this.process = process;
+            this.environment = environment;
+            this.storageUse = storageUse;
             this.outputPump = this.ReadOutputAsync();
             this.errorPump = this.ReadErrorsAsync();
         }
@@ -1092,6 +1237,35 @@ public sealed class RemoteSplitSessionByokRoundTripTests
         public IReadOnlyList<JsonElement> Events => [.. this.events];
 
         public IReadOnlyList<string> OutputLines => [.. this.outputLines];
+
+        public async Task AssertRuntimeIsolationAsync(CancellationToken cancellationToken)
+        {
+            var receiptPath = Path.GetFullPath(
+                await this.runtimeSelection.Task.WaitAsync(cancellationToken));
+            Assert.StartsWith(
+                this.environment.RootDirectory + Path.DirectorySeparatorChar,
+                receiptPath,
+                StringComparison.OrdinalIgnoreCase);
+            using var receipt = JsonDocument.Parse(
+                await File.ReadAllTextAsync(receiptPath, cancellationToken));
+            var root = receipt.RootElement;
+            Assert.StartsWith(
+                "GitHub.Copilot.SDK, Version=1.0.13.0,",
+                root.GetProperty("SdkAssembly").GetString(),
+                StringComparison.Ordinal);
+            Assert.Equal(
+                SyntheticCopilotEnvironment.PairedCliPath(
+                    Path.GetDirectoryName(this.process.StartInfo.FileName)!),
+                root.GetProperty("SelectedRuntime").GetString());
+            Assert.StartsWith(
+                this.environment.RootDirectory + Path.DirectorySeparatorChar,
+                root.GetProperty("CopilotHome").GetString(),
+                StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith(
+                this.environment.RootDirectory + Path.DirectorySeparatorChar,
+                root.GetProperty("WorkingDirectory").GetString(),
+                StringComparison.OrdinalIgnoreCase);
+        }
 
         public static async Task<RemoteSplitWorkerProcess> StartAsync(
             RemoteSplitWorkerConfiguration configuration,
@@ -1111,7 +1285,7 @@ public sealed class RemoteSplitSessionByokRoundTripTests
                     executable);
             }
 
-            var process = Process.Start(new ProcessStartInfo
+            var startInfo = new ProcessStartInfo
             {
                 FileName = executable,
                 WorkingDirectory = Path.GetDirectoryName(executable)!,
@@ -1120,56 +1294,103 @@ public sealed class RemoteSplitSessionByokRoundTripTests
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
-            }) ?? throw new InvalidOperationException("Unable to start the remote split-session test worker.");
-            var worker = new RemoteSplitWorkerProcess(process);
-            await process.StandardInput.WriteLineAsync(
-                JsonSerializer.Serialize(configuration));
-            await process.StandardInput.FlushAsync(cancellationToken);
-
-            var exited = process.WaitForExitAsync(cancellationToken);
-            var completed = await Task.WhenAny(worker.ready.Task, exited);
-            if (completed == exited)
+            };
+            var environment = SyntheticCopilotEnvironment.Create();
+            environment.ApplyTo(startInfo);
+            var use = environment.AcquireUse("Remote split worker exit and protocol pipe drains");
+            Process process;
+            try
             {
-                await exited;
-                await worker.outputPump;
-                await worker.errorPump;
-                throw new InvalidOperationException(
-                    "Remote split-session worker exited before registration: "
-                    + string.Join(Environment.NewLine, worker.errorLines));
+                process = Process.Start(startInfo)
+                    ?? throw new InvalidOperationException("Unable to start the remote split-session test worker.");
             }
+            catch
+            {
+                use.Dispose();
+                throw;
+            }
+            var worker = new RemoteSplitWorkerProcess(process, environment, use);
+            try
+            {
+                await process.StandardInput.WriteLineAsync(
+                    JsonSerializer.Serialize(configuration).AsMemory(), cancellationToken);
+                await process.StandardInput.FlushAsync(cancellationToken);
 
-            await worker.ready.Task.WaitAsync(cancellationToken);
-            return worker;
+                var exited = process.WaitForExitAsync(cancellationToken);
+                var completed = await Task.WhenAny(worker.ready.Task, exited);
+                if (completed == exited)
+                {
+                    await exited;
+                    await Task.WhenAll(worker.outputPump, worker.errorPump);
+                    throw new InvalidOperationException(
+                        "Remote split-session worker exited before registration: "
+                        + string.Join(Environment.NewLine, worker.errorLines));
+                }
+
+                await worker.ready.Task.WaitAsync(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return worker;
+            }
+            catch (Exception startupFailure)
+            {
+                try { await worker.DisposeAsync(); }
+                catch (Exception cleanupFailure)
+                {
+                    throw new AggregateException("Worker startup and retirement failed.", startupFailure, cleanupFailure);
+                }
+                throw;
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
-            if (!this.process.HasExited)
+            if (this.disposed) return;
+            var failures = new List<Exception>();
+            try
             {
-                try
+                if (!this.process.HasExited)
                 {
-                    await this.process.StandardInput.WriteLineAsync("stop");
-                    await this.process.StandardInput.FlushAsync();
                     using var cancellation =
                         new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                    await this.process.WaitForExitAsync(cancellation.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    this.process.Kill(entireProcessTree: true);
-                    await this.process.WaitForExitAsync();
-                }
-                catch (IOException) when (this.process.HasExited)
-                {
-                }
-                catch (InvalidOperationException) when (this.process.HasExited)
-                {
+                    try
+                    {
+                        await this.process.StandardInput.WriteLineAsync("stop".AsMemory(), cancellation.Token);
+                        await this.process.StandardInput.FlushAsync(cancellation.Token);
+                        await this.process.WaitForExitAsync(cancellation.Token);
+                    }
+                    catch (IOException) when (this.process.HasExited) { }
+                    catch (InvalidOperationException) when (this.process.HasExited) { }
                 }
             }
-
-            await this.outputPump;
-            await this.errorPump;
-            this.process.Dispose();
+            catch (Exception failure) { failures.Add(failure); }
+            try
+            {
+                if (!this.process.HasExited) this.process.Kill(entireProcessTree: true);
+                await this.process.WaitForExitAsync();
+                await Task.WhenAll(this.outputPump, this.errorPump).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (Exception failure) { failures.Add(failure); }
+            finally
+            {
+                this.process.StandardInput.Dispose();
+                this.process.StandardOutput.Dispose();
+                this.process.StandardError.Dispose();
+                try { await Task.WhenAll(this.outputPump, this.errorPump); }
+                catch (Exception failure)
+                {
+                    if (!failures.Contains(failure)) failures.Add(failure);
+                }
+                if (this.process.HasExited && this.outputPump.IsCompleted && this.errorPump.IsCompleted)
+                {
+                    this.process.Dispose();
+                    this.storageUse.Dispose();
+                    this.disposed = true;
+                }
+            }
+            if (failures.Count == 1)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            if (failures.Count > 1)
+                throw new AggregateException("Remote worker retirement failed.", failures);
         }
 
         private async Task ReadOutputAsync()
@@ -1177,6 +1398,12 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             while (await this.process.StandardOutput.ReadLineAsync() is { } line)
             {
                 this.outputLines.Enqueue(line);
+                const string runtimeSelectionPrefix = "Synthetic Copilot runtime selection: ";
+                if (line.StartsWith(runtimeSelectionPrefix, StringComparison.Ordinal))
+                {
+                    this.runtimeSelection.TrySetResult(line[runtimeSelectionPrefix.Length..]);
+                    continue;
+                }
                 JsonElement item;
                 try
                 {
@@ -1308,13 +1535,14 @@ public sealed class RemoteSplitSessionByokRoundTripTests
 
         public static Task<SplitSessionSetup> CreateWithDiagnosticsAsync(
             EntityId source, EntityId target,
-            ILoggerFactory caller, ILoggerFactory hub, ILoggerFactory worker)
+            ILoggerFactory caller, ILoggerFactory hub, ILoggerFactory worker,
+            SensitiveValueLease? callerCredential = null)
         {
             var session = new FakeCopilotSession { SessionId = "worker-b" };
             var recoverySession = new FakeCopilotSession { SessionId = "worker-b" };
             var sdkClient = new SequencedFakeCopilotClient([session, recoverySession]);
             return CreateWithClientAsync(source, target, sdkClient, session, recoverySession,
-                TestToken(), new SplitTraceFactories(caller, hub, worker));
+                TestToken(), new SplitTraceFactories(caller, hub, worker), callerCredential);
         }
 
         private static async Task<SplitSessionSetup> CreateWithClientAsync(
@@ -1324,21 +1552,25 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             FakeCopilotSession session,
             FakeCopilotSession recoverySession,
             CancellationToken cancellationToken,
-            SplitTraceFactories? diagnostics = null)
+            SplitTraceFactories? diagnostics = null,
+            SensitiveValueLease? callerCredential = null)
         {
+            var providerBroker = diagnostics is null ? null : new StoredSecretAccessTestBroker("private-worker-key");
             var listener = diagnostics is null
                 ? new CopilotClientTransportListener(new FakeCopilotClientFactory(remoteClient))
                 : new CopilotClientTransportListener(new AgentServices
                 {
                     CopilotClientFactory = new FakeCopilotClientFactory(remoteClient),
                     LoggerFactory = diagnostics.Worker,
-                    RemoteCopilotProviderResolver = new FixedProviderResolver(new ProviderConfig
+                    RemoteCopilotProviderCatalog = new FixedProviderCatalog(new RemoteCopilotProviderMetadata
                     {
                         Type = "openai",
-                        ModelId = "gpt-5",
                         BaseUrl = "http://private-worker.invalid",
-                        ApiKey = "private-worker-key",
+                        EnvironmentKeyName = "WORKER_KEY",
                     }),
+                    AccessBroker = providerBroker,
+                    AccessRequestor = providerBroker?.Requestor,
+                    AccessLineage = providerBroker?.Lineage,
                 });
             return await CreateCoreAsync(
                 source,
@@ -1347,7 +1579,8 @@ public sealed class RemoteSplitSessionByokRoundTripTests
                 session,
                 recoverySession,
                 cancellationToken,
-                diagnostics);
+                diagnostics,
+                callerCredential);
         }
 
         public static Task<SplitSessionSetup> CreateWithListenerAsync(
@@ -1370,7 +1603,8 @@ public sealed class RemoteSplitSessionByokRoundTripTests
             FakeCopilotSession session,
             FakeCopilotSession recoverySession,
             CancellationToken cancellationToken,
-            SplitTraceFactories? diagnostics = null)
+            SplitTraceFactories? diagnostics = null,
+            SensitiveValueLease? callerCredential = null)
         {
             var effectiveCancellation = cancellationToken.CanBeCanceled
                 ? cancellationToken
@@ -1427,7 +1661,15 @@ public sealed class RemoteSplitSessionByokRoundTripTests
                 "remote split session",
                 null,
                 diagnostics?.Caller,
+                byokOptions: callerCredential is null ? null : new CopilotByokOptions
+                {
+                    Provider = "openai",
+                    BaseUrl = "http://caller-only.invalid",
+                    ApiKeyLease = callerCredential,
+                },
                 modelOptions: options);
+            sdkClient.SetCopilotClientFactoryForTest(
+                (ICopilotClientFactory)IsolatedCopilotClientFactory.Instance);
             sdkClient.ConfigureExecutorRouting(
                 new ExecutorBindings
                 {

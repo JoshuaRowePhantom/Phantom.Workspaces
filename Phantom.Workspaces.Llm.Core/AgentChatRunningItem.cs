@@ -7,7 +7,11 @@ namespace Phantom.Workspaces.Llm;
 /// </summary>
 public sealed class AgentChatRunningItem
 {
+    internal Guid PresentationOwnerId { get; init; } = Guid.NewGuid();
+
     public string? AssistantRunId { get; set; }
 
-    public ObservableCollection<AgentChatHistoryItem> Items { get; } = [];
+    internal AgentChatMessageCollection OwnedItems { get; } = [];
+
+    public ObservableCollection<AgentChatHistoryItem> Items => this.OwnedItems;
 }

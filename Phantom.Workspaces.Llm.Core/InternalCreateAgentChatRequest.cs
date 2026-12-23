@@ -14,11 +14,15 @@ internal sealed record InternalCreateAgentChatRequest
 
     public string? AgentSessionId { get; init; }
 
+    public AgentRuntimeQueueCheckpoint? RuntimeQueueCheckpoint { get; init; }
+
     public AgentServices? AgentServices { get; init; }
 
     public AgentExecutionTrustContext? ExecutionTrustContext { get; init; }
 
     public required IAgentPersistenceStore ConfiguredStore { get; init; }
+
+    internal bool HasFreshPersistenceFallback { get; init; }
 
     public IChatClient? ClientOverride { get; init; }
 

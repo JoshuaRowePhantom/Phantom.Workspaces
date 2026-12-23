@@ -10,34 +10,52 @@ namespace Phantom.Workspaces.Llm;
 /// </summary>
 internal sealed class CopilotSdkSubAgentStateReconciler(
     Func<CancellationToken, Task<IReadOnlyList<TaskInfo>>> fetch,
-    Action<IReadOnlyList<TaskInfo>> publish) : IDisposable
+    Action<IReadOnlyList<TaskInfo>> publish,
+    CopilotSdkSubAgentStateReconciler.SessionEventLedger? sessionLedger = null) : IDisposable
 {
     private readonly object gate = new();
     private readonly CancellationTokenSource shutdown = new();
     private bool dirty;
     private bool disposed;
     private Task? pump;
-    private readonly SemaphoreSlim eventGate = new(1, 1);
-    private readonly HashSet<Guid> processedEventIds = [];
-    private readonly Dictionary<Guid, SessionEvent> pendingEvents = [];
-    private Guid? lastEventId;
+    internal readonly record struct AcceptedEvent(bool Live, string? ToolAgent, string? ToolCall, string? HostedCall);
+    internal sealed class SessionEventLedger
+    {
+        internal readonly Dictionary<Guid, AcceptedEvent> Events = [];
+        internal readonly SemaphoreSlim Gate = new(1, 1);
+        internal Guid? Head;
+    }
+    private readonly SessionEventLedger ledger = sessionLedger ?? new();
+    private Dictionary<Guid, AcceptedEvent> processedEventIds => this.ledger.Events;
+    private SemaphoreSlim eventGate => this.ledger.Gate;
+    private readonly Dictionary<Guid, (SessionEvent Event, Action<SessionEvent> Apply, bool Live)> pendingEvents = [];
 
     internal async Task<bool> ObserveEventAsync(
         SessionEvent live,
         Func<CancellationToken, Task<IReadOnlyList<SessionEvent>>> replay,
-        Action<SessionEvent> apply)
+        Action<SessionEvent> apply,
+        bool liveProjection = true,
+        Action<SessionEvent>? promote = null)
     {
         await this.eventGate.WaitAsync(this.shutdown.Token).ConfigureAwait(false);
         try
         {
-            if (live.Id != Guid.Empty && this.processedEventIds.Contains(live.Id)) return false;
-            if (this.lastEventId is { } previous && live.ParentId is { } parent && parent != previous)
+            if (live.Id != Guid.Empty && this.processedEventIds.TryGetValue(live.Id, out var accepted))
+            {
+                if (liveProjection && !accepted.Live)
+                {
+                    this.processedEventIds[live.Id] = accepted with { Live = true };
+                    promote?.Invoke(live);
+                }
+                return false;
+            }
+            if (this.ledger.Head is { } previous && live.ParentId is { } parent && parent != previous)
             {
                 var events = await replay(this.shutdown.Token).ConfigureAwait(false);
                 foreach (var recovered in OrderReplay(events))
-                    this.AcceptOrQueue(recovered, apply);
+                    this.AcceptOrQueue(recovered, apply, liveProjection);
             }
-            this.AcceptOrQueue(live, apply);
+            this.AcceptOrQueue(live, apply, liveProjection);
             return live.Id != Guid.Empty && this.pendingEvents.ContainsKey(live.Id);
         }
         finally
@@ -46,22 +64,39 @@ internal sealed class CopilotSdkSubAgentStateReconciler(
         }
     }
 
-    private void AcceptOrQueue(SessionEvent value, Action<SessionEvent> apply)
+    private void AcceptOrQueue(SessionEvent value, Action<SessionEvent> apply, bool live)
     {
-        if (value.Id != Guid.Empty && this.processedEventIds.Contains(value.Id)) return;
-        if (this.lastEventId is { } previous && value.ParentId is { } parent && parent != previous)
+        if (value.Id != Guid.Empty && this.processedEventIds.ContainsKey(value.Id)) return;
+        if (this.ledger.Head is { } previous && value.ParentId is { } parent && parent != previous)
         {
-            if (value.Id != Guid.Empty) this.pendingEvents[value.Id] = value;
+            if (value.Id != Guid.Empty &&
+                (!this.pendingEvents.TryGetValue(value.Id, out var pending) || live && !pending.Live))
+                this.pendingEvents[value.Id] = (value, apply, live);
             return;
         }
-        this.AcceptEvent(value, apply);
-        while (this.lastEventId is { } accepted)
+
+        if (this.pendingEvents.Remove(value.Id, out var queued) && queued.Live && !live)
+            this.AcceptEvent(queued.Event, queued.Apply, queued.Live);
+        else
+            this.AcceptEvent(value, apply, live);
+        while (this.ledger.Head is { } accepted)
         {
-            var next = this.pendingEvents.Values.FirstOrDefault(e => e.ParentId == accepted);
-            if (next is null) break;
-            this.pendingEvents.Remove(next.Id);
-            this.AcceptEvent(next, apply);
+            var next = this.pendingEvents.Values.FirstOrDefault(e => e.Event.ParentId == accepted);
+            if (next.Event is null) break;
+            this.pendingEvents.Remove(next.Event.Id);
+            this.AcceptEvent(next.Event, next.Apply, next.Live);
         }
+    }
+
+    internal async Task ObserveWithoutReplayAsync(SessionEvent value, Action<SessionEvent> apply)
+    {
+        await this.eventGate.WaitAsync(this.shutdown.Token).ConfigureAwait(false);
+        try
+        {
+            this.pendingEvents.Remove(value.Id);
+            this.AcceptEvent(value, apply, live: true);
+        }
+        finally { this.eventGate.Release(); }
     }
 
     private static IEnumerable<SessionEvent> OrderReplay(IReadOnlyList<SessionEvent> events)
@@ -81,12 +116,33 @@ internal sealed class CopilotSdkSubAgentStateReconciler(
         }
     }
 
-    private void AcceptEvent(SessionEvent value, Action<SessionEvent> apply)
+    private void AcceptEvent(SessionEvent value, Action<SessionEvent> apply, bool live)
     {
-        if (value.Id != Guid.Empty && !this.processedEventIds.Add(value.Id)) return;
+        var start = value as ToolExecutionStartEvent;
+        if (value.Id != Guid.Empty && !this.processedEventIds.TryAdd(value.Id,
+            new(live, start?.AgentId ?? "", start?.Data.ToolCallId,
+                (value as SubagentStartedEvent)?.Data.ToolCallId))) return;
         apply(value);
-        if (value.Id != Guid.Empty) this.lastEventId = value.Id;
+        if (value.Id != Guid.Empty) this.ledger.Head = value.Id;
     }
+
+    // Called from the ordered acceptance callback, while the identity ledger is owned by eventGate.
+    internal (ToolPredecessor Kind, Guid? UniqueStart) ClassifyToolPredecessor(SessionEvent value, string call)
+    {
+        if (value.ParentId is not { } parent) return (ToolPredecessor.None, null);
+        var agent = value.AgentId ?? "";
+        if (this.processedEventIds.TryGetValue(parent, out var accepted))
+            return (accepted.ToolAgent == agent && accepted.ToolCall == call
+                ? ToolPredecessor.SameCall : ToolPredecessor.Unrelated, null);
+        var starts = this.processedEventIds.Where(pair => pair.Value.ToolAgent == agent &&
+            pair.Value.ToolCall == call).Take(2).ToArray();
+        return starts.Length == 1
+            ? (ToolPredecessor.MissingUnique, starts[0].Key)
+            : (ToolPredecessor.Unknown, null);
+    }
+
+    internal string? AcceptedHostedStartCall(Guid predecessor) =>
+        this.processedEventIds.TryGetValue(predecessor, out var accepted) ? accepted.HostedCall : null;
 
     internal Task InvalidateAsync()
     {
@@ -120,10 +176,17 @@ internal sealed class CopilotSdkSubAgentStateReconciler(
                     lock (this.gate)
                     {
                         if (this.disposed) return;
+                        if (this.dirty) continue;
                         publish(snapshot);
                         if (this.pendingEvents.Count > 0)
                         {
-                            this.lastEventId = this.pendingEvents.Values.OrderBy(e => e.Timestamp).Last().Id;
+                            // A task snapshot cannot replace invocation evidence (sync tasks can
+                            // be absent, and terminal tasks can already have been evicted).
+                            foreach (var deferred in OrderReplay(this.pendingEvents.Values.Select(item => item.Event).ToArray()))
+                            {
+                                var delivery = this.pendingEvents[deferred.Id];
+                                this.AcceptEvent(deferred, delivery.Apply, delivery.Live);
+                            }
                             this.pendingEvents.Clear();
                         }
                         if (!this.dirty)

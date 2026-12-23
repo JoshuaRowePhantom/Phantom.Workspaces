@@ -21,3 +21,7 @@ internal interface ICopilotSession : IAsyncDisposable
     /// </summary>
     Task SetModelAsync(string modelId, CancellationToken cancellationToken);
 }
+
+/// <summary>The session rejected this send before invoking its transport writer.</summary>
+internal sealed class CopilotSendNotDispatchedException()
+    : InvalidOperationException("The Copilot session closed before dispatching the send.");

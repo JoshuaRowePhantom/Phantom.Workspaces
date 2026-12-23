@@ -180,6 +180,42 @@ public sealed class TransportLoggingTests
     }
 
     [Fact]
+    public async Task WithLogging_TransportFailureAfterBufferedFrame_ReportsOneTerminalOutcomeAndPreservesCause()
+    {
+        using var factory = new CapturingLoggerFactory();
+        await using var inner = new FakeMessageChannel();
+        await using var wrapped = inner.WithLogging(factory);
+        var frame = Json("""{"type":"channel-message","payload":"private-terminal-frame"}""");
+        var failure = new TransportException("private-terminal-cause");
+        await wrapped.Writer.WriteAsync(frame);
+        inner.Writer.TryComplete(failure);
+
+        Assert.True(await wrapped.Reader.WaitToReadAsync());
+        Assert.True(wrapped.Reader.TryRead(out var received));
+        Assert.Equal(frame.GetRawText(), received.GetRawText());
+        Assert.Same(failure, await Assert.ThrowsAsync<TransportException>(() =>
+            wrapped.Reader.WaitToReadAsync().AsTask()));
+        Assert.Same(failure, await Assert.ThrowsAsync<TransportException>(() =>
+            wrapped.Reader.WaitToReadAsync().AsTask()));
+        var terminal = Assert.Single(factory.Entries, entry =>
+            entry.Message.Contains("Transport receiver terminal", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Information, terminal.Level);
+        Assert.Contains("outcome failure", terminal.Message, StringComparison.Ordinal);
+
+        var closed = await Assert.ThrowsAsync<ChannelClosedException>(() =>
+            wrapped.Reader.ReadAsync().AsTask());
+        Assert.Same(failure, closed.InnerException);
+        Assert.Single(factory.Entries, entry =>
+            entry.Message.Contains("Transport receiver terminal", StringComparison.Ordinal));
+        Assert.All(factory.Entries, entry =>
+        {
+            Assert.Null(entry.Exception);
+            Assert.DoesNotContain("private-terminal-frame", entry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("private-terminal-cause", entry.Message, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
     public async Task WithLogging_SensitiveStream_LogsByteCountsWithoutContent()
     {
         using var factory = new CapturingLoggerFactory();

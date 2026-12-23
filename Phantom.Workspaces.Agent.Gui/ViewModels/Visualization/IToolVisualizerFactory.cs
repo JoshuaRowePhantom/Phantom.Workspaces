@@ -9,6 +9,8 @@ namespace Phantom.Workspaces.Agent.Gui.ViewModels.Visualization;
 ///     also emits a collapsed chat block when <see cref="StatusUpdate.ChatSummary"/> is non-null.</item>
 ///   <item><see langword="null"/> — use the generic collapsible fallback.</item>
 /// </list>
+/// Factories format owned content on a projection worker. Implementations must not access
+/// dispatcher-affine state; return status descriptions rather than invoking UI callbacks.
 /// </summary>
 public interface IToolVisualizerFactory
 {

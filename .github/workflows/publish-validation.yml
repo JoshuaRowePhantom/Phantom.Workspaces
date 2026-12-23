@@ -72,7 +72,8 @@ jobs:
             $zipPath = Join-Path $output "Phantom.Workspaces-$version-$rid.zip"
             .\packaging\validate\Assert-MxcRuntimeZip.ps1 `
               -ZipPath $zipPath -RuntimeIdentifier $rid `
-              -ManagedOutputPath $buildArtifacts
+              -ManagedOutputPath $buildArtifacts `
+              -HostBinaryLocation (Join-Path $publishDir 'Phantom.Workspaces.exe')
           }
 
       - name: Upload validation assets

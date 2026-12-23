@@ -113,6 +113,41 @@ public sealed partial class RemoteAgentSessionClientTests
     }
 
     [Fact]
+    public async Task ReconnectAsync_LateOpenCompletionCannotEraseFollowingCarrierLossEligibility()
+    {
+        await using var transport = new ReconnectTransport();
+        await using var client = await ConnectAsync(transport);
+        var lost = Channel.CreateUnbounded<bool>();
+        client.UnexpectedlyDisconnected += (_, _) => lost.Writer.TryWrite(true);
+        transport.Complete(0);
+        await lost.Reader.ReadAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.BeforeOpenCompletionAsync = async () => { entered.TrySetResult(); await release.Task; };
+        var first = client.ReconnectAsync();
+        try
+        {
+            await transport.SendAsync(1, Frame(2, new BusyChangedEvent { IsBusy = true }));
+            await entered.Task;
+            transport.Complete(1);
+            await lost.Reader.ReadAsync();
+            Assert.False(first.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            client.BeforeOpenCompletionAsync = null;
+        }
+        await first;
+        var second = client.ReconnectAsync();
+        if (second.IsCompleted) await second;
+        Assert.Equal(3, transport.Opens.Count);
+        await transport.SendAsync(2, Frame(3, new BusyChangedEvent { IsBusy = false }));
+        await second;
+        Assert.Equal(3, client.LastAppliedCursor!.Value.Sequence);
+    }
+
+    [Fact]
     public async Task ReconnectAsync_FromDisconnectNotification_DoesNotInheritClosedPumpFailure()
     {
         var transport = new ReconnectTransport();
