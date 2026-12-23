@@ -82,6 +82,7 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
         var acquisition = fixture.Broker.AcquireAsync(fixture.Request(), TestContext.Current.CancellationToken);
         await fixture.AllowAsync();
         var nested = await fixture.WaitForPendingAsync(acquisition);
+        Assert.Equal("Stored credential dependency", nested.UseNames?.Credential?.Value);
         Assert.Equal(0, fixture.Browser.OpenCount);
         Assert.Equal(0, fixture.SecretSource.Reads);
         await fixture.AllowAsync(nested);

@@ -183,8 +183,10 @@ internal sealed class AccessBroker : IAccessBroker
         where TRequest : CredentialAccessRequest<TResult>
         where TResult : ICredentialAccessResult
     {
-        var names = LiveUseNames(request);
-        var identity = CohortIdentity(request);
+        // A dependency inherits the parent's use context, not its display or batching authority.
+        var isDependency = chain.Count > 1;
+        var names = LiveUseNames(request, isDependency);
+        var identity = isDependency ? null : CohortIdentity(request);
         this.registry.Add(CreateSnapshot(request, inspection.Sources, selectedSource, identifier, selectedMemory) with
         {
             UseNames = names,
@@ -797,13 +799,15 @@ internal sealed class AccessBroker : IAccessBroker
         return label is null ? origin : (origin ?? new()) with { Credential = label };
     }
 
-    private static UserAuthorizationUseNames LiveUseNames<TResult>(CredentialAccessRequest<TResult> request)
+    private static UserAuthorizationUseNames LiveUseNames<TResult>(CredentialAccessRequest<TResult> request, bool isDependency)
         where TResult : ICredentialAccessResult
     {
         var origin = request.Use.Lineage.ApprovalOrigin?.Sanitize();
         var credential = request switch
         {
+            StoredSecretAccessRequest when isDependency => SafeApprovalLabel.FromName("Stored credential dependency"),
             StoredSecretAccessRequest stored => SafeApprovalLabel.FromName(stored.Reference.Name),
+            _ when isDependency => null,
             _ => LiveLabel(origin?.Credential) ?? SafeApprovalLabel.FromLiveName(request.Credential.Kind switch
             {
                 CredentialKind.IdentityToken when request is DevTunnelIdentityCredentialAccessRequest => "Dev Tunnel identity",

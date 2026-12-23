@@ -411,6 +411,7 @@ public sealed class OAuthCredentialAccessExecutorTests
         var acquisition = fixture.Broker.AcquireAsync(fixture.Request(), TestContext.Current.CancellationToken);
         await fixture.AllowAsync();
         var nested = await fixture.WaitForPendingAsync(acquisition);
+        Assert.Equal("Stored credential dependency", nested.UseNames?.Credential?.Value);
         Assert.Equal(0, fixture.Secret.Reads);
         Assert.Equal(0, fixture.Browser.Opens);
         await fixture.AllowAsync(nested);
