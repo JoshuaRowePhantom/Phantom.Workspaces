@@ -364,22 +364,8 @@ public sealed partial class RemoteCanonicalHistoryTests
             new RecordingChatOutputHtmlSink());
         await output.AttachDisplayHistoryAsync(source);
         await output.DisplayHistoryHydrated;
-        var bindingReady = new TaskCompletionSource<RemoteDisplayHistoryBinding>(TaskCreationOptions.RunContinuationsAsynchronously);
-        void ObserveBinding(object? sender, AgentSessionServerFrame frame)
-        {
-            if (AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(frame) is
-                SessionSnapshotEvent { DisplayHistory: { } binding })
-                bindingReady.TrySetResult(binding);
-        }
-        fixture.Client.FrameReceived += ObserveBinding;
-        RemoteDisplayHistoryBinding binding;
-        try
-        {
-            await fixture.ReconnectAcrossParentLossAsync();
-            binding = await bindingReady.Task;
-            await fixture.Remote.DrainCanonicalRecoveryAsync();
-        }
-        finally { fixture.Client.FrameReceived -= ObserveBinding; }
+        await fixture.ReconnectAcrossParentLossAsync();
+        await fixture.Remote.DrainCanonicalRecoveryAsync();
         var snapshot = source.Snapshot;
         var expected = await source.ReadDisplayHistoryAsync(new() { Snapshot = snapshot });
         var bodyReference = Assert.Single(expected.Messages.SelectMany(row => row.ToolPayloads));
@@ -387,7 +373,8 @@ public sealed partial class RemoteCanonicalHistoryTests
         var results = new ConcurrentQueue<(CanonicalReplayControlRequest Request, CanonicalReplayControlMessage Result)>();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePageAndTool = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseChanges = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var originalRetirements = wire.RetirementRequests.Count;
         var openedCount = 0;
         wire.WrapServerControlChannel = (open, channel) =>
@@ -400,7 +387,8 @@ public sealed partial class RemoteCanonicalHistoryTests
                 .Deserialize<MessageChannelRecoveryTicket>()!;
             requests.Enqueue((ticket, read));
             return new ObservedRootServerChannel(channel, channel.Reader,
-                new HeldOrdinaryResultWriter(channel.Writer, read, results, entered, release));
+                new HeldOrdinaryResultWriter(channel.Writer, read, results, entered,
+                    read.Operation == DisplayHistoryOperation.Changes ? releaseChanges : releasePageAndTool));
         };
         wire.WrapOpened = (open, channel) =>
         {
@@ -411,22 +399,23 @@ public sealed partial class RemoteCanonicalHistoryTests
         };
         using var cancellation = new CancellationTokenSource();
         using var waitingCancellation = new CancellationTokenSource();
-        List<Task> operations = [];
+        List<Task> pageAndTool = [];
+        List<Task> changes = [];
         try
         {
             for (var index = 0; index < 3; index++)
-                operations.Add(source.ReadDisplayHistoryAsync(new() { Snapshot = snapshot }, cancellation.Token).AsTask());
+                pageAndTool.Add(source.ReadDisplayHistoryAsync(new() { Snapshot = snapshot }, cancellation.Token).AsTask());
             for (var index = 0; index < 3; index++)
-                operations.Add(source.ReadDisplayToolPayloadAsync(new()
+                pageAndTool.Add(source.ReadDisplayToolPayloadAsync(new()
                 {
                     AgentSessionId = snapshot.AgentSessionId, Payload = bodyReference,
                 }, cancellation.Token).AsTask());
             var cursor = Assert.IsType<AgentCanonicalDisplayResume>(source.CaptureResume()).Applied;
             for (var index = 0; index < 2; index++)
-                operations.Add(fixture.Client.ReadCanonicalReplayControlAsync(binding, fixture.Client.DisplayRuntimeEpoch,
-                    new(cursor, cursor), cancellation.Token));
+                changes.Add(source.ReadCanonicalChangesAsync(new(cursor, cursor), cancellation.Token));
             await entered.Task;
             await opened.Task;
+            wire.Observe("ordinary read ownership: all eight results held");
             Assert.Equal(8, requests.Count);
             Assert.Equal(8, requests.Select(value => value.Ticket.Slot).Distinct().Count());
             Assert.Single(requests.Select(value => value.Ticket.ScopeId).Distinct());
@@ -443,7 +432,7 @@ public sealed partial class RemoteCanonicalHistoryTests
             var disposal = source.DisposeAsync().AsTask();
             Assert.Same(disposal, source.DisposeAsync().AsTask());
             Assert.False(disposal.IsCompleted);
-            Assert.All(operations, operation => Assert.False(operation.IsCompleted));
+            Assert.All(pageAndTool.Concat(changes), operation => Assert.False(operation.IsCompleted));
             Assert.Equal(originalRetirements, wire.RetirementRequests.Count);
             Assert.Equal(8, requests.Count);
             Assert.Equal(8, results.Count);
@@ -464,8 +453,15 @@ public sealed partial class RemoteCanonicalHistoryTests
                 }
                 else Assert.Empty(result.Result.Result!.Value.EnumerateArray());
             }
-            release.TrySetResult();
-            foreach (var operation in operations)
+            releasePageAndTool.TrySetResult();
+            foreach (var operation in pageAndTool)
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
+            wire.Observe("ordinary read ownership: pages and tools retired, changes still held");
+            Assert.False(disposal.IsCompleted);
+            Assert.All(changes, operation => Assert.False(operation.IsCompleted));
+            Assert.Equal(originalRetirements + 6, wire.RetirementRequests.Count);
+            releaseChanges.TrySetResult();
+            foreach (var operation in changes)
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
             await disposal;
             Assert.Equal(8, requests.Count);
@@ -475,7 +471,8 @@ public sealed partial class RemoteCanonicalHistoryTests
         }
         finally
         {
-            release.TrySetResult();
+            releasePageAndTool.TrySetResult();
+            releaseChanges.TrySetResult();
             output.Dispose();
             await output.HistoryProjectionSettled;
         }

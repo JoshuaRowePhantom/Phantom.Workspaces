@@ -121,13 +121,13 @@ internal sealed class McpOAuthCacheCommitCoordinator : IAsyncDisposable
             {
                 generation.Outcome = new ProviderAcquisitionFailed { ErrorCode = AccessErrorCode.PersistenceFailure };
                 generation.Completion.TrySetException(new InvalidOperationException("OAuth cache commit failed."));
-                throw new InvalidOperationException("OAuth cache commit failed.");
+                await generation.Completion.Task.ConfigureAwait(false);
             }
             catch (InvalidOperationException)
             {
                 generation.Outcome = new ProviderAcquisitionFailed { ErrorCode = AccessErrorCode.InvalidGeneration };
                 generation.Completion.TrySetException(new InvalidOperationException("OAuth cache generation is no longer available."));
-                throw new InvalidOperationException("OAuth cache generation is no longer available.");
+                await generation.Completion.Task.ConfigureAwait(false);
             }
         }
         finally

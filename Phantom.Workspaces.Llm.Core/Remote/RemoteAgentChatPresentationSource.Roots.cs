@@ -209,6 +209,11 @@ internal sealed class RemoteAgentChatPresentationSource : IAgentChatPresentation
     {
         lock (this.gate) return this.current.ReadDisplayToolPayloadAsync(request, cancellationToken);
     }
+    internal Task<AgentCanonicalHistoryChange[]> ReadCanonicalChangesAsync(
+        ReadCanonicalDisplayChanges request, CancellationToken cancellationToken)
+    {
+        lock (this.gate) return this.current.ReadCanonicalChangesAsync(request, cancellationToken);
+    }
     public ValueTask ReleaseDisplayHistoryAsync(AgentDisplayHistorySnapshot snapshot,
         CancellationToken cancellationToken = default)
     {

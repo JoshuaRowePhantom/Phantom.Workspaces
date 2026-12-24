@@ -193,7 +193,7 @@ public sealed class McpOAuthCacheCommitCoordinatorTests
             await coordinator.StoreAndPublishAsync(Tokens("uncommitted"), generation, TestContext.Current.CancellationToken));
         var followerFailure = await Assert.ThrowsAsync<InvalidOperationException>(() => follower);
         Assert.Equal("OAuth cache commit failed.", leaderFailure.Message);
-        Assert.Equal(leaderFailure.Message, followerFailure.Message);
+        Assert.Same(leaderFailure, followerFailure);
         Assert.Null(leaderFailure.InnerException);
         Assert.Null(followerFailure.InnerException);
         Assert.Equal(AccessErrorCode.PersistenceFailure, Assert.IsType<ProviderAcquisitionFailed>(generation.Outcome).ErrorCode);
