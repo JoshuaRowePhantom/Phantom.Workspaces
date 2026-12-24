@@ -164,7 +164,7 @@ internal sealed class RemoteAgentChatPresentationSubscription : IAgentChatPresen
             lock (this.gate) after = this.applied!;
             while (after.Version < through.Version)
             {
-                var changes = await this.ReadAsync<AgentCanonicalHistoryChange[]>(DisplayHistoryOperation.Changes,
+                var changes = await this.ReadCanonicalChangesAsync(
                     new ReadCanonicalDisplayChanges(after, through), cancellationToken).ConfigureAwait(false);
                 if (changes.Length == 0) throw new InvalidDataException("Canonical replay ended before its acknowledged frontier.");
                 foreach (var change in changes)
@@ -431,6 +431,10 @@ internal sealed class RemoteAgentChatPresentationSubscription : IAgentChatPresen
         ReadAgentDisplayToolPayloadRequest request,
         CancellationToken cancellationToken = default)
         => await this.ReadAsync<AIContent>(DisplayHistoryOperation.Tool, request, cancellationToken).ConfigureAwait(false);
+
+    internal Task<AgentCanonicalHistoryChange[]> ReadCanonicalChangesAsync(
+        ReadCanonicalDisplayChanges request, CancellationToken cancellationToken)
+        => this.ReadAsync<AgentCanonicalHistoryChange[]>(DisplayHistoryOperation.Changes, request, cancellationToken);
 
     private async Task<T> ReadAsync<T>(
         DisplayHistoryOperation operation,
