@@ -269,11 +269,16 @@ public sealed partial class RemoteCanonicalHistoryTests
     public async Task RawEofCanonicalCatchup_DrainsOwnedControlBeforeRetryingLastAcknowledgedCursor(bool partialFrame)
     {
         await using var wire = await CanonicalRecoveryWire.CreateAsync(TestContext.Current.TestOutputHelper!.WriteLine);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var opens = 0;
-        await using var fixture = await RootFixture.CreateAsync(durable: true, openControl: (channel, _) =>
-            Task.FromResult<IMessageChannel>(Interlocked.Increment(ref opens) == 1
-                ? new FailedControlChannel(channel, partialFrame ? new EndOfStreamException("synthetic EOF") : null)
-                : channel), recoveryWire: wire, realMain: true);
+        await using var fixture = await RootFixture.CreateAsync(durable: true, openControl: async (channel, _) =>
+        {
+            if (Interlocked.Increment(ref opens) != 1) return channel;
+            // Otherwise retirement can cancel the first attempt before it takes the read gate,
+            // leaving the automatic retry blocked on the gate instead.
+            await entered.Task;
+            return new FailedControlChannel(channel, partialFrame ? new EndOfStreamException("synthetic EOF") : null);
+        }, recoveryWire: wire, realMain: true);
         using var output = new ChatOutputHtmlModel([], fixture.Remote.RunningItems, () => false,
             new RecordingChatOutputHtmlSink());
         var source = Assert.IsType<RemoteAgentChatPresentationSource>(fixture.Source);
@@ -281,7 +286,6 @@ public sealed partial class RemoteCanonicalHistoryTests
         await output.DisplayHistoryHydrated;
         var original = output.HistorySlots.ToArray();
         var before = Assert.IsType<AgentCanonicalDisplayResume>(source.CaptureResume());
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reads = 0;
