@@ -1112,8 +1112,7 @@ public sealed class GitWorktreeReviewWorkspaceTabViewModelTests : IDisposable
         var vm = CreateViewModel(entityJson);
         await using (vm)
         {
-            await Dispatcher.UIThread.InvokeAsync(() => { });
-            await vm.RefreshAsync();
+            await vm.CurrentRefresh!;
 
             Assert.Equal("Files changed", vm.FileListHeader);
         }
