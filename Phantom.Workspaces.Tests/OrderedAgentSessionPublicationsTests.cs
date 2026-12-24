@@ -35,6 +35,7 @@ public sealed class OrderedAgentSessionPublicationsTests
         {
             written.TrySetResult();
             await queue.CompleteAsync();
+            await queue.ReleasedAsync();
         }
         Assert.Equal(0, queue.Pending.Records);
         Assert.Equal(0L, queue.Pending.Bytes);
