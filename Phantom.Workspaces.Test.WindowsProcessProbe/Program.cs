@@ -23,6 +23,15 @@ if (args.Length >= 1 && args[0] == "--echo-argv")
     return 0;
 }
 
+var sdkReceipt = Array.IndexOf(args, "--record-sdk-environment");
+if (sdkReceipt >= 0 && sdkReceipt + 1 < args.Length)
+{
+    File.WriteAllLines(args[sdkReceipt + 1],
+        [Environment.GetEnvironmentVariable("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH") ?? "<absent>",
+         Environment.GetEnvironmentVariable("PHANTOM_RECORDING_CHILD") ?? "<absent>"]);
+    return 1; // This recording child deliberately does not speak the SDK protocol.
+}
+
 if (args is ["--record-harness-tool-path-optout"])
 {
     var nested = await WindowsChildProcessTestHarness.RunAsync(new()
@@ -118,6 +127,8 @@ if (args.Length >= 3 && args[0] == "--timeout-leaf")
 {
     using var ready = EventWaitHandle.OpenExisting(args[1]);
     using var release = EventWaitHandle.OpenExisting(args[2]);
+    Console.WriteLine($"timeout-leaf:{ToolPathRegistrationValue()}");
+    Console.Out.Flush();
     ready.Set();
     release.WaitOne();
     return 0;
@@ -133,9 +144,12 @@ if (args.Length >= 4 && args[0] == "--timeout-parent")
         FileName = Environment.ProcessPath!,
         UseShellExecute = false,
         CreateNoWindow = true,
+        RedirectStandardOutput = true,
         ArgumentList = { "--timeout-leaf", args[2], args[3] },
     }) ?? throw new InvalidOperationException("Timeout descendant launch failed.");
     descendantReady.WaitOne();
+    Console.WriteLine($"timeout-child:{ToolPathRegistrationValue()}");
+    Console.WriteLine(await descendant.StandardOutput.ReadLineAsync());
     Console.WriteLine($"TIMEOUT_DESCENDANT:{descendant.Id}");
     Console.Out.Flush();
     ready.Set();
@@ -352,7 +366,10 @@ static async Task<WindowsChildProcessProbeResult> RunFailFastAsync(
 }
 
 static void ReportToolPathRegistration() =>
-    Console.WriteLine($"tool-path-registration:{Environment.GetEnvironmentVariable("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH")}");
+    Console.WriteLine($"tool-path-registration:{ToolPathRegistrationValue()}");
+
+static string ToolPathRegistrationValue() =>
+    Environment.GetEnvironmentVariable("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH") ?? "<absent>";
 
 static async Task<WindowsChildProcessProbeResult> RunDirectCreateProcessAsync(
     WindowsProcessPathCategory pathCategory,
@@ -450,10 +467,14 @@ static async Task<WindowsChildProcessProbeResult> RunTimeoutTreeAsync(
     using var process = Process.Start(startInfo)
         ?? throw new InvalidOperationException("Timeout child launch failed.");
     readyEvent.WaitOne();
+    var childEnvironment = await process.StandardOutput.ReadLineAsync();
+    var descendantEnvironment = await process.StandardOutput.ReadLineAsync();
     var descendantLine = await process.StandardOutput.ReadLineAsync()
         ?? throw new InvalidDataException("Timeout descendant did not report readiness.");
     var descendantId = descendantLine["TIMEOUT_DESCENDANT:".Length..];
     Console.WriteLine($"TIMEOUT_READY:{process.Id}:{descendantId}");
+    Console.WriteLine(childEnvironment);
+    Console.WriteLine(descendantEnvironment);
     Console.Out.Flush();
     await process.WaitForExitAsync();
     throw new InvalidOperationException("The timeout process tree was unexpectedly released.");
@@ -916,6 +937,7 @@ static async Task<WindowsChildProcessProbeResult> RunProcessRunnerTimeoutTreeAsy
     var time = new ManualTimeoutTimeProvider();
     using var cancellation = new CancellationTokenSource();
     using var outputObserved = new ManualResetEventSlim(false);
+    var environmentReceipts = new List<string>();
     uint? descendantId = null;
     var run = ProcessRunner.RunProcessAsync(
         new RunProcessParameters(
@@ -930,6 +952,8 @@ static async Task<WindowsChildProcessProbeResult> RunProcessRunnerTimeoutTreeAsy
                 TimeProvider = time,
                 StandardOutputObserver = line =>
                 {
+                    if (line.StartsWith("timeout-", StringComparison.Ordinal))
+                        environmentReceipts.Add(line);
                     if (line.StartsWith("TIMEOUT_DESCENDANT:", StringComparison.Ordinal))
                     {
                         descendantId = uint.Parse(
@@ -971,6 +995,7 @@ static async Task<WindowsChildProcessProbeResult> RunProcessRunnerTimeoutTreeAsy
         null,
         unchecked((int)0xC000013A),
         timedOut: !cancel,
+        standardOutput: string.Join(Environment.NewLine, environmentReceipts),
         ready: true,
         jobConfigured: observer.Succeeded(ProcessRunnerWindowsStage.ConfigureJob),
         jobAssigned: observer.Succeeded(ProcessRunnerWindowsStage.AssignJob),

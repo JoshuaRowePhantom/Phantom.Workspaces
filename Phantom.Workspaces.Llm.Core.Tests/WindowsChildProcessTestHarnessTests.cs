@@ -110,10 +110,27 @@ public sealed class WindowsChildProcessTestHarnessTests
         Assert.True(result.CleanupCompleted);
         Assert.True(result.ChildExitObserved);
         Assert.True(result.DescendantExitObserved);
+        Assert.Contains("timeout-child:false", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("timeout-leaf:false", result.StandardOutput, StringComparison.Ordinal);
         Assert.True(result.JobHandleClosed);
         Assert.True(result.ProcessHandleClosed);
         Assert.True(result.ThreadHandleClosed);
         Assert.Equal("0xC000013A", result.UnsignedNtStatus);
+    }
+
+    [Fact]
+    public async Task WindowsChildProcessHarness_CancelledTree_ChildrenRecordedOptOutBeforeCancellation()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var result = await WindowsChildProcessTestHarness.RunAsync(
+            Request(WindowsProbeScenario.ProcessRunnerCancellationTree));
+        Assert.Equal("Cancellation", result.FailureStage);
+        Assert.True(result.ChildExitObserved);
+        Assert.True(result.DescendantExitObserved);
+        Assert.Contains("timeout-child:false", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("timeout-leaf:false", result.StandardOutput, StringComparison.Ordinal);
     }
 
     private static WindowsChildProcessProbeRequest Request(WindowsProbeScenario scenario) => new()

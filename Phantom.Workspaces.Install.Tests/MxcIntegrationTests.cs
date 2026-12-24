@@ -1574,18 +1574,31 @@ internal static class MxcRepositoryTestSupport
             result.ActiveJobProcessesAfterCleanup);
     }
 
-    internal static RunProcessParameters CreateContainedParameters(ProcessStartInfo startInfo, InvocationOptions options) =>
-        new RunProcessParameters(
+    internal static RunProcessParameters CreateContainedParameters(ProcessStartInfo startInfo, InvocationOptions options)
+    {
+        var environment = new Dictionary<string, string>
+        {
+            ["PATH"] = startInfo.Environment["PATH"] ?? string.Empty,
+            ["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false",
+        };
+        if (options.DotNetCliHome is { } cliHome)
+        {
+            environment["DOTNET_CLI_HOME"] = cliHome;
+            environment["DOTNET_GENERATE_ASPNET_CERTIFICATE"] = "false";
+            environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            environment["DOTNET_NOLOGO"] = "1";
+            environment["MSBUILDDISABLENODEREUSE"] = "1";
+            environment["TEMP"] = Path.GetDirectoryName(cliHome)!;
+            environment["TMP"] = environment["TEMP"];
+        }
+
+        return new RunProcessParameters(
             Command: startInfo.FileName,
             Arguments: startInfo.ArgumentList.ToArray(),
             KillOnClose: KillOnCloseAction.KillTree,
             WorkingDirectory: startInfo.WorkingDirectory,
             Timeout: options.Timeout,
-            EnvironmentVariables: new Dictionary<string, string>
-            {
-                ["PATH"] = startInfo.Environment["PATH"] ?? string.Empty,
-                ["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false",
-            })
+            EnvironmentVariables: environment)
         {
             WindowsTestOptions = new()
             {
@@ -1596,6 +1609,7 @@ internal static class MxcRepositoryTestSupport
                 TimeoutEvidenceProcessOpener = options.TimeoutEvidenceProcessOpener,
             },
         };
+    }
 
     internal static void AssertExclusivelyOpenable(string path)
     {
@@ -1917,6 +1931,7 @@ internal static class MxcRepositoryTestSupport
 
     internal sealed record InvocationOptions
     {
+        internal string? DotNetCliHome { get; init; }
         internal required TimeSpan Timeout { get; init; }
         internal CancellationToken CancellationToken { get; init; }
         internal TimeProvider TimeProvider { get; init; } = TimeProvider.System;

@@ -8,6 +8,30 @@ namespace Phantom.Workspaces.Install.Tests;
 public sealed class HelperOutputCopyTests
 {
     [Fact]
+    public async Task CopyHelper_BuiltInCommandRoute_ReceivesFreshOwnedSdkHomeAndOptOut()
+    {
+        await using var fixture = new MxcRepositoryTestSupport.TestDirectory(compact: true);
+        var project = Path.Combine(fixture.Path, "recorder.proj");
+        var receipt = Path.Combine(fixture.Path, "recording.txt");
+        var cliHome = Path.Combine(fixture.Path, "cli");
+        Assert.False(Directory.Exists(cliHome));
+        await File.WriteAllTextAsync(project, """
+            <Project>
+              <Target Name="CopyTestHelperOutput">
+                <WriteLinesToFile File="$(MSBuildProjectDirectory)/recording.txt"
+                                  Lines="$(DOTNET_ADD_GLOBAL_TOOLS_TO_PATH);$(DOTNET_CLI_HOME)"
+                                  Overwrite="true" />
+              </Target>
+            </Project>
+            """);
+
+        var result = await InvokeCopyTargetAsync(project, cliHome, []);
+
+        Assert.True(result.ExitCode == 0, result.StandardOutput + result.StandardError);
+        Assert.Equal(["false", cliHome], await File.ReadAllLinesAsync(receipt));
+    }
+
+    [Fact]
     public async Task CompactDirectory_PreservesIdentifierBitsIsolationAndCleanup()
     {
         const string alphabet = "abcdefghijklmnopqrstuvwxyz234567";
@@ -143,8 +167,9 @@ public sealed class HelperOutputCopyTests
                 "-p:RuntimeIdentifier=win-x64",
             }
             : Array.Empty<string>();
+        var cliHome = Path.Combine(fixture.Path, "cli");
         var restore = await MxcRepositoryTestSupport.InvokeAsync(
-            "dotnet", ["restore", consumerPath, "--nologo", .. properties]);
+            "dotnet", CopySdkOptions(cliHome), ["restore", consumerPath, "--nologo", .. properties]);
         Assert.True(restore.ExitCode == 0, restore.StandardOutput + restore.StandardError);
         var producerOutput = await EvaluateAsync(producer, properties);
         var consumerOutput = await EvaluateAsync(consumerPath, properties);
@@ -166,8 +191,7 @@ public sealed class HelperOutputCopyTests
         foreach (var (relativePath, contents) in payload)
             WriteFile(producerOutput, relativePath, contents);
 
-        var result = await MxcRepositoryTestSupport.InvokeAsync(
-            "dotnet", ["msbuild", consumerPath, "-nologo", "-t:CopyTestHelperOutput", .. properties]);
+        var result = await InvokeCopyTargetAsync(consumerPath, cliHome, properties);
         Assert.True(result.ExitCode == 0, result.StandardOutput + result.StandardError);
         var destination = Path.Combine(
             consumerOutput, (string?)reference.Attribute("TestHelperDestination") ?? "");
@@ -264,6 +288,14 @@ public sealed class HelperOutputCopyTests
                 ordinary.GetProperty("TargetDir").GetString()!);
         }
     }
+
+    private static MxcRepositoryTestSupport.InvocationOptions CopySdkOptions(string cliHome) =>
+        new() { Timeout = TimeSpan.FromMinutes(10), DotNetCliHome = cliHome };
+
+    private static Task<MxcRepositoryTestSupport.ProcessResult> InvokeCopyTargetAsync(
+        string project, string cliHome, string[] properties) =>
+        MxcRepositoryTestSupport.InvokeAsync("dotnet", CopySdkOptions(cliHome),
+            ["msbuild", project, "-nologo", "-t:CopyTestHelperOutput", .. properties]);
 
     private static async Task<string> EvaluateAsync(
         string project,
