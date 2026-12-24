@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Avalonia.Threading;
 using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Llm.Interfaces.Authorization;
+using Phantom.Workspaces.Services.Authorization;
 
 namespace Phantom.Workspaces.ViewModels;
 
@@ -102,7 +103,11 @@ public sealed class AuthorizationRequestRowsViewModel : IDisposable
         {
             if (!this.keyedRows.TryGetValue(value.Identifier, out var row))
             {
-                row = new AuthorizationRequestRowViewModel { Registry = this.Registry };
+                row = new AuthorizationRequestRowViewModel
+                {
+                    Registry = this.Registry,
+                    CaptureDisplayedDecision = this.Registry is UserAuthorizationRegistry ? this.CaptureDisplayedDecision : null,
+                };
                 this.keyedRows.Add(value.Identifier, row);
                 row.PropertyChanged += this.OnRowPropertyChanged;
             }
@@ -111,6 +116,51 @@ public sealed class AuthorizationRequestRowsViewModel : IDisposable
             finally { this.projecting = false; }
         }
         this.Project();
+    }
+
+    private Action? CaptureDisplayedDecision(AuthorizationRequestRowViewModel anchor, PendingAuthorizationIntent intent)
+    {
+        if (this.disposed || !this.Rows.Contains(anchor)) { return null; }
+        var rowsAtClick = this.Rows.Where(row => row.CanAct && row.State == UserAuthorizationState.Pending)
+            .ToDictionary(row => row.Identifier);
+        if (!rowsAtClick.ContainsKey(anchor.Identifier)) { return null; }
+        var frozen = rowsAtClick.Values.Select(row => row.CaptureSelection()).ToArray();
+        var selected = frozen.Single(entry => entry.Identifier == anchor.Identifier);
+        return () =>
+        {
+            var results = ((UserAuthorizationRegistry)this.Registry).DecideDisplayedPending(intent, selected, frozen);
+            if (results[0].Admission != PendingAuthorizationAdmission.Submitted)
+            {
+                anchor.AdmissionStatus = "Not submitted: the selected request changed or is no longer eligible.";
+                return;
+            }
+
+            var submitted = results.Count(result => result.Admission == PendingAuthorizationAdmission.Submitted);
+            var skipped = results.Count - submitted;
+            var decision = intent == PendingAuthorizationIntent.Allow ? "Allow" : "Deny";
+            anchor.AdmissionStatus = $"{decision} submitted for {submitted} request(s); {skipped} other displayed pending request(s) not submitted.";
+            foreach (var result in results.Skip(1))
+            {
+                var peer = rowsAtClick[result.Identifier];
+                switch (result.Admission)
+                {
+                    case PendingAuthorizationAdmission.Submitted:
+                        peer.AdmissionStatus = intent == PendingAuthorizationIntent.Allow
+                            ? "Allow submitted for this request only." : "Deny submitted.";
+                        break;
+                    case PendingAuthorizationAdmission.IncompatibleSelection:
+                        peer.AdmissionStatus = "Not submitted: source or approval selection is incompatible.";
+                        break;
+                    case PendingAuthorizationAdmission.Stale:
+                    case PendingAuthorizationAdmission.Inert:
+                        if (peer.State == UserAuthorizationState.Pending)
+                        {
+                            peer.AdmissionStatus = "Not submitted: the request changed.";
+                        }
+                        break;
+                }
+            }
+        };
     }
 
     private void Project()

@@ -595,10 +595,22 @@ public sealed partial class ChatOutputHtmlModel
     {
         try
         {
-            // A request already posted for a retired projection may outlive its capture.
-            if (this.liveToolDisclosure?.Find(target, capture) is { } content)
-                await this.FormatToolBodyAsync(target, capture.Reference, content,
-                    JsonSerializer.Serialize(capture)).ConfigureAwait(false);
+            if (!this.IsActive || this.liveToolDisclosure is not { } disclosure) return;
+            var expected = JsonSerializer.Serialize(capture);
+            if (disclosure.Find(target, capture) is { } content)
+            {
+                await this.FormatToolBodyAsync(target, capture.Reference, content, expected).ConfigureAwait(false);
+            }
+            else
+            {
+                // Retired replies are ignored by the exact DOM marker check. If the marker is
+                // still mounted, settle its request without switching to historical hydration.
+                await this.PublishToolBodyPatchAsync(new(target, target, capture.Reference.Revision, "", "", null)
+                {
+                    ExpectedDisplayPayload = expected,
+                    DisplayFailureHtml = ChatOutputLazyToolBody.LiveUnavailable(target, expected),
+                }).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (this.cancellation.IsCancellationRequested) { }
         catch (Exception error) { this.ReportDisplayFailure(error); }

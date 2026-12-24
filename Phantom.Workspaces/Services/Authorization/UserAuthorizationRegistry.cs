@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using Phantom.Workspaces.Llm.Interfaces.Access;
+using Phantom.Workspaces.Llm.Interfaces.Access.Execution;
 using Phantom.Workspaces.Llm.Interfaces.Authorization;
 
 namespace Phantom.Workspaces.Services.Authorization;
@@ -13,6 +14,15 @@ internal sealed record UserAuthorizationDecision
     public required CredentialSourceIdentifier Source { get; init; }
     public required UserAuthorizationPrimaryActionKind PrimaryAction { get; init; }
 }
+
+internal sealed record CredentialCohortIdentity(
+    AccessRequestorIdentifier Requestor, AccessRequestorKind RequestorKind,
+    CredentialUseKind UseKind, CredentialUseFingerprint Purpose, CredentialUseLineage Lineage,
+    CredentialLineageIdentifier Destination, CredentialReference Credential);
+
+internal sealed record CredentialCohortSource(
+    CredentialSourceKind Kind, CredentialProviderKind Provider, LogicalCredentialIdentifier Configuration,
+    CredentialAccountIdentifier? Account, ProviderProtocolKind? Protocol);
 
 public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
 {
@@ -74,39 +84,132 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
             var primaryAction = sourceOption.Usability == CredentialSourceUsability.Usable
                 ? UserAuthorizationPrimaryActionKind.Allow
                 : UserAuthorizationPrimaryActionKind.Perform;
-            updated = snapshot with
-            {
-                Revision = snapshot.Revision + 1,
-                State = state,
-                SelectedMemory = memory,
-                SelectedSource = source,
-                PrimaryAction = null,
-                CanAct = false,
-                SafeStatus = Status(state),
-            };
-            row.Snapshot = updated;
-            if (row.Completion.Task.IsCompleted && state == UserAuthorizationState.Performing)
-            {
-                row.Completion = NewCompletion();
-            }
-
-            row.Decisions.Writer.TryWrite(new UserAuthorizationDecision
-            {
-                Identifier = updated.Identifier,
-                Revision = updated.Revision,
-                State = updated.State,
-                Memory = memoryOption.Scope,
-                Source = source,
-                PrimaryAction = primaryAction,
-            });
-            if (state != UserAuthorizationState.Performing)
-            {
-                row.Completion.TrySetResult(Completion(updated));
-            }
+            updated = Admit(row, state, memoryOption.Identifier, memoryOption.Scope, source, primaryAction);
         }
 
         this.Notify(updated);
         return Task.CompletedTask;
+    }
+
+    internal IReadOnlyList<PendingAuthorizationResult> DecideDisplayedPending(
+        PendingAuthorizationIntent intent,
+        PendingAuthorizationSelection anchor,
+        IReadOnlyList<PendingAuthorizationSelection> displayed)
+    {
+        var decisions = new List<PendingAuthorizationResult>();
+        var updates = new List<UserAuthorizationSnapshot>();
+        lock (this.gate)
+        {
+            ObjectDisposedException.ThrowIf(this.disposed, this);
+            var peers = displayed.Where(entry => entry.Identifier != anchor.Identifier)
+                .DistinctBy(entry => entry.Identifier).ToArray();
+            var anchorRejection = this.CheckPending(anchor, out var anchorRow);
+            var anchorMemory = anchorRow?.Snapshot.MemoryOptions.SingleOrDefault(option => option.Identifier == anchor.Memory);
+            var anchorSource = anchorRow?.Snapshot.SourceOptions.SingleOrDefault(option => option.Identifier == anchor.Source);
+            if (anchorRejection is null && (!displayed.Contains(anchor) ||
+                (intent == PendingAuthorizationIntent.Allow &&
+                    (anchorMemory is null || anchorSource?.Usability != CredentialSourceUsability.Usable))))
+            {
+                anchorRejection = PendingAuthorizationAdmission.IncompatibleSelection;
+            }
+
+            decisions.Add(new(anchor.Identifier, anchorRejection ?? PendingAuthorizationAdmission.Submitted));
+            if (anchorRejection is not null)
+            {
+                decisions.AddRange(peers.Select(peer =>
+                    new PendingAuthorizationResult(peer.Identifier, PendingAuthorizationAdmission.AnchorRejected)));
+                return decisions;
+            }
+
+            var acting = anchorRow!;
+            updates.Add(AdmitPending(acting, intent, anchorMemory, anchor.Source));
+            foreach (var peer in peers)
+            {
+                var rejection = this.CheckPending(peer, out var row);
+                if (rejection is null)
+                {
+                    var candidate = row!;
+                    ReleaseMemoryOptionDescriptor? peerMemory = null;
+                    if (acting.CohortIdentity is null || acting.CohortIdentity != candidate.CohortIdentity)
+                    {
+                        rejection = PendingAuthorizationAdmission.DifferentUse;
+                    }
+                    else if (intent == PendingAuthorizationIntent.Allow)
+                    {
+                        peerMemory = candidate.Snapshot.MemoryOptions.FirstOrDefault(option => option.Scope == ReleaseMemoryScopeKind.AllowOnce);
+                        if (peerMemory is null || (peer.ExplicitMemory && peer.Memory != peerMemory.Identifier) ||
+                            !candidate.Snapshot.MemoryOptions.Any(option => option.Identifier == peer.Memory) ||
+                            !candidate.Snapshot.SourceOptions.Any(option => option.Identifier == peer.Source &&
+                                option.Usability == CredentialSourceUsability.Usable) ||
+                            !acting.CohortSources.TryGetValue(anchor.Source, out var sourceBinding) ||
+                            !candidate.CohortSources.TryGetValue(peer.Source, out var peerBinding) ||
+                            sourceBinding != peerBinding)
+                        {
+                            rejection = PendingAuthorizationAdmission.IncompatibleSelection;
+                        }
+                    }
+                    if (rejection is null)
+                    {
+                        updates.Add(AdmitPending(candidate, intent, peerMemory, peer.Source));
+                    }
+                }
+                decisions.Add(new(peer.Identifier, rejection ?? PendingAuthorizationAdmission.Submitted));
+            }
+        }
+
+        foreach (var updated in updates) { this.Notify(updated); }
+        return decisions;
+    }
+
+    private PendingAuthorizationAdmission? CheckPending(PendingAuthorizationSelection entry, out Row? row)
+    {
+        if (!this.rows.TryGetValue(entry.Identifier, out row)) { return PendingAuthorizationAdmission.Inert; }
+        if (row.Snapshot.Revision != entry.Revision) { return PendingAuthorizationAdmission.Stale; }
+        return row.Snapshot.CanAct && row.Snapshot.State == UserAuthorizationState.Pending
+            ? null : PendingAuthorizationAdmission.Inert;
+    }
+
+    private static UserAuthorizationSnapshot AdmitPending(
+        Row row, PendingAuthorizationIntent intent, ReleaseMemoryOptionDescriptor? memory, CredentialSourceIdentifier source) =>
+        intent == PendingAuthorizationIntent.Deny
+            ? Admit(row, UserAuthorizationState.Denied, row.Snapshot.SelectedMemory, ReleaseMemoryScopeKind.AllowOnce,
+                row.Snapshot.SelectedSource, UserAuthorizationPrimaryActionKind.Allow)
+            : Admit(row, UserAuthorizationState.Performing, memory!.Identifier, memory.Scope, source,
+                UserAuthorizationPrimaryActionKind.Allow);
+
+    private static UserAuthorizationSnapshot Admit(
+        Row row, UserAuthorizationState state, ReleaseMemoryOptionIdentifier memory, ReleaseMemoryScopeKind scope,
+        CredentialSourceIdentifier source, UserAuthorizationPrimaryActionKind primaryAction)
+    {
+        var updated = row.Snapshot with
+        {
+            Revision = row.Snapshot.Revision + 1,
+            State = state,
+            SelectedMemory = memory,
+            SelectedSource = source,
+            PrimaryAction = null,
+            CanAct = false,
+            SafeStatus = Status(state),
+        };
+        row.Snapshot = updated;
+        if (row.Completion.Task.IsCompleted && state == UserAuthorizationState.Performing)
+        {
+            row.Completion = NewCompletion();
+        }
+        row.Decisions.Writer.TryWrite(new UserAuthorizationDecision
+        {
+            Identifier = updated.Identifier,
+            Revision = updated.Revision,
+            State = updated.State,
+            Memory = scope,
+            Source = source,
+            PrimaryAction = primaryAction,
+        });
+        if (state != UserAuthorizationState.Performing)
+        {
+            row.Completion.TrySetResult(Completion(updated));
+        }
+        return updated;
     }
 
     public Task<UserAuthorizationCompletion> WaitForCompletionAsync(
@@ -120,7 +223,8 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
         }
     }
 
-    internal void Add(UserAuthorizationSnapshot snapshot)
+    internal void Add(UserAuthorizationSnapshot snapshot, CredentialCohortIdentity? cohortIdentity = null,
+        IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource>? cohortSources = null)
     {
         var frozen = snapshot with
         {
@@ -134,7 +238,12 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
         lock (this.gate)
         {
             ObjectDisposedException.ThrowIf(this.disposed, this);
-            this.rows.Add(snapshot.Identifier, new Row { Snapshot = frozen });
+            this.rows.Add(snapshot.Identifier, new Row
+            {
+                Snapshot = frozen, CohortIdentity = cohortIdentity,
+                InitialCohortSources = cohortSources ?? new Dictionary<CredentialSourceIdentifier, CredentialCohortSource>(),
+                CohortSources = cohortSources ?? new Dictionary<CredentialSourceIdentifier, CredentialCohortSource>(),
+            });
         }
 
         this.Notify(frozen);
@@ -154,7 +263,8 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
     internal bool UpdateSources(
         UserAuthorizationRequestIdentifier identifier,
         long expectedRevision,
-        IReadOnlyList<CredentialSourceChoiceDescriptor> sources)
+        IReadOnlyList<CredentialSourceChoiceDescriptor> sources,
+        IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource>? refreshedBindings = null)
     {
         UserAuthorizationSnapshot updated;
         lock (this.gate)
@@ -174,6 +284,9 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
                     ? UserAuthorizationPrimaryActionKind.Allow : UserAuthorizationPrimaryActionKind.Perform,
             };
             row.Snapshot = updated;
+            row.CohortSources = row.InitialCohortSources.Where(entry =>
+                refreshedBindings?.TryGetValue(entry.Key, out var refreshed) == true && refreshed == entry.Value)
+                .ToDictionary(entry => entry.Key, entry => entry.Value);
         }
 
         this.Notify(updated);
@@ -299,6 +412,9 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
     private sealed class Row
     {
         public required UserAuthorizationSnapshot Snapshot { get; set; }
+        public CredentialCohortIdentity? CohortIdentity { get; init; }
+        public required IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource> InitialCohortSources { get; init; }
+        public required IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource> CohortSources { get; set; }
         public TaskCompletionSource<UserAuthorizationCompletion> Completion { get; set; } = NewCompletion();
         public Channel<UserAuthorizationDecision> Decisions { get; } = Channel.CreateUnbounded<UserAuthorizationDecision>(
             new UnboundedChannelOptions { AllowSynchronousContinuations = false });

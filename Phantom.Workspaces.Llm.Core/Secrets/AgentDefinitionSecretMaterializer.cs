@@ -1,6 +1,7 @@
 using System.Linq;
 using AgentSchema;
 using Phantom.Workspaces.Llm.Interfaces.Access;
+using Phantom.Workspaces.Llm.Mcp;
 
 namespace Phantom.Workspaces.Llm.Secrets;
 
@@ -59,7 +60,12 @@ public sealed class AgentDefinitionSecretMaterializer
             () => services.AccessPresentationScope,
             serverScope: true,
             parentResolver,
-            services.DeferredSecretReferences);
+            services.DeferredSecretReferences,
+            tool.Connection is ApiKeyConnection { Endpoint: { } endpointText } &&
+                !endpointText.Contains("${", StringComparison.Ordinal) &&
+                Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) && endpoint.Scheme == Uri.UriSchemeHttps
+                    ? McpBrokerClientTransport.BoundDestination(tool, endpoint) : null,
+            SafeApprovalLabel.FromLiveName(tool.ServerName) ?? SafeApprovalLabel.FromLiveName(tool.Name));
     }
 
     private async Task<MaterializedAgentDefinition> MaterializeScopeAsync(
@@ -73,7 +79,9 @@ public sealed class AgentDefinitionSecretMaterializer
         Func<AccessPresentationScope>? presentationScopeProvider,
         bool serverScope,
         ISecretPlaceholderResolver? parentResolver = null,
-        IReadOnlyCollection<string>? deferredReferences = null)
+        IReadOnlyCollection<string>? deferredReferences = null,
+        CredentialLineageIdentifier? cohortDestination = null,
+        SafeApprovalLabel? liveRequester = null)
     {
         var resolver = new SecretPlaceholderResolver(parentResolver);
         var handles = new Dictionary<SecretUsage, string>(ReferenceEqualityComparer.Instance);
@@ -91,7 +99,7 @@ public sealed class AgentDefinitionSecretMaterializer
                 var usage = usages[occurrence];
                 var outcome = await (accessBroker ?? throw new InvalidOperationException("MCP credential access is unavailable.")).AcquireAsync(
                     CreateRequest(usage, lineage, occurrence, presentationScopeProvider?.Invoke() ?? presentationScope, requestor, parentUse,
-                        serverScope ? CredentialUseKind.Mcp : CredentialUseKind.Manifest),
+                        serverScope ? CredentialUseKind.Mcp : CredentialUseKind.Manifest, cohortDestination, liveRequester),
                     cancellationToken).ConfigureAwait(false);
                 if (outcome is AccessDenied<StoredSecretAccessResult> or AccessCancelled<StoredSecretAccessResult>)
                 {
@@ -137,7 +145,9 @@ public sealed class AgentDefinitionSecretMaterializer
         AccessPresentationScope presentationScope,
         AccessRequestor? suppliedRequestor,
         CredentialUseDescriptor? parentUse,
-        CredentialUseKind useKind)
+        CredentialUseKind useKind,
+        CredentialLineageIdentifier? cohortDestination,
+        SafeApprovalLabel? liveRequester)
     {
         var requestor = suppliedRequestor ?? new AccessRequestor
         {
@@ -191,6 +201,8 @@ public sealed class AgentDefinitionSecretMaterializer
             Use = new CredentialUseDescriptor
             {
                 Kind = useKind,
+                CohortDestination = cohortDestination,
+                LiveRequester = liveRequester,
                 Lineage = useLineage,
                 Fingerprint = CredentialIdentityFactory.CreateUseFingerprint(
                     useKind, useLineage, requestor.Identifier,

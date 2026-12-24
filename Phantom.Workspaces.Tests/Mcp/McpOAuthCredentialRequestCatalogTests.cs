@@ -15,7 +15,26 @@ namespace Phantom.Workspaces.Tests.Mcp;
 public sealed class McpOAuthCredentialRequestCatalogTests
 {
     [Fact]
-    public async Task McpOAuthCatalog_AfterManifestMaterialization_PreservesConfidentialNestedSecretReference()
+    public void McpOAuthCatalog_UnsafePrimaryServerName_UsesAliasWithoutChangingDestinationIdentity()
+    {
+        var catalog = new McpOAuthCredentialRequestCatalog([Configuration(false)]);
+        var context = StoredSecretAccessExecutorTests.NamedMcpRequest();
+        McpTool ToolWithAlias() => new()
+        {
+            Name = "Example alias",
+            ServerName = Guid.NewGuid().ToString(),
+            Connection = Tool(false).Connection,
+        };
+        var first = catalog.CreateRequest(ToolWithAlias(), context.Requestor, context.Use, context.PresentationScope)!;
+        var second = catalog.CreateRequest(ToolWithAlias(), context.Requestor, context.Use, context.PresentationScope)!;
+        Assert.Equal("Example alias", first.Use.LiveRequester?.Value);
+        Assert.Equal(first.Use.LiveRequester, second.Use.LiveRequester);
+        Assert.NotNull(first.Use.CohortDestination);
+        Assert.NotEqual(first.Use.CohortDestination, second.Use.CohortDestination);
+    }
+
+    [Fact]
+    public async Task McpOAuthCatalog_DirectAndDeferredCredentialUse_PreservesSafeNamesAndBoundIdentity()
     {
         var definition = AgentDefinition.FromJson("""
         {
@@ -35,7 +54,7 @@ public sealed class McpOAuthCredentialRequestCatalogTests
         }
         """)!;
         var broker = new Mock<IAccessBroker>(MockBehavior.Strict);
-        var context = StoredSecretAccessExecutorTests.Request();
+        var context = StoredSecretAccessExecutorTests.NamedMcpRequest();
         await using var materialized = await new AgentDefinitionSecretMaterializer().MaterializeAsync(
             definition,
             broker.Object,
@@ -43,6 +62,8 @@ public sealed class McpOAuthCredentialRequestCatalogTests
             TestContext.Current.CancellationToken);
         var tool = Assert.IsAssignableFrom<McpTool>(Assert.Single(Assert.IsType<PromptAgent>(materialized.Definition).Tools!));
         var catalog = new McpOAuthCredentialRequestCatalog([Configuration(true)]);
+        var originalTool = Assert.IsAssignableFrom<McpTool>(Assert.Single(Assert.IsType<PromptAgent>(definition).Tools!));
+        var direct = catalog.CreateRequest(originalTool, context.Requestor, context.Use, context.PresentationScope);
 
         var request = catalog.CreateRequest(
             tool,
@@ -51,6 +72,14 @@ public sealed class McpOAuthCredentialRequestCatalogTests
             context.PresentationScope);
 
         Assert.NotNull(request);
+        Assert.NotNull(direct);
+        Assert.NotNull(request.Use.CohortDestination);
+        Assert.Equal(direct.Use.CohortDestination, request.Use.CohortDestination);
+        Assert.Equal(direct.Use.Fingerprint, request.Use.Fingerprint);
+        Assert.Equal(direct.Credential, request.Credential);
+        Assert.Equal("oauth-tool", request.Use.LiveRequester?.Value);
+        Assert.Equal("Example Design", request.Use.Lineage.ApprovalOrigin?.Session?.Name.Value);
+        Assert.Equal(context.Use.Lineage.ApprovalOrigin?.Credential, request.Use.Lineage.ApprovalOrigin?.Credential);
         Assert.Equal("private-client-secret",
             Assert.IsType<ConfidentialOAuthClient>(request.ClientAuthentication).ClientSecret.Name);
         Assert.False(materialized.Resolver.TryResolve("${SECRET:private-client-secret}", out _));
@@ -109,6 +138,7 @@ public sealed class McpOAuthCredentialRequestCatalogTests
             .CreateRequest(Tool(false), context.Requestor, context.Use, context.PresentationScope)!;
         Assert.NotEqual(first.Credential.LogicalIdentifier, other.Credential.LogicalIdentifier);
         Assert.NotEqual(first.Use.Fingerprint, other.Use.Fingerprint);
+        Assert.NotEqual(first.Use.CohortDestination, other.Use.CohortDestination);
     }
 
     [Theory]

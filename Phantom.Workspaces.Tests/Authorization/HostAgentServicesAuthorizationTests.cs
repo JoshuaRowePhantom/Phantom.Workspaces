@@ -141,7 +141,9 @@ public sealed class HostAgentServicesAuthorizationTests(ITestOutputHelper output
         Assert.False(row.IsBootstrapBlocking);
         Assert.Contains(row.MemoryOptions, option => option.Scope == ReleaseMemoryScopeKind.SessionIdentity);
         Assert.Contains(row.MemoryOptions, option => option.Scope == ReleaseMemoryScopeKind.KeyInSession);
-        Assert.Equal(optionalServer ? "Connect secret-gated" : "Use manifest secret", row.UseDisplayName);
+        Assert.Equal(optionalServer ? CredentialUseKind.Mcp : CredentialUseKind.Manifest, row.UseNames!.Kind);
+        Assert.Contains("needs 'HOST_COMPOSITION_SECRET'", row.UseDisplayName);
+        if (optionalServer) { Assert.Contains("MCP server 'secret-gated'", row.UseDisplayName); }
         await using var lease = optionalServer
             ? await pending.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)
             : null;

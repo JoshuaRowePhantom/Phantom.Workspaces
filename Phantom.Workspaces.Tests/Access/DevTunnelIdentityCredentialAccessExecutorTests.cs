@@ -163,7 +163,8 @@ public sealed class DevTunnelIdentityCredentialAccessExecutorTests
         var child = await fixture.ApplyParentAsync(parent);
         Assert.Equal(0, fixture.Executions);
         Assert.False(pending.IsCompleted);
-        Assert.Equal(parent.UseDisplayName, child.UseDisplayName);
+        Assert.Equal(parent.UseNames?.Kind, child.UseNames?.Kind);
+        Assert.Equal(parent.UseNames?.Session, child.UseNames?.Session);
         Assert.True(child.IsBootstrapBlocking);
 
         await fixture.ApplyAsync(child);

@@ -59,7 +59,11 @@ internal sealed class McpBrokerClientTransport : IClientTransport, IAsyncDisposa
         };
         var lineage = services.AccessUse?.Lineage ?? services.AccessLineage ?? new CredentialUseLineage();
         lineage = WithOrigin(lineage, tool);
-        var use = CreateUse(requestor, lineage, services.AccessUse);
+        var use = CreateUse(requestor, lineage, services.AccessUse) with
+        {
+            CohortDestination = BoundDestination(tool, endpoint),
+            LiveRequester = SafeApprovalLabel.FromLiveName(tool.ServerName) ?? SafeApprovalLabel.FromLiveName(tool.Name),
+        };
         IAsyncDisposable credential;
         HttpMessageHandler handler;
         if (string.Equals(connection.AuthenticationMode, PhantomAgentSchema.EntraPinnedAuthenticationMode, StringComparison.OrdinalIgnoreCase))
@@ -161,7 +165,11 @@ internal sealed class McpBrokerClientTransport : IClientTransport, IAsyncDisposa
             },
             Requestor = requestor,
             Use = CreateUse(requestor, WithOrigin(
-                services.AccessUse?.Lineage ?? services.AccessLineage ?? new CredentialUseLineage(), tool, name), services.AccessUse),
+                services.AccessUse?.Lineage ?? services.AccessLineage ?? new CredentialUseLineage(), tool, name), services.AccessUse) with
+            {
+                CohortDestination = BoundDestination(tool, endpoint),
+                LiveRequester = SafeApprovalLabel.FromLiveName(tool.ServerName) ?? SafeApprovalLabel.FromLiveName(tool.Name),
+            },
             PresentationScope = services.AccessPresentationScope,
             Sources = [new()
             {
@@ -205,6 +213,13 @@ internal sealed class McpBrokerClientTransport : IClientTransport, IAsyncDisposa
                 Credential = SafeApprovalLabel.FromName(credential) ?? lineage.ApprovalOrigin?.Credential,
             },
         };
+
+    internal static CredentialLineageIdentifier? BoundDestination(McpTool tool, Uri endpoint)
+    {
+        var server = string.IsNullOrWhiteSpace(tool.ServerName) ? tool.Name : tool.ServerName;
+        return string.IsNullOrWhiteSpace(server) ? null : CredentialIdentityFactory.CreateLineageIdentifier(
+            "mcp-destination", $"{server.Length}:{server}{endpoint.AbsoluteUri}");
+    }
 
     private static async Task<IClientTransport> CreateOwnedTransportAsync(
         Uri endpoint,

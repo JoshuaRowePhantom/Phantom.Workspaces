@@ -183,7 +183,15 @@ internal sealed class AccessBroker : IAccessBroker
         where TRequest : CredentialAccessRequest<TResult>
         where TResult : ICredentialAccessResult
     {
-        this.registry.Add(CreateSnapshot(request, inspection.Sources, selectedSource, identifier, selectedMemory));
+        // A dependency inherits the parent's use context, not its display or batching authority.
+        var isDependency = chain.Count > 1;
+        var names = LiveUseNames(request, isDependency);
+        var identity = isDependency ? null : CohortIdentity(request);
+        this.registry.Add(CreateSnapshot(request, inspection.Sources, selectedSource, identifier, selectedMemory) with
+        {
+            UseNames = names,
+            UseDisplayName = names.DisplayText,
+        }, identity, identity is null ? null : CohortSources(request.Credential, inspection));
         var completion = new TaskCompletionSource<AccessOutcome<TResult>>(TaskCreationOptions.RunContinuationsAsynchronously);
         this.pendingInspections[identifier] = new PendingInspection<TRequest, TResult>(request, executor, inspection.Credential);
         var worker = this.RunCredentialRowAsync(request, executor, inspection, identifier, chain, completion, cancellationToken);
@@ -620,14 +628,14 @@ internal sealed class AccessBroker : IAccessBroker
         {
             if (this.pendingInspections.TryGetValue(snapshot.Identifier, out var pending))
             {
-                var sources = await pending.InspectAsync(cancellationToken).ConfigureAwait(false);
+                var (sources, bindings) = await pending.InspectAsync(cancellationToken).ConfigureAwait(false);
                 if (!sources.Any(source => source.Identifier == snapshot.SelectedSource))
                 {
                     sources = sources.Append(snapshot.SourceOptions.Single(source => source.Identifier == snapshot.SelectedSource)
                         with { Usability = CredentialSourceUsability.Missing }).ToArray();
                 }
 
-                this.registry.UpdateSources(snapshot.Identifier, snapshot.Revision, sources);
+                this.registry.UpdateSources(snapshot.Identifier, snapshot.Revision, sources, bindings);
             }
         }
     }
@@ -791,6 +799,88 @@ internal sealed class AccessBroker : IAccessBroker
         return label is null ? origin : (origin ?? new()) with { Credential = label };
     }
 
+    private static UserAuthorizationUseNames LiveUseNames<TResult>(CredentialAccessRequest<TResult> request, bool isDependency)
+        where TResult : ICredentialAccessResult
+    {
+        var origin = request.Use.Lineage.ApprovalOrigin?.Sanitize();
+        var credential = request switch
+        {
+            StoredSecretAccessRequest when isDependency => SafeApprovalLabel.FromName("Stored credential dependency"),
+            StoredSecretAccessRequest stored => SafeApprovalLabel.FromName(stored.Reference.Name),
+            _ => (isDependency ? null : LiveLabel(origin?.Credential)) ?? SafeApprovalLabel.FromLiveName(request.Credential.Kind switch
+            {
+                CredentialKind.IdentityToken when request is DevTunnelIdentityCredentialAccessRequest => "Dev Tunnel identity",
+                CredentialKind.ConnectToken when request is DevTunnelConnectCredentialAccessRequest => "Dev Tunnel connect token",
+                CredentialKind.AccessToken when request is GitHubCredentialAccessRequest => "GitHub access token",
+                _ => null,
+            }),
+        };
+        return new()
+        {
+            Kind = request.Use.Kind,
+            IsAnonymous = request.Credential.Kind == CredentialKind.Anonymous,
+            Session = LiveLabel(origin?.Session?.Name),
+            Requester = LiveLabel(request.Use.LiveRequester) ?? LiveLabel(origin?.Requester) ??
+                (request.Use.Kind == CredentialUseKind.Manifest
+                    ? LiveLabel(origin?.Manifest?.Name) ?? LiveLabel(origin?.ManifestName) : null),
+            Credential = LiveLabel(credential),
+        };
+    }
+
+    private static SafeApprovalLabel? LiveLabel(SafeApprovalLabel? label) =>
+        SafeApprovalLabel.FromLiveName(label?.Value);
+
+    private static CredentialCohortIdentity? CohortIdentity<TResult>(CredentialAccessRequest<TResult> request)
+        where TResult : ICredentialAccessResult
+    {
+        var lineage = request.Use.Lineage;
+        var destination = request.Use.CohortDestination;
+        var hasManifest = lineage.Manifest is not null && lineage.ManifestContent is not null;
+        if (request.Use.Kind == CredentialUseKind.Manifest && request is StoredSecretAccessRequest && hasManifest && lineage.Key is not null)
+        {
+            // The materializer fingerprint binds the field and occurrence within this content.
+            destination = lineage.ManifestContent;
+        }
+        else if (request.Use.Kind != CredentialUseKind.Mcp || lineage.Session is null ||
+            request is not (StoredSecretAccessRequest or EntraCredentialAccessRequest or McpOAuthCredentialUseRequest))
+        {
+            // Other executors do not opt in with a canonical live destination/source binding.
+            return null;
+        }
+        if (destination is null || (lineage.Manifest is null) != (lineage.ManifestContent is null) ||
+            (request is McpOAuthCredentialUseRequest mcp && lineage.ProviderConfiguration !=
+                CredentialIdentityFactory.CreateLineageIdentifier("mcp-provider", mcp.ProviderConfiguration.Digest)))
+        {
+            return null;
+        }
+
+        return new(request.Requestor.Identifier, request.Requestor.Kind, request.Use.Kind, request.Use.Fingerprint,
+            lineage with { ApprovalOrigin = null }, destination, request.Credential);
+    }
+
+    private static IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource> CohortSources(
+        CredentialReference credential, CredentialInspection inspection)
+    {
+        var bindings = new Dictionary<CredentialSourceIdentifier, CredentialCohortSource>();
+        foreach (var source in inspection.Sources)
+        {
+            var account = SelectedSourceAccount(credential, inspection, source.Identifier);
+            inspection.AcquisitionKeys.TryGetValue(source.Identifier, out var acquisition);
+            if (source.Provider != credential.Provider) { continue; }
+            // Stored-secret inspection validates the exact named store/environment choice.
+            // The supported OAuth/Entra executors each inspect one configured provider source.
+            if ((credential.Provider == CredentialProviderKind.StoredSecret &&
+                    acquisition is null && source.Kind is CredentialSourceKind.SecretStore or CredentialSourceKind.Environment) ||
+                (account is not null && acquisition is not null && acquisition.Source == source.Identifier &&
+                    acquisition.Configuration == credential.LogicalIdentifier &&
+                    (acquisition.Account is null || acquisition.Account == account)))
+            {
+                bindings.Add(source.Identifier, new(source.Kind, source.Provider, credential.LogicalIdentifier, account, acquisition?.Protocol));
+            }
+        }
+        return bindings;
+    }
+
     private static CredentialAccountIdentifier? SelectedSourceAccount(
         CredentialReference requested,
         CredentialInspection inspection,
@@ -902,7 +992,8 @@ internal sealed class AccessBroker : IAccessBroker
 
     private interface IPendingInspection
     {
-        ValueTask<IReadOnlyList<CredentialSourceChoiceDescriptor>> InspectAsync(CancellationToken cancellationToken);
+        ValueTask<(IReadOnlyList<CredentialSourceChoiceDescriptor> Sources,
+            IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource>? Bindings)> InspectAsync(CancellationToken cancellationToken);
     }
 
     private sealed record ExecutionGeneration
@@ -918,12 +1009,13 @@ internal sealed class AccessBroker : IAccessBroker
         where TRequest : CredentialAccessRequest<TResult>
         where TResult : ICredentialAccessResult
     {
-        public async ValueTask<IReadOnlyList<CredentialSourceChoiceDescriptor>> InspectAsync(CancellationToken cancellationToken)
+        public async ValueTask<(IReadOnlyList<CredentialSourceChoiceDescriptor> Sources,
+            IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource>? Bindings)> InspectAsync(CancellationToken cancellationToken)
         {
             var inspection = await executor.InspectAsync(request, cancellationToken).ConfigureAwait(false);
             return IsValidInspection(request, inspection, pinnedCredential)
-                ? inspection.Sources
-                : request.Sources.Select(source => source with { Usability = CredentialSourceUsability.Missing }).ToArray();
+                ? (inspection.Sources, CohortSources(request.Credential, inspection))
+                : (request.Sources.Select(source => source with { Usability = CredentialSourceUsability.Missing }).ToArray(), null);
         }
     }
 }

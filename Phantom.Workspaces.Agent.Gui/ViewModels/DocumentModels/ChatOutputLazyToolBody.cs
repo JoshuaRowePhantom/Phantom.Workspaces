@@ -88,4 +88,10 @@ internal static class ChatOutputLazyToolBody
             "\">" + (failure is null ? "Expand to load complete tool content." :
                 "Unable to load complete tool content (" + System.Net.WebUtility.HtmlEncode(failure) +
                 "). <button type=\"button\" data-display-tool-retry>Retry</button>") + "</div>";
+
+    internal static string LiveUnavailable(string target, string capture)
+        => "<div id=\"" + System.Net.WebUtility.HtmlEncode(target) +
+            "-lazy\" data-live-tool-payload data-display-tool-payload=\"" +
+            System.Net.WebUtility.HtmlEncode(capture) + "\" role=\"status\">" +
+            "Live tool content is unavailable. <button type=\"button\" data-display-tool-retry>Retry</button></div>";
 }
