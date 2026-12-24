@@ -1563,7 +1563,19 @@ internal static class MxcRepositoryTestSupport
                 "Contained asynchronous commands must resolve to an executable, not a command script.");
         }
 
-        var result = await ProcessRunner.RunProcessAsync(new RunProcessParameters(
+        var result = await ProcessRunner.RunProcessAsync(CreateContainedParameters(startInfo, options),
+            options.CancellationToken);
+        return new ProcessResult(
+            result.ExitCode,
+            result.StandardOut,
+            result.StandardError,
+            result.DirectProcessInJob,
+            result.ActiveJobProcessesBeforeCleanup,
+            result.ActiveJobProcessesAfterCleanup);
+    }
+
+    internal static RunProcessParameters CreateContainedParameters(ProcessStartInfo startInfo, InvocationOptions options) =>
+        new RunProcessParameters(
             Command: startInfo.FileName,
             Arguments: startInfo.ArgumentList.ToArray(),
             KillOnClose: KillOnCloseAction.KillTree,
@@ -1572,6 +1584,7 @@ internal static class MxcRepositoryTestSupport
             EnvironmentVariables: new Dictionary<string, string>
             {
                 ["PATH"] = startInfo.Environment["PATH"] ?? string.Empty,
+                ["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false",
             })
         {
             WindowsTestOptions = new()
@@ -1582,15 +1595,7 @@ internal static class MxcRepositoryTestSupport
                 BeforeTimeoutCleanupAsync = options.BeforeTimeoutCleanupAsync,
                 TimeoutEvidenceProcessOpener = options.TimeoutEvidenceProcessOpener,
             },
-        }, options.CancellationToken);
-        return new ProcessResult(
-            result.ExitCode,
-            result.StandardOut,
-            result.StandardError,
-            result.DirectProcessInJob,
-            result.ActiveJobProcessesBeforeCleanup,
-            result.ActiveJobProcessesAfterCleanup);
-    }
+        };
 
     internal static void AssertExclusivelyOpenable(string path)
     {

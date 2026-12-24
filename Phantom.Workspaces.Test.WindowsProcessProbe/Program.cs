@@ -23,6 +23,20 @@ if (args.Length >= 1 && args[0] == "--echo-argv")
     return 0;
 }
 
+if (args is ["--record-harness-tool-path-optout"])
+{
+    var nested = await WindowsChildProcessTestHarness.RunAsync(new()
+    {
+        Scenario = WindowsProbeScenario.NormalChild,
+        PathCategory = WindowsProcessPathCategory.FixedProbeBinary,
+        LaunchMechanism = WindowsLaunchMechanism.DirectCreateProcess,
+        Timeout = TimeSpan.FromSeconds(10),
+    });
+    Console.Write(nested.StandardOutput);
+    Console.Error.Write(nested.StandardError);
+    return nested.ExitCode ?? 1;
+}
+
 if (args.Length == 7 && args[0] == "--snapshot-update")
 {
     Action? waiting = args[6] == "observe-wait" ? () => { Console.WriteLine("WAITING"); Console.Out.Flush(); } : null;
@@ -67,6 +81,7 @@ if (args.Length == 7 && args[0] == "--snapshot-update")
 if (args.Length >= 2 && args[0] == "--child-exit")
 {
     Console.WriteLine("PROBE_READY");
+    ReportToolPathRegistration();
     Console.Error.WriteLine("probe-error");
     return int.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture);
 }
@@ -74,6 +89,7 @@ if (args.Length >= 2 && args[0] == "--child-exit")
 if (args.Length == 1 && args[0] == "--child-fail-fast")
 {
     Console.WriteLine("PROBE_READY");
+    ReportToolPathRegistration();
     Console.Out.Flush();
     Environment.FailFast("Fixed modal-safety probe failure.");
 }
@@ -334,6 +350,9 @@ static async Task<WindowsChildProcessProbeResult> RunFailFastAsync(
         standardError: stderr,
         ready: stdout.Contains("PROBE_READY", StringComparison.Ordinal));
 }
+
+static void ReportToolPathRegistration() =>
+    Console.WriteLine($"tool-path-registration:{Environment.GetEnvironmentVariable("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH")}");
 
 static async Task<WindowsChildProcessProbeResult> RunDirectCreateProcessAsync(
     WindowsProcessPathCategory pathCategory,

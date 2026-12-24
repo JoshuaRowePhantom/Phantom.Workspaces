@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Phantom.Workspaces;
 using Phantom.Workspaces.Testing.Processes;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
@@ -6,6 +7,28 @@ namespace Phantom.Workspaces.Llm.Core.Tests;
 [Collection("MXC process isolation")]
 public sealed class WindowsChildProcessTestHarnessTests
 {
+    [Fact]
+    public async Task WindowsChildProcessHarness_EnabledParentOptOut_RecordingDescendantReceivesFalse()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var probe = Path.Combine(AppContext.BaseDirectory, "Phantom.Workspaces.Test.WindowsProcessProbe.exe");
+        // Only the fixed recording apphost receives true. No SDK or shell is involved.
+        var result = await ProcessRunner.RunProcessAsync(new RunProcessParameters(
+            Command: probe,
+            Arguments: ["--record-harness-tool-path-optout"],
+            KillOnClose: KillOnCloseAction.KillTree,
+            Timeout: TimeSpan.FromSeconds(20),
+            EnvironmentVariables: new Dictionary<string, string>
+            {
+                ["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "true",
+            }));
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("tool-path-registration:false", result.StandardOut, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task WindowsChildProcessHarness_FailingChild_SuppressesApplicationErrorDialog()
     {
@@ -17,6 +40,7 @@ public sealed class WindowsChildProcessTestHarnessTests
         Assert.True(result.BrokerCreateProcessSucceeded);
         Assert.True(result.CreateProcessSucceeded);
         Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("tool-path-registration:false", result.StandardOutput, StringComparison.Ordinal);
         Assert.True(result.ReadinessHandshakeObserved);
         Assert.False(result.TimedOut);
         Assert.True(result.BrokerJobConfigured);
@@ -68,6 +92,7 @@ public sealed class WindowsChildProcessTestHarnessTests
 
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("probe-output", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("tool-path-registration:false", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("probe-error", result.StandardError, StringComparison.Ordinal);
         Assert.True(result.ReadinessHandshakeObserved);
     }
