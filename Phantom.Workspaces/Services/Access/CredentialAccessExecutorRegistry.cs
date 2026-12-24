@@ -67,12 +67,14 @@ internal sealed class CredentialAccessExecutorRegistry : IAsyncDisposable
 
         if (failures.Count > 0)
         {
-            var failure = new AggregateException("One or more credential executors could not be disposed.", failures);
-            this.disposal.TrySetException(failure);
-            throw failure;
+            this.disposal.TrySetException(new AggregateException("One or more credential executors could not be disposed.", failures));
         }
-
-        this.disposal.TrySetResult();
+        else
+        {
+            this.disposal.TrySetResult();
+        }
+        // The initiating caller must also observe the shared completion's fault.
+        await this.disposal.Task.ConfigureAwait(false);
     }
 
     private void AddRegistration(
