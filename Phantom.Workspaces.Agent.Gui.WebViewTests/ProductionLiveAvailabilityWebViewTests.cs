@@ -2,8 +2,12 @@ extern alias ProductionRecovery;
 
 using System.Text.Json;
 using AgentSchema;
+using Avalonia.VisualTree;
 using Microsoft.Extensions.AI;
+using Phantom.Workspaces.Agent.Gui.Controls;
+using Phantom.Workspaces.Agent.Gui.ViewModels;
 using Phantom.Workspaces.Agent.Gui.ViewModels.DocumentModels;
+using Phantom.Workspaces.Gui.Shared.Controls;
 using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Interfaces;
 using ProductionRecoveryTests = ProductionRecovery::Phantom.Workspaces.Tests.RemoteCanonicalHistoryTests;
@@ -12,6 +16,170 @@ namespace Phantom.Workspaces.Agent.Gui.WebViewTests;
 
 public sealed partial class ChatOutputBrowserIntegrationTests
 {
+    [Fact]
+    public Task ProductionLiveAvailability_FullyExpandedCurrentCaptureMiss_DoesNotLeaveBlankLatchedBody()
+        => this.AssertFirstLiveExpansionAsync(miss: true, reverse: false);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ProductionLiveAvailability_FirstExpansionAfterPromotion_ShowsAvailableBodyWithoutHistoricalRead(bool reverse)
+        => this.AssertFirstLiveExpansionAsync(miss: false, reverse);
+
+    private Task AssertFirstLiveExpansionAsync(bool miss, bool reverse)
+        => this.fixture.InvokeAsync(async () =>
+        {
+            await ProductionRecoveryTests.WithNativeToolBodySnapshotAsync(reverse, 4096, async scenario =>
+            {
+                using var progress = new AgentStartupProgress(useBoundedHistory: true);
+                progress.Observe(scenario.Remote);
+                var browser = new ControllableWebViewControl();
+                browser.AddStartupScript("""
+                    window.liveRequests = [];
+                    const sendLive = chrome.webview.postMessage.bind(chrome.webview);
+                    chrome.webview.postMessage = message => {
+                      if (typeof message === 'string') {
+                        const data = JSON.parse(message);
+                        if (data.type === 'formatLiveToolBody' || data.type === 'toolBody') liveRequests.push(data);
+                      }
+                      return sendLive(message);
+                    };
+                    """);
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                browser.Ready += (_, _) => ready.TrySetResult();
+                var previousFactory = ControllableBrowserFactory.Create;
+                ControllableBrowserFactory.Create = () => browser;
+                var editor = new AgentChatEditorControl { StartupProgress = progress };
+                var window = CreateOffscreenWindow(editor);
+                ChatOutputHtmlModel? model = null;
+                try
+                {
+                    window.Show();
+                    await ready.Task.WaitAsync(TestContext.Current.CancellationToken);
+                    var control = Assert.Single(editor.GetVisualDescendants().OfType<AgentChatOutputControl>());
+                    await control.BrowserReadyCompleted;
+                    model = Assert.IsType<ChatOutputHtmlModel>(typeof(AgentChatOutputControl)
+                        .GetField("outputModel", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .GetValue(control));
+                    await model.InitialDisplayReady;
+                    await model.DisplayHistoryHydrated;
+                    await model.DrainHistoryAsync();
+                    var slot = Assert.Single(Assert.Single(model.RunningModels).MessageSlots);
+                    (long Version, string Payload)[] CurrentBodies(AgentChatHistoryItem item)
+                        => item.Contents.Select(content =>
+                        {
+                            var body = Assert.IsType<AgentLiveToolBody.Body>(AgentLiveToolBody.Available(content));
+                            return (body.Version, JsonSerializer.Serialize(body.Content));
+                        }).ToArray();
+                    var before = CurrentBodies(slot.Model.Source);
+                    await WaitForNativeHistoryConditionAsync(browser, "document.querySelector('.chat-tool-call [data-live-tool-payload]') !== null");
+                    await browser.InvokeScript("""
+                        window.firstCall = document.querySelector('.chat-tool-call');
+                        window.firstResult = firstCall.parentElement.querySelector('.chat-tool-result');
+                        window.firstPair = firstCall.parentElement;
+                        window.readMarker = owner => owner.querySelector('[data-live-tool-payload]');
+                        window.openBody = owner => {
+                          for (let node = owner; node; node = node.parentElement?.closest('details')) node.open = true;
+                        };
+                        firstPair.open = false;
+                        firstCall.open = true;
+                        firstResult.open = false;
+                        """);
+                    await WaitForFrameSyncAsync(browser);
+                    Assert.Equal("true", await EvalAsync(browser,
+                        "readMarker(firstCall).hidden && !firstPair.open && liveRequests.length === 0"));
+                    var wire = scenario.TransportWork();
+                    AIContent[] expected = [scenario.Call, scenario.Result];
+                    if (miss)
+                    {
+                        await browser.InvokeScript("""
+                            const marker = readMarker(firstCall);
+                            const capture = JSON.parse(marker.dataset.displayToolPayload);
+                            capture.Version += '-missing';
+                            marker.dataset.displayToolPayload = JSON.stringify(capture);
+                            openBody(firstCall);
+                            """);
+                        await WaitForNativeHistoryConditionAsync(browser, "!!readMarker(firstCall)?.querySelector('button')");
+                        Assert.Equal("true", await EvalAsync(browser, """
+                            !readMarker(firstCall).hidden && !readMarker(firstCall)._displayReadPending &&
+                            readMarker(firstCall).textContent.includes('Live tool content is unavailable') &&
+                            liveRequests.length === 1 && liveRequests[0].type === 'formatLiveToolBody'
+                            """));
+                        await browser.InvokeScript("readMarker(firstCall).querySelector('button').click()");
+                        await WaitForNativeHistoryConditionAsync(browser,
+                            "liveRequests.length === 2 && !!readMarker(firstCall)?.querySelector('button') && !readMarker(firstCall)._displayReadPending");
+                        Assert.Equal(wire, scenario.TransportWork());
+                        await browser.InvokeScript("firstPair.open = false");
+                        expected = await scenario.ChangeBodiesAsync(false);
+                        await model.DrainHistoryAsync();
+                        var updated = CurrentBodies(slot.Model.Source);
+                        Assert.NotEqual(before[0].Version, updated[0].Version);
+                        before = updated;
+                    }
+
+                    await scenario.PromoteAsync();
+                    await model.DrainHistoryAsync();
+                    var promoted = model.HistorySlots.Last();
+                    Assert.Same(slot, promoted);
+                    Assert.Equal(before, CurrentBodies(promoted.Model.Source));
+                    var requestCount = miss ? 2 : 0;
+                    Assert.Equal("true", await EvalAsync(browser, $$"""
+                        firstPair.isConnected && firstCall === document.getElementById(firstCall.id) &&
+                        firstResult === document.getElementById(firstResult.id) && !firstPair.open &&
+                        readMarker(firstCall)?.hidden === true && readMarker(firstResult)?.hidden === true &&
+                        JSON.parse(readMarker(firstCall).dataset.displayToolPayload).Version === '{{before[0].Version}}' &&
+                        liveRequests.length === {{requestCount}}
+                        """));
+                    if (miss)
+                    {
+                        // A miss for the retired marker must not replace the new, still-closed marker.
+                        var dispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        void ObserveDispatch(object? _, string message)
+                        {
+                            using var parsed = JsonDocument.Parse(message);
+                            if (parsed.RootElement.TryGetProperty("type", out var type) &&
+                                type.GetString() == "retiredLiveFormatDispatched")
+                                dispatched.TrySetResult();
+                        }
+                        browser.JavaScriptMessageReceived += ObserveDispatch;
+                        try
+                        {
+                            await browser.InvokeScript("""
+                                sendLive(JSON.stringify(liveRequests[0]));
+                                sendLive(JSON.stringify({ type: 'retiredLiveFormatDispatched' }));
+                                """);
+                            await dispatched.Task.WaitAsync(TestContext.Current.CancellationToken);
+                        }
+                        finally { browser.JavaScriptMessageReceived -= ObserveDispatch; }
+                        await model.DrainLocalPresentationAsync();
+                        Assert.Equal("true", await EvalAsync(browser, "readMarker(firstCall)?.hidden === true"));
+                    }
+                    wire = scenario.TransportWork();
+                    var id = JsonSerializer.Deserialize<string>(Assert.IsType<string>(await browser.InvokeScript("firstCall.id")))!;
+                    var resultId = JsonSerializer.Deserialize<string>(Assert.IsType<string>(await browser.InvokeScript("firstResult.id")))!;
+                    await browser.InvokeScript("openBody(firstCall); openBody(firstResult)");
+                    await WaitForNativeToolInspectorAsync(browser, id, expected[0]);
+                    await WaitForNativeToolInspectorAsync(browser, resultId, expected[1]);
+                    Assert.Equal("true", await EvalAsync(browser, $$"""
+                        firstCall === document.getElementById(firstCall.id) &&
+                        firstResult === document.getElementById(firstResult.id) &&
+                        !firstPair.querySelector('[data-display-tool-payload]') &&
+                        !firstPair.textContent.includes('complete tool content') &&
+                        liveRequests.length === {{requestCount + 2}} &&
+                        liveRequests.every(request => request.type === 'formatLiveToolBody')
+                        """));
+                    Assert.Equal(wire, scenario.TransportWork());
+                    Assert.Equal(0, model.CachedToolPayloadCount);
+                }
+                finally
+                {
+                    ControllableBrowserFactory.Create = previousFactory;
+                    try { if (model is not null) { model.Dispose(); await model.HistoryProjectionSettled; } }
+                    finally { window.Close(); }
+                }
+            }, normalInitial: true, ordinaryCount: 1, retainOriginalBodies: false);
+        });
+
     [Fact]
     public Task ProductionLive_LocalUnexpandedCanonicalReattachmentAndEviction_RetainsBothExactFrozenBodies()
         => this.fixture.InvokeAsync(async () =>
