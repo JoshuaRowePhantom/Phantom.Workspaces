@@ -46,6 +46,9 @@ internal sealed class CredentialExecutionContext : ICredentialExecutionContext
     public CredentialUseDescriptor Use { get; }
     public AccessPresentationScope PresentationScope { get; }
     public ReleasePolicyRequest? PolicyRequest { get; internal set; }
+    internal RememberedCliAuthorization? RememberedCli { get; init; }
+    internal bool DeferPendingSourceRefresh { get; init; }
+    internal CredentialMaterialGenerationIdentifier? RequiredGeneration { get; init; }
     public IReleaseAuthorizationPolicy Policy => this.broker.Policy;
 
     public async ValueTask<AccessOutcome<TResult>> AcquireDependencyAsync<TResult>(
@@ -73,7 +76,7 @@ internal sealed class CredentialExecutionContext : ICredentialExecutionContext
         CancellationToken cancellationToken)
     {
         var outcome = await this.broker.Coordinator.ExecuteOrJoinAsync(operation, permit, cancellationToken).ConfigureAwait(false);
-        if (outcome is ProviderAcquisitionSucceeded)
+        if (outcome is ProviderAcquisitionSucceeded && !this.DeferPendingSourceRefresh)
         {
             await this.broker.RefreshPendingSourcesAsync(cancellationToken).ConfigureAwait(false);
         }

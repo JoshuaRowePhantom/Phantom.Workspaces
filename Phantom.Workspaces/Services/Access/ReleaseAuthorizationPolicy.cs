@@ -5,6 +5,9 @@ using Phantom.Workspaces.Llm.Interfaces.Access.Execution;
 
 namespace Phantom.Workspaces.Services.Access;
 
+// Bound to one request and a durable account; never an interactive permit.
+internal sealed record RememberedCliAuthorization(ReleasePolicyRequest Request, ReleaseAuthorization Authorization);
+
 public sealed class ReleaseAuthorizationPolicy : IReleaseAuthorizationPolicy, IProviderAcquisitionAuthorizationPolicy, IAsyncDisposable
 {
     private readonly ReleaseMemoryStore store;
@@ -36,6 +39,70 @@ public sealed class ReleaseAuthorizationPolicy : IReleaseAuthorizationPolicy, IP
             return match is null
                 ? new ReleasePolicyRequired()
                 : new ReleasePolicyMatched { Authorization = this.Issue(request, match, provisional: false) };
+        }
+        finally
+        {
+            this.gate.Release();
+        }
+    }
+
+    internal async ValueTask<RememberedCliAuthorization?> AuthorizeRememberedCliAsync(
+        ReleasePolicyRequest request, CancellationToken cancellationToken)
+    {
+        if (request.Credential.Provider != CredentialProviderKind.GitHub ||
+            request.Credential.Kind != CredentialKind.AccessToken ||
+            request.Credential.LogicalIdentifier != GitHubCredentialAccessRequest.CreateLogicalIdentifier() ||
+            request.SourceIdentifier != GitHubCredentialAccessRequest.CreateSource(CredentialSourceKind.GitHubCli).Identifier)
+        {
+            return null;
+        }
+
+        await this.gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(this.disposed, this);
+            var records = await this.LoadAsync(cancellationToken).ConfigureAwait(false);
+            var candidates = records.Values.Where(record => record.Scope != ReleaseMemoryScopeKind.AllowOnce &&
+                record.AccountIdentifier is not null &&
+                (request.Credential.AccountIdentifier is null || record.AccountIdentifier == request.Credential.AccountIdentifier) &&
+                Applies(record, request)).ToArray();
+            if (candidates.Length == 0 || candidates.Any(record => record.AccountIdentifier != candidates[0].AccountIdentifier))
+            {
+                return null;
+            }
+
+            var selected = candidates[0];
+            var bound = request with { Credential = request.Credential with { AccountIdentifier = selected.AccountIdentifier } };
+            return new(bound, this.Issue(bound, selected, provisional: false));
+        }
+        finally
+        {
+            this.gate.Release();
+        }
+    }
+
+    private static bool Applies(ReleaseMemoryRecord record, ReleasePolicyRequest request) =>
+        record.LogicalIdentifier == request.Credential.LogicalIdentifier &&
+        record.SourceIdentifier == request.SourceIdentifier &&
+        request.Use.MemoryScopes.Contains(record.Scope) &&
+        TryBinding(request, record.Scope) == record.BindingFingerprint;
+
+    internal async ValueTask<ReleaseAuthorization?> AuthorizeFromBroadGrantAsync(
+        ReleaseAuthorization anchor, ReleasePolicyRequest request, CancellationToken cancellationToken)
+    {
+        await this.gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (this.disposed || anchor.MemoryIdentifier is not { } memory || anchor.Scope != ReleaseMemoryScopeKind.AllUses ||
+                !this.authorizations.TryGetValue(anchor.Identifier, out var entry) || entry.Provisional ||
+                entry.Record.Identifier != memory ||
+                !(await this.LoadAsync(cancellationToken).ConfigureAwait(false)).TryGetValue(memory, out var record) ||
+                record.Scope != ReleaseMemoryScopeKind.AllUses || request.Credential.AccountIdentifier is null ||
+                record.AccountIdentifier != request.Credential.AccountIdentifier || !Applies(record, request))
+            {
+                return null;
+            }
+            return this.Issue(request, record, provisional: false);
         }
         finally
         {
