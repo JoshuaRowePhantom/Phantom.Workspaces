@@ -652,13 +652,27 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
            }
            catch (Exception ex)
            {
-               this.UpdateRunningItem(sessionInitItem, [new AgentChatHistoryItem
+               // Cancelled creation is already retiring; don't publish more diagnostic work.
+               if (initializationToken.IsCancellationRequested)
+                   throw;
+
+               try
                {
-                   Role = AgentChatHistoryItem.DiagnosticChatRole,
-                   Contents = new AIContent[] { new ErrorContent($"Failed to load session: {ex}") },
-                   Timestamp = this.timeProvider.GetUtcNow(),
-               }]);
-               this.CompleteRunningItem(sessionInitItem, writeToHistory: true);
+                   this.UpdateRunningItem(sessionInitItem, [new AgentChatHistoryItem
+                   {
+                       Role = AgentChatHistoryItem.DiagnosticChatRole,
+                       Contents = new AIContent[] { new ErrorContent($"Failed to load session: {ex}") },
+                       Timestamp = this.timeProvider.GetUtcNow(),
+                   }]);
+                   this.CompleteRunningItem(sessionInitItem, writeToHistory: true);
+               }
+               catch (Exception diagnosticError) when (!ReferenceEquals(ex, diagnosticError))
+               {
+                   throw new AggregateException(
+                       "Session initialization failed and its diagnostic could not be published.",
+                       ex, diagnosticError);
+               }
+
                throw;
            }
        }
