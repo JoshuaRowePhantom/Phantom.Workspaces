@@ -178,8 +178,16 @@ public static class GitRepositoryMetadataReader
         try
         {
             using var repository = new Repository(rootRepoPath);
+            var invalidRegistrationCount = 0;
             foreach (var worktree in repository.Worktrees)
             {
+                // LibGit2Sharp yields null when a registered worktree fails validation.
+                if (worktree is null)
+                {
+                    invalidRegistrationCount++;
+                    continue;
+                }
+
                 try
                 {
                     using var worktreeRepo = worktree.WorktreeRepository;
@@ -193,6 +201,12 @@ public static class GitRepositoryMetadataReader
                 {
                     logger?.LogDebug(ex, "Could not open linked worktree '{WorktreeName}' of '{RootRepoPath}'.", worktree.Name, rootRepoPath);
                 }
+            }
+
+            if (invalidRegistrationCount > 0)
+            {
+                logger?.LogWarning("Skipped {Count} invalid linked-worktree registrations while enumerating '{RootRepoPath}'.",
+                    invalidRegistrationCount, rootRepoPath);
             }
         }
         catch (RepositoryNotFoundException ex)

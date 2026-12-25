@@ -101,6 +101,39 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Assert.True(Directory.Exists(linked));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_StaleLinkedRegistration_ContinuesDiscoveryAndReconciles(bool confirmMissing)
+    {
+        var root = Path.Combine(this.temporaryRootPath, "repo");
+        var healthy = Path.Combine(this.temporaryRootPath, "healthy");
+        var linked = Path.Combine(this.temporaryRootPath, "linked");
+        var staleName = new EntityName("git-worktrees", linked);
+        InitializeGitRepository(root, "https://example.com/repo.git");
+        AddLinkedWorktree(root, "linked", linked);
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(dataAccessLayer, root, root);
+        await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root])).ExecuteAsync(context);
+        var before = await GetEntityByNameAsync(dataAccessLayer, staleName);
+
+        Directory.Move(linked, linked + "-moved");
+        InitializeGitRepository(healthy, "https://example.com/healthy.git");
+        var tool = new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root, healthy]),
+            availabilityReader: path => string.Equals(path, linked, StringComparison.OrdinalIgnoreCase)
+                ? (confirmMissing ? GitWorkspaceAvailability.ConfirmedMissing : GitWorkspaceAvailability.Unknown)
+                : GitWorkspaceAvailability.Exists);
+
+        await tool.ExecuteAsync(context);
+
+        Assert.NotNull(await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", healthy)));
+        var after = await GetEntityByNameAsync(dataAccessLayer, staleName);
+        Assert.Equal(!confirmMissing, after!.Data!.Value.GetProperty("exists-on-filesystem").GetBoolean());
+        Assert.True(JsonElement.DeepEquals(before!.Data!.Value.GetProperty("git"), after.Data.Value.GetProperty("git")));
+        if (!confirmMissing)
+            Assert.Equal(before.ConcurrencyTag, after.ConcurrencyTag);
+    }
+
     [Fact]
     public async Task ExecuteAsync_LinkedWorktreeOpenFails_DoesNotInferDeletion()
     {
