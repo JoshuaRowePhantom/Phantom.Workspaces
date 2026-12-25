@@ -7,6 +7,7 @@
              xmlns:dock="using:Dock.Avalonia.Controls"
              xmlns:ts="using:Phantom.Dock.Avalonia.TabSwitching"
              x:Class="Phantom.Workspaces.Agent.Gui.Controls.AgentChatEditorControl"
+             x:Name="Editor"
              x:CompileBindings="False"
              x:DataType="vm:AgentViewModel">
     <UserControl.KeyBindings>
@@ -91,11 +92,11 @@
                 </Border>
                 <controls:AgentChatInputQueueControl DockPanel.Dock="Bottom"
                                                      DataContext="{Binding InputQueue}"
-                                                     IsEnabled="{Binding !Agent.IsInputGated}"
+                                                     IsEnabled="{Binding !IsInputGated}"
                                                      IsVisible="{Binding InputQueue, Converter={x:Static converters:NotNullConverter.Instance}}"/>
                 <controls:AgentSessionModalStackControl DockPanel.Dock="Bottom"
                                                         DataContext="{Binding Agent}"/>
-                <controls:AgentChatOutputControl DataContext="{Binding Agent}"/>
+                <controls:AgentChatOutputControl DataContext="{Binding OutputContext}"/>
             </DockPanel>
         </DataTemplate>
         <DataTemplate DataType="vm:AgentChatDetailsViewModel">
@@ -326,6 +327,7 @@
                  layer is off, and the tab strip is hidden via the scoped DockDocumentControlTabStripVisible
                  resource. Tree selection drives the active document via AgentViewModel.SelectedEditorItem. -->
             <dock:DockControl Grid.Column="2"
+                              DataContext="{Binding DisplayContext, ElementName=Editor}"
                               Layout="{Binding DetailLayout}"
                               IsDockingEnabled="False"
                               EnableManagedWindowLayer="False"

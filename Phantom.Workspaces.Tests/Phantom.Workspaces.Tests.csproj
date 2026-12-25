@@ -25,6 +25,7 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Phantom.Workspaces.Testing.Storage\Phantom.Workspaces.Testing.Storage.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Agent.Gui\Phantom.Workspaces.Agent.Gui.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Data.MongoDB\Phantom.Workspaces.Data.MongoDB.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Data.MongoDB.Tests\Phantom.Workspaces.Data.MongoDB.Tests.csproj" />
@@ -44,8 +45,11 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="..\Phantom.Workspaces.Data.Core\JsonEntities\defaults\agent-manifests\copilot-split-executor.json" Link="copilot-split-executor.json" />
+    <Compile Include="..\Phantom.Workspaces.Testing\Xunit3StorageTestFramework.cs" Link="Infrastructure\StorageTestFramework.cs" />
     <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\ScriptedByokChatServer.cs" Link="ScriptedByokChatServer.cs" />
     <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\CopilotCliLocator.cs" Link="CopilotCliLocator.cs" />
+    <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\IsolatedCopilotClientFactory.cs" Link="IsolatedCopilotClientFactory.cs" />
+    <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\JsonPayloadAssert.cs" Link="JsonPayloadAssert.cs" />
     <Compile Include="..\Phantom.Workspaces.Transport.Tests\Infrastructure\HubRelayHarness.cs" Link="Transport\HubRelayHarness.cs" />
     <Compile Include="..\Phantom.Workspaces.Transport.Tests\Infrastructure\InProcessHttpServerTransportFactory.cs" Link="Transport\InProcessHttpServerTransportFactory.cs" />
     <Compile Include="..\Phantom.Workspaces.Transport.Tests\Infrastructure\InProcessReverseHubFixture.cs" Link="Transport\InProcessReverseHubFixture.cs" />

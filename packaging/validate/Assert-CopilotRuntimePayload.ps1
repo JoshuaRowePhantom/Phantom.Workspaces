@@ -4,8 +4,9 @@
     runtime pair, its native sidecars and license (issues #1376 and #1614).
 
 .DESCRIPTION
-    GitHub.Copilot.SDK resolves the Copilot CLI strictly from
-    `AppContext.BaseDirectory\runtimes\<rid>\native\copilot.exe` and does NOT search PATH. The
+    The startup probe explicitly selects the payload's
+    `runtimes\<rid>\native\copilot.exe` through RuntimeConnection.ForStdio, ignoring inherited
+    COPILOT_CLI_PATH and COPILOT_SDK_DEFAULT_CONNECTION overrides. It does NOT search PATH. The
     single-file publish previously dropped that Content-registered binary, so the installed payload
     had no runtime and the provider failed with "Copilot runtime not found". These checks fail the
     build if the loose runtime and its required license are absent, and (unless -SkipStartupSmoke)
@@ -32,6 +33,9 @@
 .PARAMETER SkipSdkStartupSmoke
     Test-fixture-only escape hatch for synthetic payloads without all SDK-staged native assets.
     Release and installed-payload validation must not set this.
+
+.PARAMETER RepositoryRoot
+    Owned source/bootstrap location when a test copies the validator to exercise a protocol fault.
 #>
 [CmdletBinding()]
 param(
@@ -42,7 +46,11 @@ param(
     [Parameter()]
     [switch] $SkipStartupSmoke,
     [Parameter()]
-    [switch] $SkipSdkStartupSmoke
+    [switch] $SkipSdkStartupSmoke,
+    [Parameter()]
+    [string] $RepositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')),
+    [object] $StorageScope,
+    [string] $StorageRole = 'smoke'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,6 +115,12 @@ if ($licenseText -notmatch 'GitHub Copilot CLI License')
 Write-Host "OK  Copilot CLI LICENSE.md present: $licenseFile"
 
 # InstalledPayload_StartsCopilotProvider_Smoke — confirm the bundled runtime actually launches.
+$smokeStorage = $null
+$inheritedStorage = $null
+$smokeSucceeded = $false
+$smokeFailure = $null
+try
+{
 if ($SkipStartupSmoke)
 {
     Write-Host "SKIP Startup smoke for $RuntimeIdentifier (cross-RID payload)."
@@ -172,6 +186,23 @@ namespace Phantom.Workspaces
         }
     }
 
+    $repositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
+    $binary = if ($env:PHANTOM_TEST_STORAGE_BINARY) { $env:PHANTOM_TEST_STORAGE_BINARY } else { $copilotExe }
+    $broker = if ($null -eq $StorageScope) {
+        & (Join-Path $repositoryRoot 'scripts\Import-TestStorageBroker.ps1') `
+            -RepositoryRoot $repositoryRoot -HostBinaryLocation $binary
+    } else { $null }
+    if ($null -eq $StorageScope -and $env:PHANTOM_TEST_STORAGE_SCOPE)
+    {
+        $inheritedStorage = [Phantom.Workspaces.Testing.Storage.TestStorageBroker]::BorrowIssuedScope()
+        $StorageScope = $inheritedStorage
+    }
+    if ($null -ne $StorageScope)
+    {
+        $smokeStorage = $StorageScope.CreateChildScopeForParentOutcome($StorageRole)
+    }
+    else { $smokeStorage = $broker.CreateScope('payload-smoke') }
+
     $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
     [uint32] $previousThreadErrorMode = 0
     $threadErrorModeChanged = $false
@@ -195,7 +226,22 @@ namespace Phantom.Workspaces
         $PSNativeCommandUseErrorActionPreference = $false
         try
         {
-            $startupResult = & $runBounded -FileName $copilotExe -TimeoutSeconds 15
+            if (-not ('Phantom.Workspaces.Testing.SyntheticCopilotEnvironment' -as [type]))
+            {
+                Add-Type -Path (Join-Path $repositoryRoot 'Phantom.Workspaces.Testing\SyntheticCopilotEnvironment.cs')
+            }
+            $handoff = [System.Diagnostics.ProcessStartInfo]::new()
+            $smokeStorage.ConfigureChildProcess($handoff)
+            $values = [System.Collections.Generic.Dictionary[string,string]]::new()
+            foreach ($entry in $handoff.Environment.GetEnumerator())
+            {
+                if ($null -ne $entry.Value) { $values.Add($entry.Key, $entry.Value) }
+            }
+            $syntheticEnvironment = [Phantom.Workspaces.Testing.SyntheticCopilotEnvironment]::new(
+                $smokeStorage.CreateDirectory('cli'), $values)
+            Write-Host "Copilot runtime smoke synthetic state: $($syntheticEnvironment.RootDirectory)"
+            $startupResult = & $runBounded -FileName $copilotExe -TimeoutSeconds 15 `
+                -SyntheticCopilotEnvironment $syntheticEnvironment -StorageScope $smokeStorage
             $startup = $startupResult.StandardOutput + $startupResult.StandardError
             $startupExitCode = $startupResult.ExitCode
         }
@@ -231,10 +277,14 @@ namespace Phantom.Workspaces
 
 if (-not $SkipStartupSmoke -and -not $SkipSdkStartupSmoke)
 {
-    $probe = Join-Path $PSScriptRoot 'CopilotSdkStartupProbe\CopilotSdkStartupProbe.csproj'
+    $probe = Join-Path $repositoryRoot 'packaging\validate\CopilotSdkStartupProbe\CopilotSdkStartupProbe.csproj'
+    $probeArtifacts = $smokeStorage.CreateDirectory('sdk-build')
     $sdkStartup = & $runBounded -FileName 'dotnet' `
-        -ProcessArguments @('run', '--project', $probe, '--configuration', 'Release', '--', $PayloadDirectory) `
-        -TimeoutSeconds 90
+        -ProcessArguments @('run', '--project', $probe, '--configuration', 'Release',
+            '--disable-build-servers', '-p:UseSharedCompilation=false',
+            '--artifacts-path', $probeArtifacts, '--', $PayloadDirectory) `
+        -TimeoutSeconds 90 -StorageScope $smokeStorage `
+        -EnvironmentVariables @{ NUGET_PACKAGES = $smokeStorage.CreateDirectory('n') }
     if ($sdkStartup.ExitCode -ne 0 -or
         $sdkStartup.StandardOutput -notmatch 'Copilot SDK StartAsync succeeded')
     {
@@ -244,6 +294,34 @@ if (-not $SkipStartupSmoke -and -not $SkipSdkStartupSmoke)
 }
 
 Write-Host "Copilot runtime payload validation passed for $RuntimeIdentifier."
+$smokeSucceeded = $true
+}
+catch
+{
+    $smokeFailure = $_.Exception
+    throw
+}
+finally
+{
+    try
+    {
+        if ($null -ne $smokeStorage)
+        {
+            if ($smokeSucceeded) { $smokeStorage.Complete() }
+            $smokeStorage.Dispose()
+        }
+        if ($null -ne $inheritedStorage) { $inheritedStorage.Dispose() }
+    }
+    catch
+    {
+        if ($null -ne $smokeFailure)
+        {
+            throw [AggregateException]::new('Payload validation and storage retirement failed.',
+                [Exception[]] @($smokeFailure, $_.Exception))
+        }
+        throw
+    }
+}
 
 # GitHub's pwsh runner exits with the last native exit code after the generated step script ends.
 # Exit 1 is the expected no-argument probe result, so do not leak that accepted state to the caller.

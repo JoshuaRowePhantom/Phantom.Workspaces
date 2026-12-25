@@ -7,6 +7,21 @@ namespace Phantom.Workspaces.Llm;
 
 public sealed record AgentServices : IServiceProvider
 {
+    private Phantom.Workspaces.Llm.Interfaces.Access.AccessPresentationScope accessPresentationScope;
+
+    public Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker? AccessBroker { get; init; }
+    public Phantom.Workspaces.Llm.Interfaces.Access.AccessRequestor? AccessRequestor { get; init; }
+    public Phantom.Workspaces.Llm.Interfaces.Access.CredentialUseDescriptor? AccessUse { get; init; }
+    public Phantom.Workspaces.Llm.Interfaces.Access.CredentialUseLineage? AccessLineage { get; init; }
+    public Func<Phantom.Workspaces.Llm.Interfaces.Access.AccessPresentationScope>? AccessPresentationScopeProvider { get; init; }
+    public Phantom.Workspaces.Llm.Interfaces.Access.AccessPresentationScope AccessPresentationScope
+    {
+        get => this.AccessPresentationScopeProvider?.Invoke() ?? this.accessPresentationScope;
+        init => this.accessPresentationScope = value;
+    }
+    public Phantom.Workspaces.Llm.Interfaces.Access.IMcpOAuthCredentialRequestCatalog? McpOAuthCredentials { get; init; }
+    internal Phantom.Workspaces.Llm.Interfaces.Access.IRemoteCopilotProviderCatalog? RemoteCopilotProviderCatalog { get; init; }
+
     public bool LogChat { get; init; }
 
     public bool LogHttpRequests { get; init; }
@@ -65,31 +80,19 @@ public sealed record AgentServices : IServiceProvider
     public object? CurrentSessionContext { get; init; }
 
     /// <summary>
-    /// Optional secret provider used by the core secret materialization seam. Typed as
-    /// <see langword="object"/> to avoid a reverse project reference from
-    /// <c>Phantom.Workspaces.Llm.Interfaces</c> to <c>Phantom.Workspaces.Llm.Core</c>; consuming
-    /// code casts to <c>ISecretProvider</c>.
-    /// </summary>
-    public object? SecretProvider { get; init; }
-
-    /// <summary>
     /// Per-materialization secret placeholder resolver. Typed as <see langword="object"/> for the
-    /// same layering reason as <see cref="SecretProvider"/>; consuming code casts to
-    /// <c>ISecretPlaceholderResolver</c>.
+    /// core/interface layering boundary; consuming code casts to <c>ISecretPlaceholderResolver</c>.
     /// </summary>
     public object? SecretPlaceholderResolver { get; init; }
 
     /// <summary>
-    /// Optional MCP OAuth seam bundle (redirect-delegate provider, optional redirect URI, optional
-    /// token-cache provider). Typed as <see langword="object"/> for the same layering reason as
-    /// <see cref="SecretProvider"/> — <c>Phantom.Workspaces.Llm.Interfaces</c> must not reference the
-    /// MCP SDK or <c>Phantom.Workspaces.Llm.Core</c>; consuming code casts to
-    /// <c>Phantom.Workspaces.Llm.Mcp.McpOAuthOptions</c>. When null, the MCP transport factory uses
-    /// its safe default (a redirect delegate that throws a clear "interactive OAuth not configured"
-    /// error and a null token cache so the SDK uses its in-memory cache). Sub-items #1385 (interactive
-    /// redirect delegate) and #1384 (persistent token cache) populate this seam.
+    /// The set of original <c>${SECRET:Name}</c> reference strings whose acquisition was deliberately
+    /// deferred from preflight materialization to the owning MCP server's connection boundary (issue
+    /// #1672). The stored-secret MCP transport treats a reference listed here as acquire-at-connect
+    /// rather than requiring a pre-registered opaque handle, so an unavailable optional credential
+    /// disables only that server instead of aborting session creation.
     /// </summary>
-    public object? McpOAuthOptions { get; init; }
+    public System.Collections.Generic.IReadOnlyCollection<string>? DeferredSecretReferences { get; init; }
 
     /// <summary>
     /// Optional Copilot SDK client factory. Typed as object to avoid a reverse project reference
@@ -97,14 +100,6 @@ public sealed record AgentServices : IServiceProvider
     /// to <c>ICopilotClientFactory</c>.
     /// </summary>
     public object? CopilotClientFactory { get; init; }
-
-    /// <summary>
-    /// Optional worker-local resolver for non-secret remote Copilot provider references. Typed as
-    /// <see langword="object"/> to avoid a reverse project reference; the transport host casts it
-    /// to <c>IRemoteCopilotProviderResolver</c>. Resolved provider configuration never crosses the
-    /// transport boundary.
-    /// </summary>
-    public object? RemoteCopilotProviderResolver { get; init; }
 
     /// <summary>
     /// Late-bound reference to the current <see cref="AgentChat"/> being constructed, used by the
@@ -127,6 +122,8 @@ public sealed record AgentServices : IServiceProvider
     /// mutations onto its own scheduler. When null, no status is reported.
     /// </summary>
     public Action<string, string>? McpCredentialStatusReporter { get; init; }
+
+    internal Func<HttpMessageHandler>? McpHttpMessageHandlerFactory { get; init; }
 
     /// <summary>
     /// Optional per-component executor bindings (issue #1438, per-component-executor-binding): the
@@ -201,6 +198,9 @@ public sealed record AgentServices : IServiceProvider
 
     public object? GetService(Type serviceType)
     {
+        if (serviceType == typeof(Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker)) return AccessBroker;
+        if (serviceType == typeof(Phantom.Workspaces.Llm.Interfaces.Access.IMcpOAuthCredentialRequestCatalog)) return McpOAuthCredentials;
+        if (serviceType == typeof(Phantom.Workspaces.Llm.Interfaces.Access.IRemoteCopilotProviderCatalog)) return RemoteCopilotProviderCatalog;
         if (serviceType == typeof(ILoggerFactory))             return LoggerFactory;
         if (serviceType == typeof(IAgentPersistenceStore))     return AgentPersistenceStoreOverride;
         if (serviceType == typeof(IRunningAgentChatFactory))   return RunningAgentChatFactory;

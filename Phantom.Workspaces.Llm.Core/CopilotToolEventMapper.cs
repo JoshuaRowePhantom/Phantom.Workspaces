@@ -31,10 +31,15 @@ public static class CopilotToolEventMapper
                 ? data.McpToolName
                 : "tool";
 
-        return new FunctionCallContent(
+        var call = new FunctionCallContent(
             data.ToolCallId ?? string.Empty,
             name,
             ParseArguments(data.Arguments));
+        call.AdditionalProperties = new()
+        {
+            [AgentExecutionActivitySource.InvocationProperty] = AgentExecutionActivitySource.InvocationKey(startEvent),
+        };
+        return call;
     }
 
     /// <summary>

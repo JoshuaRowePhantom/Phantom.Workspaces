@@ -23,5 +23,14 @@ internal sealed class RecordingChatOutputHtmlSink : IChatOutputHtmlSink
     public void RemoveContent(string path)
         => this.commands.Add(new SinkCommand(path, null, null));
 
+    public void PatchToolContent(ChatOutputToolContentPatch patch)
+        => this.commands.Add(new(patch.Path, null, null, ToolPatch: patch));
+
+    public void MoveContent(ChatOutputContentMove move)
+        => this.commands.Add(new(move.Path, null, null, Move: move));
+
+    public void PatchActivity(ChatOutputActivityPatch patch)
+        => this.commands.Add(new("chat-root-activity", null, null, Activity: patch));
+
     public void ScrollToBottom() { /* intentionally no-op */ }
 }

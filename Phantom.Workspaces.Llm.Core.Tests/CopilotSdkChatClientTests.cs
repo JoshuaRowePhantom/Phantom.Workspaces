@@ -21,7 +21,7 @@ using Xunit;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
-public sealed class CopilotSdkChatClientTests
+public sealed partial class CopilotSdkChatClientTests
 {
 #pragma warning disable GHCP001
     [Fact]
@@ -231,6 +231,16 @@ public sealed class CopilotSdkChatClientTests
         session.Emit(new SessionBackgroundTasksChangedEvent { Data = new SessionBackgroundTasksChangedData() });
         await failed.Task;
         Assert.Equal(AgentChatCompletionState.Failed, ((IRunningSubAgent)child).CompletionState);
+        session.Tasks = [new TaskInfoAgent
+        {
+            Id = "child", ToolCallId = "call", AgentType = "task", Prompt = "follow-up",
+            Description = "test", StartedAt = DateTimeOffset.UtcNow, Status = GitHub.Copilot.Rpc.TaskStatus.Running,
+        }];
+        await EmitObservedAsync(client, session, new SessionBackgroundTasksChangedEvent
+        {
+            Id = Guid.NewGuid(), Data = new(),
+        });
+        Assert.Equal(AgentChatCompletionState.Running, ((IRunningSubAgent)child).CompletionState);
         var becameIdle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         child.CompletionStateChanged += (_, _) =>
         {
@@ -435,12 +445,14 @@ public sealed class CopilotSdkChatClientTests
             {"kind":"prompt","name":"hosted-subagent","model":{"id":"github-copilot-subagent","provider":"github-copilot-subagent"},"tools":[]}
             """);
         var receiver = new CopilotSubAgentChatClient();
+        var foreground = new ConcurrentExclusiveSchedulerPair().ExclusiveScheduler;
         await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
         {
             AgentDefinition = definition,
             ConfiguredStore = new InMemoryAgentPersistenceStore(),
             ClientOverride = receiver,
             DisplayNameOverride = "Follow-up child",
+            ForegroundScheduler = foreground,
         });
         var child = new SubAgent(new AgentSessionId(chat.AgentSessionId), chat, null);
         client.RegisterRestoredSubAgent(child);
@@ -450,12 +462,19 @@ public sealed class CopilotSdkChatClientTests
 
         var children = new ObservableCollection<IRunningSubAgent> { child };
         var readOnlyChildren = new ReadOnlyObservableCollection<IRunningSubAgent>(children);
-        using var browser = new SubAgentBrowserViewModel(readOnlyChildren) { HideCompleted = true };
+        var (browser, display, displays, sink, panel) = await Task.Factory.StartNew(() =>
+        {
+            var browser = new SubAgentBrowserViewModel(readOnlyChildren) { HideCompleted = true };
+            var display = new RunningSubAgentDisplay(chat);
+            var displays = new ObservableCollection<IRunningSubAgentDisplay> { display };
+            var sink = new SubAgentPanelSink();
+            var panel = new RunningSubAgentsHtmlTransformer(displays, [], sink);
+            return (browser, display, displays, sink, panel);
+        }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, foreground);
+        await using var browserLifetime = new LifecycleUiLifetime(browser, foreground);
+        await using var displayLifetime = new LifecycleUiLifetime(display, foreground);
+        await using var panelLifetime = new LifecycleUiLifetime(panel, foreground);
         Assert.Empty(browser.VisibleItems);
-        using var display = new RunningSubAgentDisplay(chat);
-        var displays = new ObservableCollection<IRunningSubAgentDisplay> { display };
-        var sink = new SubAgentPanelSink();
-        using var panel = new RunningSubAgentsHtmlTransformer(displays, [], sink);
         var childMutations = 0;
         var displayMutations = 0;
         children.CollectionChanged += (_, _) => childMutations++;
@@ -472,6 +491,9 @@ public sealed class CopilotSdkChatClientTests
             AgentId = "child",
             Data = new AssistantMessageDeltaData { MessageId = "first", DeltaContent = "first answer" },
         });
+        // The restored idle state is not proof that this newly queued turn has completed.
+        await WaitForCompletionStateAsync(chat, AgentChatCompletionState.Running, timeout.Token);
+        await WaitForRunningItemCountAsync(chat, 1, timeout.Token);
         session.Emit(new SubagentCompletedEvent
         {
             AgentId = "child",
@@ -1210,11 +1232,26 @@ public sealed class CopilotSdkChatClientTests
         });
 
         using var requestTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        // Optional discovery intentionally does not block ordinary turns. This turn requires ping.
+        await chat.Initialization.WaitAsync(requestTimeout.Token);
+        var serverNode = Assert.Single(chat.Tools, root => root.Name == "test-mcp");
+        var discoveryDiagnostic = string.Join(Environment.NewLine, chat.History.SelectMany(item => item.Contents)
+            .Select(content => content switch
+            {
+                TextContent text => text.Text,
+                ErrorContent error => error.Message,
+                _ => string.Empty,
+            }));
+        Assert.True(serverNode.IsEnabled && serverNode.Children.Any(child =>
+            child.IsEnabled && string.Equals(child.Name, "ping", StringComparison.OrdinalIgnoreCase)),
+            $"MCP discovery did not publish enabled ping. Status: {serverNode.Status}{Environment.NewLine}{discoveryDiagnostic}");
         chat.EnqueueUserMessage("hello");
         await client.WaitForRequestAsync(requestTimeout.Token);
 
         var options = client.LastRequestOptions;
         Assert.NotNull(options);
+        Assert.Contains(options.Tools?.OfType<AIFunctionDeclaration>() ?? [],
+            tool => string.Equals(tool.Name, "ping", StringComparison.OrdinalIgnoreCase));
 
         var config = CopilotSdkChatClient.BuildSessionConfig("gpt-test", byokOptions: null, options);
 
@@ -2048,14 +2085,15 @@ public sealed class CopilotSdkChatClientTests
 
         var sessionField = typeof(CopilotSdkChatClient).GetField(
             "copilotSession", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        Assert.NotNull(sessionField.GetValue(client));
+        var sessionBefore = sessionField.GetValue(client);
+        Assert.NotNull(sessionBefore);
 
         await client.SetModelIdAsync("claude-4", CancellationToken.None);
 
         // The live session was retuned in place, not disposed/recreated.
         Assert.Equal(1, fakeSession.SetModelAsyncCallCount);
         Assert.Equal("claude-4", fakeSession.LastModelSet);
-        Assert.Same(fakeSession, sessionField.GetValue(client));
+        Assert.Same(sessionBefore, sessionField.GetValue(client));
         Assert.Single(fakeSession.CreateSessionConfigs);
         Assert.Empty(fakeSession.ResumeSessionCalls);
     }
@@ -2176,7 +2214,7 @@ public sealed class CopilotSdkChatClientTests
     }
 
     [Fact]
-    public async Task RunStreamingTurn_WhenSteeringSendThrows_TurnCompletesNormally()
+    public void RunStreamingTurn_WhenSteeringSendThrows_TurnCompletesNormally()
     {
         // A synchronously-throwing steering SendAsync must be swallowed so the live turn is not
         // impacted. Also asserts that ForwardPendingImmediateMessages returns without propagating
@@ -2195,18 +2233,17 @@ public sealed class CopilotSdkChatClientTests
 
         client.RegisterForwardingHandlerForTest(ThrowingSend);
 
-        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        client.SteeringMessageForwarded += _ => completed.TrySetResult();
+        var delivered = 0;
+        client.SteeringMessageForwarded += _ => delivered++;
 
         var steeringMessage = new ChatMessage(ChatRole.User, [new TextContent("interrupt me")]);
         queueManager.Enqueue(queueManager.ImmediateQueue, [new AgentInputItem { Messages = [steeringMessage] }]);
 
-        await completed.Task.WaitAsync(TimeSpan.FromSeconds(30));
-
         Assert.Equal(1, sendCallCount);
-        // The Immediate queue must be drained — steering worked from OnQueueChanged's perspective
-        // even though the send faulted; ForwardSteeringAsync observes and swallows the fault.
-        Assert.Empty(queueManager.ImmediateQueue.Items);
+        Assert.Equal(0, delivered);
+        Assert.Equal(AgentInputDeliveryState.DeliveryUncertain,
+            Assert.Single(queueManager.ImmediateQueue.Items).DeliveryState);
+        Assert.False(queueManager.TryDequeueNextImmediateOrQueued(out _));
     }
 
     [Fact]
@@ -2310,6 +2347,469 @@ public sealed class CopilotSdkChatClientTests
 
         Assert.False(sendCalled, "Steering must NOT send while suspended.");
         Assert.Contains(enqueued[0], queueManager.ImmediateQueue.Items);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImmediateAdmission_DispatcherClosesWhileFirstSdkEntryHoldsQueueGate(bool error)
+    {
+        var queues = new AgentInputQueueManager();
+        await using var client = new CopilotSdkChatClient("gpt-5", "Copilot", null, null, queueManager: queues);
+        client.SetSubAgentDependencies(new SubAgentTestFakes.FakeRunningAgentChatFactory(),
+            new SubAgentTestFakes.FakeSubAgentTable());
+        var session = new Infrastructure.FakeCopilotSession();
+        client.SetCopilotClientFactoryForTest(new Infrastructure.FakeCopilotClientFactory(
+            new Infrastructure.FakeCopilotClient(session)));
+        var aEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSdkEntry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acknowledgeA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatchEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.AfterTurnDispatch = () => dispatchEnded.TrySetResult();
+        var prompts = new List<string?>();
+        session.BeforeSendAcknowledged = (options, _) =>
+        {
+            prompts.Add(options.Prompt);
+            if (options.Prompt != "A") return Task.CompletedTask;
+            aEntered.SetResult(Monitor.IsEntered(queues.SyncRoot));
+            releaseSdkEntry.Task.GetAwaiter().GetResult();
+            return acknowledgeA.Task;
+        };
+        var receipts = new List<string?>();
+        client.SteeringMessageForwarded += message => receipts.Add(message.Text);
+        var a = new AgentInputItem { Messages = [new(ChatRole.User, "A")] };
+        var b = new AgentInputItem { Messages = [new(ChatRole.User, "B")] };
+        queues.Enqueue(queues.ImmediateQueue, [a, b]);
+        var bStates = new List<AgentInputDeliveryState>();
+        queues.QueueStateChanged += (_, args) =>
+        {
+            if (args.Queue == queues.ImmediateQueue)
+                bStates.Add(Assert.Single(args.Queue.Items, item => item.ItemId == b.ItemId).DeliveryState);
+        };
+        var turn = Task.Run(() => Record.ExceptionAsync(async () =>
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync([new(ChatRole.User, "initial")])) { }
+        }));
+        try
+        {
+            Assert.True(await aEntered.Task.WaitAsync(TimeSpan.FromSeconds(30)));
+            session.Emit(error
+                ? new SessionErrorEvent { Id = Guid.NewGuid(), Data = new() { Message = "terminal during A", ErrorType = "fatal" } }
+                : new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() });
+            await dispatchEnded.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.False(turn.IsCompleted);
+
+            releaseSdkEntry.SetResult();
+            var turnError = await turn;
+            if (error) Assert.Equal("GitHub Copilot session error: terminal during A",
+                Assert.IsType<InvalidOperationException>(turnError).Message);
+            else Assert.Null(turnError);
+            Assert.Equal(new[] { "initial", "A" }, prompts);
+            Assert.Equal(new[] { a with { DeliveryState = AgentInputDeliveryState.Sending }, b },
+                queues.ImmediateQueue.Items);
+            Assert.Empty(receipts);
+            var settlement = client.WaitForImmediateSteeringAsync();
+            Assert.False(settlement.IsCompleted);
+            acknowledgeA.SetResult();
+            await settlement;
+            Assert.Equal("A", Assert.Single(receipts));
+            Assert.Same(b, Assert.Single(queues.ImmediateQueue.Items));
+            Assert.NotEmpty(bStates);
+            Assert.All(bStates, state => Assert.Equal(AgentInputDeliveryState.Pending, state));
+        }
+        finally
+        {
+            releaseSdkEntry.TrySetResult();
+            acknowledgeA.TrySetResult();
+            await turn;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task StreamingInstallationFailure_RetiresActualListenerDispatchAndRouterBeforeNextTurn(
+        bool cancelHook, bool failCleanup)
+    {
+        var manager = new AgentInputQueueManager();
+        var defaultQueue = new AgentInputQueue(new AgentInputQueue.Parameters
+        {
+            Priority = 1, Immediacy = AgentInputQueueImmediacy.Queue,
+        });
+        manager.RegisterInputQueue(defaultQueue);
+        using var queues = new LocalAgentInputQueuesAdapter(manager, defaultQueue);
+        await using var client = new CopilotSdkChatClient("gpt-5", "Copilot", null, null, queueManager: manager);
+        client.SetSubAgentDependencies(new SubAgentTestFakes.FakeRunningAgentChatFactory(),
+            new SubAgentTestFakes.FakeSubAgentTable());
+        var session = new Infrastructure.FakeCopilotSession();
+        client.SetCopilotClientFactoryForTest(new Infrastructure.FakeCopilotClientFactory(
+            new Infrastructure.FakeCopilotClient(session)));
+        using var cancellation = new CancellationTokenSource();
+        var failure = new IOException("Prequeued Sending observer failed before SDK dispatch");
+        var cleanupFailure = new InvalidOperationException("Router cleanup observer failed");
+        var routerField = typeof(CopilotSdkChatClient).GetField("currentRouter",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        CopilotSubAgentRouter? installedRouter = null;
+        var observerListeners = 0;
+        var dispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanupEntered = false;
+        client.BeforeImmediateSubscription = () =>
+        {
+            installedRouter = Assert.IsType<CopilotSubAgentRouter>(routerField.GetValue(client));
+            observerListeners = session.SubscriberCount - 1;
+            Assert.Equal(1, observerListeners);
+            if (cancelHook)
+            {
+                cancellation.Cancel();
+                return Task.FromCanceled(cancellation.Token);
+            }
+            installedRouter.EnqueueCompletion(() =>
+            {
+                dispatched.SetResult();
+                return Task.CompletedTask;
+            });
+            return Task.CompletedTask;
+        };
+        client.BeforeRouterCleanup = () =>
+        {
+            cleanupEntered = true;
+            // Post-acceptance rollback aborts and retires the session observer as well.
+            Assert.Equal(cancelHook ? observerListeners : 0, session.SubscriberCount);
+            if (!cancelHook) Assert.True(dispatched.Task.IsCompletedSuccessfully);
+            if (failCleanup) throw cleanupFailure;
+            return Task.CompletedTask;
+        };
+        manager.Enqueue(manager.ImmediateQueue,
+            [new AgentInputItem { Messages = [new(ChatRole.User, "exact prequeued startup body")] }]);
+        void FailSending(object? sender, AgentInputQueueManager.QueueStateChangedEventArgs args)
+        {
+            if (args.Queue.Items.Any(item => item.DeliveryState == AgentInputDeliveryState.Sending))
+                throw failure;
+        }
+        manager.QueueStateChanged += FailSending;
+        async Task Run(CancellationToken token)
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync(
+                [new(ChatRole.User, "legitimate turn")], cancellationToken: token)) { }
+        }
+        try
+        {
+            var error = await Record.ExceptionAsync(() => Run(cancellation.Token));
+            if (failCleanup)
+            {
+                var combined = Assert.IsType<AggregateException>(error);
+                Assert.Equal(2, combined.InnerExceptions.Count);
+                Assert.Same(cleanupFailure, combined.InnerExceptions[1]);
+                error = combined.InnerExceptions[0];
+            }
+            if (cancelHook)
+                Assert.Equal(cancellation.Token, Assert.IsAssignableFrom<OperationCanceledException>(error).CancellationToken);
+            else
+                Assert.Same(failure, error);
+            Assert.Equal(cancelHook ? observerListeners : 0, session.SubscriberCount);
+            Assert.True(cleanupEntered);
+            Assert.Null(routerField.GetValue(client));
+            Assert.NotNull(installedRouter);
+            var writer = Assert.IsAssignableFrom<System.Threading.Channels.ChannelWriter<ChatResponseUpdate>>(
+                typeof(CopilotSubAgentRouter).GetField("rootWriter",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(installedRouter));
+            Assert.False(writer.TryWrite(new ChatResponseUpdate()));
+            Assert.Equal(cancelHook ? 0 : 1, session.SendAsyncCallCount);
+            Assert.Equal(cancelHook ? 0 : 1, session.AbortAsyncCallCount);
+            var pending = Assert.Single(queues.ImmediateQueue.Snapshot.Items);
+            Assert.Equal("exact prequeued startup body", Assert.Single(pending.Messages).Text);
+            Assert.Equal(cancelHook ? AgentInputDeliveryState.Pending : AgentInputDeliveryState.Failed,
+                pending.DeliveryState);
+            Assert.Equal(AgentInputQueueCommandStatus.Applied, (await queues.RemoveAsync(new()
+            {
+                QueueId = queues.ImmediateQueue.Snapshot.QueueId, ItemId = pending.ItemId,
+                CommandId = Guid.NewGuid(), ExpectedRevision = queues.Snapshot.Revision,
+            })).Status);
+            manager.QueueStateChanged -= FailSending;
+            client.BeforeImmediateSubscription = null;
+            client.BeforeRouterCleanup = null;
+            var sends = session.SendAsyncCallCount;
+            manager.Enqueue(manager.ImmediateQueue,
+                [new AgentInputItem { Messages = [new(ChatRole.User, "next turn steering")] }]);
+            Assert.Equal(sends, session.SendAsyncCallCount);
+            client.SteeringMessageForwarded += _ => session.Emit(new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() });
+            await Run(CancellationToken.None);
+            Assert.Empty(queues.ImmediateQueue.Snapshot.Items);
+            Assert.Equal(cancelHook ? 2 : 3, session.SendAsyncCallCount);
+            Assert.Equal(observerListeners, session.SubscriberCount);
+            Assert.Null(routerField.GetValue(client));
+            Assert.Single(session.CreateSessionConfigs);
+            Assert.Equal(cancelHook ? 0 : 1, session.ResumeSessionCalls.Count);
+        }
+        finally
+        {
+            manager.QueueStateChanged -= FailSending;
+            client.BeforeImmediateSubscription = null;
+            client.BeforeRouterCleanup = null;
+        }
+    }
+
+    [Theory]
+    [InlineData("live", false)]
+    [InlineData("idle", false)]
+    [InlineData("error", false)]
+    [InlineData("live", true)]
+    public async Task ImmediateAdmission_ActualTurnWaitsForInitialSendAcknowledgement(string beforeAck, bool failInitialSend)
+    {
+        var queues = new AgentInputQueueManager();
+        await using var client = new CopilotSdkChatClient("gpt-5", "Copilot", null, null, queueManager: queues);
+        client.SetSubAgentDependencies(new SubAgentTestFakes.FakeRunningAgentChatFactory(),
+            new SubAgentTestFakes.FakeSubAgentTable());
+        var session = new Infrastructure.FakeCopilotSession();
+        client.SetCopilotClientFactoryForTest(new Infrastructure.FakeCopilotClientFactory(
+            new Infrastructure.FakeCopilotClient(session)));
+        var initialEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acknowledgeInitial = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatchEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.AfterTurnDispatch = () => dispatchEnded.TrySetResult();
+        var initialFailure = new InvalidOperationException("Initial SDK send did not acknowledge.");
+        var prompts = new List<string?>();
+        session.BeforeSendAcknowledged = (options, token) =>
+        {
+            prompts.Add(options.Prompt);
+            if (options.Prompt != "initial prompt") return Task.CompletedTask;
+            initialEntered.SetResult();
+            return acknowledgeInitial.Task.WaitAsync(token);
+        };
+        var delivered = new List<ChatMessage>();
+        client.SteeringMessageForwarded += message =>
+        {
+            delivered.Add(message);
+            if (message.Text == "while awaiting acknowledgement")
+                session.Emit(new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() });
+        };
+        var first = new AgentInputItem { Messages = [new(ChatRole.User, "before send entry")] };
+        var second = new AgentInputItem { Messages = [new(ChatRole.User, "while awaiting acknowledgement")] };
+        queues.Enqueue(queues.ImmediateQueue, [first]);
+        async Task Run()
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync([new(ChatRole.User, "initial prompt")])) { }
+        }
+
+        var turn = Record.ExceptionAsync(Run);
+        try
+        {
+            await Task.WhenAny(initialEntered.Task, turn);
+            Assert.True(initialEntered.Task.IsCompletedSuccessfully);
+            queues.Enqueue(queues.ImmediateQueue, [second]);
+            if (beforeAck != "live")
+            {
+                session.Emit(beforeAck == "idle"
+                    ? new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() }
+                    : new SessionErrorEvent { Id = Guid.NewGuid(), Data = new() { Message = "terminal before ACK", ErrorType = "fatal" } });
+                Assert.Same(dispatchEnded.Task, await Task.WhenAny(dispatchEnded.Task, turn));
+                Assert.False(turn.IsCompleted);
+            }
+            Assert.Equal(new[] { first, second }, queues.ImmediateQueue.Items);
+            Assert.Equal("initial prompt", Assert.Single(prompts));
+            Assert.Empty(delivered);
+        }
+        finally
+        {
+            if (failInitialSend) acknowledgeInitial.TrySetException(initialFailure);
+            else acknowledgeInitial.TrySetResult();
+            await turn;
+        }
+        if (failInitialSend || beforeAck != "live")
+        {
+            var error = await turn;
+            if (failInitialSend) Assert.Same(initialFailure, error);
+            else if (beforeAck == "error") Assert.Equal("GitHub Copilot session error: terminal before ACK",
+                Assert.IsType<InvalidOperationException>(error).Message);
+            else Assert.Null(error);
+            Assert.Equal(new[] { first, second }, queues.ImmediateQueue.Items);
+            Assert.Equal("initial prompt", Assert.Single(prompts));
+            Assert.Empty(delivered);
+            return;
+        }
+        Assert.Null(await turn);
+        Assert.Equal(new[] { "initial prompt", "before send entry", "while awaiting acknowledgement" }, prompts);
+        Assert.Equal(new[] { "before send entry", "while awaiting acknowledgement" }, delivered.Select(message => message.Text));
+        Assert.Empty(queues.ImmediateQueue.Items);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ImmediateAdmission_TerminalRetiresNewAdmissionButSettlesInFlightSendOnce(bool ambiguous, bool partial)
+    {
+        var queues = new AgentInputQueueManager();
+        await using var client = new CopilotSdkChatClient("gpt-5", "Copilot", null, null, queueManager: queues);
+        client.SetSubAgentDependencies(new SubAgentTestFakes.FakeRunningAgentChatFactory(),
+            new SubAgentTestFakes.FakeSubAgentTable());
+        var session = new Infrastructure.FakeCopilotSession();
+        client.SetCopilotClientFactoryForTest(new Infrastructure.FakeCopilotClientFactory(
+            new Infrastructure.FakeCopilotClient(session)));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acknowledgement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var terminal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.AfterTurnDispatch = () => terminal.TrySetResult();
+        client.BeforeRouterCleanup = () => releaseCleanup.Task;
+        var prompts = new List<string?>();
+        session.BeforeSendAcknowledged = (options, _) =>
+        {
+            prompts.Add(options.Prompt);
+            if (options.Prompt != "steer") return Task.CompletedTask;
+            entered.SetResult();
+            return acknowledgement.Task;
+        };
+        var delivered = new List<ChatMessage>();
+        client.SteeringMessageForwarded += delivered.Add;
+        var first = new AgentInputItem
+        {
+            Messages = partial ? [new(ChatRole.User, "steer"), new(ChatRole.User, "unsent suffix")]
+                : [new(ChatRole.User, "steer")],
+        };
+        var later = new AgentInputItem { Messages = [new(ChatRole.User, "fresh turn")] };
+        queues.Enqueue(queues.ImmediateQueue, [first]);
+        async Task Run()
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync([new(ChatRole.User, "initial")])) { }
+        }
+        var turn = Run();
+        try
+        {
+            Assert.Same(entered.Task, await Task.WhenAny(entered.Task, turn));
+            var settlement = client.WaitForImmediateSteeringAsync();
+            Assert.False(settlement.IsCompleted);
+            session.Emit(new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() });
+            Assert.Same(terminal.Task, await Task.WhenAny(terminal.Task, turn));
+            queues.Enqueue(queues.ImmediateQueue, [later]);
+            Assert.Equal(new[] { "initial", "steer" }, prompts);
+            Assert.Empty(delivered);
+            if (ambiguous) acknowledgement.SetException(new IOException("SDK steering ACK lost"));
+            else acknowledgement.SetResult();
+            await settlement;
+            Assert.Equal(ambiguous ? [] : new[] { "steer" }, delivered.Select(message => message.Text));
+            Assert.Equal(ambiguous ? new[] { first with { DeliveryState = AgentInputDeliveryState.DeliveryUncertain }, later }
+                : partial ? new[] { first with { DeliveryState = AgentInputDeliveryState.Failed }, later }
+                : new[] { later }, queues.ImmediateQueue.Items);
+        }
+        finally
+        {
+            acknowledgement.TrySetResult();
+            releaseCleanup.TrySetResult();
+            // Ensure setup/assertion failures also end the actual dispatcher.
+            session.Emit(new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() });
+            await turn;
+        }
+        Assert.Equal(new[] { "initial", "steer" }, prompts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImmediateAdmission_ActualTurnInitializationAndHeldRouterCleanupForwardOnce(bool cleanup)
+    {
+        var queues = new AgentInputQueueManager();
+        await using var client = new CopilotSdkChatClient("gpt-5", "Copilot", null, null, queueManager: queues);
+        client.SetSubAgentDependencies(new SubAgentTestFakes.FakeRunningAgentChatFactory(),
+            new SubAgentTestFakes.FakeSubAgentTable());
+        var session = new Infrastructure.FakeCopilotSession();
+        client.SetCopilotClientFactoryForTest(new Infrastructure.FakeCopilotClientFactory(
+            new Infrastructure.FakeCopilotClient(session)));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = new List<ChatMessage>();
+        client.SteeringMessageForwarded += message =>
+        {
+            delivered.Add(message);
+            session.Emit(new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() });
+        };
+        Task Hold() { entered.TrySetResult(); return release.Task; }
+        if (cleanup) client.BeforeRouterCleanup = Hold;
+        else client.BeforeImmediateSubscription = Hold;
+        async Task Run(string prompt)
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync([new(ChatRole.User, prompt)])) { }
+        }
+        if (cleanup) session.EnqueueEvent(new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() });
+        var first = Run("first legitimate turn");
+        await Task.WhenAny(entered.Task, first);
+        if (!entered.Task.IsCompleted) await first;
+        Assert.True(entered.Task.IsCompleted, "Actual turn exited before the held admission boundary.");
+        var before = session.SendAsyncCallCount;
+        var pending = queues.Enqueue(queues.ImmediateQueue,
+            [new AgentInputItem { Messages = [new(ChatRole.User, "pending during legitimate handoff")] }]);
+        Assert.Contains(pending[0], queues.ImmediateQueue.Items);
+        Assert.Empty(delivered);
+        Assert.Equal(before, session.SendAsyncCallCount);
+        Task? next = null;
+        if (cleanup)
+        {
+            client.BeforeRouterCleanup = null;
+            next = Run("second legitimate turn");
+            Assert.False(next.IsCompleted);
+        }
+        release.TrySetResult();
+        await first;
+        if (next is not null) await next;
+        Assert.Equal("pending during legitimate handoff", Assert.Single(delivered).Text);
+        Assert.Empty(queues.ImmediateQueue.Items);
+        Assert.Equal(cleanup ? 3 : 2, session.SendAsyncCallCount);
+        Assert.Single(session.CreateSessionConfigs);
+        Assert.Empty(session.ResumeSessionCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImmediateDeliveryReceipt_WaitsForActualSendAndNeverClaimsFailedSend(bool fail)
+    {
+        var send = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accepted = 0;
+        var forwarding = CopilotSdkChatClient.ForwardSteeringAsync(_ => send.Task, null,
+            () => accepted++);
+        Assert.Equal(0, accepted);
+        if (fail) send.SetException(new IOException("synthetic native send failure"));
+        else send.SetResult();
+        await forwarding;
+        Assert.Equal(fail ? 0 : 1, accepted);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImmediateAdmissionBeforeSubscription_InitializationAndCleanupHandoffDispatchExactlyOnce(bool cleanup)
+    {
+        var queues = new AgentInputQueueManager();
+        using var client = new CopilotSdkChatClient(
+            "gpt-5", "GitHub Copilot (gpt-5)", gitHubToken: null, loggerFactory: null, queueManager: queues);
+        client.SteeringSuspendedForTest = cleanup;
+        var calls = new List<string>();
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task Send(MessageOptions options, CancellationToken token)
+        {
+            calls.Add(options.Prompt);
+            sent.TrySetResult();
+            return Task.CompletedTask;
+        }
+        var item = queues.Enqueue(queues.ImmediateQueue,
+            [new AgentInputItem { Messages = [new(ChatRole.User, "pending before readiness")] }]);
+        if (cleanup)
+        {
+            using (client.SubscribeImmediateQueueSteering(Send))
+            {
+                Assert.Empty(calls);
+                Assert.Contains(item[0], queues.ImmediateQueue.Items);
+            }
+            client.SteeringSuspendedForTest = false;
+        }
+        using var subscription = client.SubscribeImmediateQueueSteering(Send);
+        await sent.Task;
+        Assert.Equal(["pending before readiness"], calls);
+        Assert.Empty(queues.ImmediateQueue.Items);
+        using var duplicateSubscription = client.SubscribeImmediateQueueSteering(Send);
+        Assert.Single(calls);
     }
 
     [Fact]

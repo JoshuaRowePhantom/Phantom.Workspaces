@@ -12,7 +12,7 @@ public sealed class RepositorySourceTests
     [AvaloniaFact]
     public async Task ConfigurationFile_ProjectsToRepositorySource()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"phantom-config-{System.Guid.NewGuid():N}");
+        var directory = MainTestStorage.Path("phantom-config");
         var path = Path.Combine(directory, "config.json");
         try
         {
@@ -39,7 +39,7 @@ public sealed class RepositorySourceTests
         {
             if (Directory.Exists(directory))
             {
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
             }
         }
     }

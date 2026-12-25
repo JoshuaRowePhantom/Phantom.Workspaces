@@ -7,26 +7,40 @@ using Phantom.Workspaces.Data.MongoDB.Tests;
 namespace Phantom.Workspaces.Tests;
 
 [CollectionDefinition(MongoDbTestDatabaseCollection.CollectionName)]
-public sealed class MongoDbTestDatabaseCollectionFixture : ICollectionFixture<MongoDbTestDatabaseFixture> { }
+public sealed class MongoDbTestDatabaseCollectionFixture : ICollectionFixture<MainMongoDbTestDatabaseFixture> { }
+
+public sealed class MainMongoDbTestDatabaseFixture : IAsyncLifetime
+{
+    internal MongoDbTestDatabaseFixture DatabaseFixture { get; } = new();
+    public ValueTask InitializeAsync() => new(this.DatabaseFixture.InitializeAsync());
+    public ValueTask DisposeAsync() => new(this.DatabaseFixture.DisposeAsync());
+}
 
 [Trait("Category", "SlowDocker")]
 [Collection(MongoDbTestDatabaseCollection.CollectionName)]
-public sealed class EntityRepositoryMongoDbSlowTests
+public sealed class EntityRepositoryMongoDbSlowTests : IDisposable
 {
     private readonly MongoDbTestDatabaseFixture _fixture;
 
-    public EntityRepositoryMongoDbSlowTests(MongoDbTestDatabaseFixture fixture)
+    public EntityRepositoryMongoDbSlowTests(MainMongoDbTestDatabaseFixture fixture)
     {
-        _fixture = fixture;
+        _fixture = fixture.DatabaseFixture;
         _fixture.ResetCollectionAsync().GetAwaiter().GetResult();
+        EntityRepository.TestMongoDbClientFactory = () => _fixture.Database.Client;
+    }
+
+    public void Dispose()
+    {
+        EntityRepository.TestMongoDbClientFactory = null;
+        EntityRepository.TestMongoDbEntityDataAccessLayerFactory = null;
     }
 
     private MongoDbRepositorySource CreateMongoDbRepositorySource() => new(
-        ContainerName: MongoDbTestDatabaseFixture.ContainerName,
+        ContainerName: _fixture.ConnectionDefinition.ContainerName,
         RootCollectionName: MongoDbTestDatabaseFixture.EntityCollectionName,
         DataDirectory: _fixture.ConnectionDefinition.DataDirectory,
         DatabaseName: MongoDbTestDatabaseFixture.DatabaseName,
-        HostPort: MongoDbTestDatabaseFixture.HostPort);
+        HostPort: _fixture.ConnectionDefinition.HostPort);
 
     private static BsonDocument CreatePreV760Doc(string entityId) => new()
     {
@@ -66,7 +80,10 @@ public sealed class EntityRepositoryMongoDbSlowTests
         };
         try
         {
-            var exception = await Record.ExceptionAsync(() => EntityRepository.CreateAsync(CreateMongoDbRepositorySource()));
+            var exception = await Record.ExceptionAsync(async () =>
+            {
+                await using var repository = await EntityRepository.CreateAsync(CreateMongoDbRepositorySource());
+            });
             Assert.Null(exception);
         }
         finally
@@ -90,7 +107,7 @@ public sealed class EntityRepositoryMongoDbSlowTests
         };
         try
         {
-            var repository = await EntityRepository.CreateAsync(CreateMongoDbRepositorySource());
+            await using var repository = await EntityRepository.CreateAsync(CreateMongoDbRepositorySource());
             var snapshots = await repository.ExportEntitySnapshotsAsync(TestContext.Current.CancellationToken);
             Assert.Contains(new EntityId(Guid.Parse(capturedEntityId)), snapshots.Keys);
         }
@@ -113,7 +130,7 @@ public sealed class EntityRepositoryMongoDbSlowTests
         };
         try
         {
-            await EntityRepository.CreateAsync(CreateMongoDbRepositorySource());
+            await using var repository = await EntityRepository.CreateAsync(CreateMongoDbRepositorySource());
 
             var callLog = dal.CallLog.ToList();
             var ensureIndex = callLog.IndexOf(nameof(MongoDbEntityDataAccessLayer.EnsureIndexesAsync));
@@ -141,7 +158,7 @@ public sealed class EntityRepositoryMongoDbSlowTests
         };
         try
         {
-            await EntityRepository.CreateAsync(CreateMongoDbRepositorySource());
+            await using var repository = await EntityRepository.CreateAsync(CreateMongoDbRepositorySource());
 
             var callLog = dal.CallLog.ToList();
             var migrate = callLog.IndexOf(nameof(MongoDbEntityDataAccessLayer.MigrateAsync));

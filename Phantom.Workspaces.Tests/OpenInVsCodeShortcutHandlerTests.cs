@@ -11,7 +11,7 @@ using Phantom.Workspaces.Testing.Gui;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class OpenInVsCodeShortcutHandlerTests
+public sealed class OpenInVsCodeShortcutHandlerTests : MainGuiTest
 {
     // ---- ShouldApplyTo -----------------------------------------------------------------------
 
@@ -185,10 +185,26 @@ public sealed class OpenInVsCodeShortcutHandlerTests
         if (!OperatingSystem.IsWindows())
             return;
 
-        var directory = System.IO.Path.Combine(
-            Environment.CurrentDirectory, "argv receiver " + Guid.NewGuid().ToString("N"));
+        using var owner = Phantom.Workspaces.Testing.TempDirectory.ForTest("argv");
+        var storage = Phantom.Workspaces.Testing.Storage.TestStorageBroker.GetOwnedScope(owner.Path);
+        var startInfo = new System.Diagnostics.ProcessStartInfo();
+        storage.ConfigureChildProcess(startInfo);
+        var environment = startInfo.Environment.ToDictionary(entry => entry.Key, entry => entry.Value!);
+        async Task<ProcessResult> RunOwned(RunProcessParameters parameters, CancellationToken ct)
+        {
+            using var use = storage.AcquireUse("argv receiver exit and both output drains");
+            var merged = new System.Collections.Generic.Dictionary<string, string>(environment);
+            if (parameters.EnvironmentVariables is not null)
+                foreach (var entry in parameters.EnvironmentVariables)
+                    merged[entry.Key] = entry.Value;
+            return await ProcessRunner.RunProcessAsync(parameters with
+            {
+                WorkingDirectory = startInfo.WorkingDirectory,
+                EnvironmentVariables = merged,
+            }, ct);
+        }
+        var directory = System.IO.Path.Combine(owner.Path, "argv receiver");
         System.IO.Directory.CreateDirectory(directory);
-        try
         {
             var cli = System.IO.Path.Combine(directory, "code.cmd");
             var output = new System.IO.DirectoryInfo(AppContext.BaseDirectory);
@@ -217,10 +233,10 @@ public sealed class OpenInVsCodeShortcutHandlerTests
                     cliLocator: () => cli,
                     processRunner: async (parameters, ct) =>
                     {
-                        result = await ProcessRunner.RunProcessAsync(parameters, ct);
-                        var contained = await ProcessRunner.RunProcessAsync(
+                        result = await RunOwned(parameters, ct);
+                        var contained = await RunOwned(
                             parameters with { KillOnClose = KillOnCloseAction.KillTree }, ct);
-                        Assert.Equal(0, contained.ExitCode);
+                        Assert.True(contained.ExitCode == 0, contained.StandardError + contained.StandardOut);
                         Assert.Equal(result.StandardOut, contained.StandardOut);
                         return result;
                     },
@@ -233,16 +249,12 @@ public sealed class OpenInVsCodeShortcutHandlerTests
                 Assert.Equal(path, Assert.Single(Assert.IsType<string[]>(argv)));
             }
 
-            var invoker = new Phantom.Workspaces.Tools.VsCodeCliInvoker();
+            var invoker = new Phantom.Workspaces.Tools.VsCodeCliInvoker(processRunner: RunOwned);
             var tunnel = await invoker.RunAsync(cli, ["tunnel", "status", ""],
                 "argv regression", Phantom.Workspaces.Tools.VsCodeCliReporting.LogOnly,
                 cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(0, tunnel.ExitCode);
             Assert.Equal(["tunnel", "status", ""], Assert.IsType<string[]>(JsonSerializer.Deserialize<string[]>(tunnel.StandardOut)));
-        }
-        finally
-        {
-            System.IO.Directory.Delete(directory, recursive: true);
         }
     }
 

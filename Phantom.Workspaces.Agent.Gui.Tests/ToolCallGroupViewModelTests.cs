@@ -49,6 +49,7 @@ public sealed class ToolCallGroupViewModelTests
         // Live-add a second, different tool call so the pair is promoted into a group and the
         // group summary is refreshed with the mixed-tools name list.
         history.Add(ToolCallMessage("workspaces_entity_get"));
+        await model.DrainHistoryAsync();
 
         var groupSummaryUpdate = sink.Operations.FirstOrDefault(op => op.Path.Contains("-summary"));
         Assert.True(groupSummaryUpdate != default);
@@ -80,6 +81,7 @@ public sealed class ToolCallGroupViewModelTests
 
         // Live-add a second call of the same tool so promotion refreshes the group summary.
         history.Add(ToolCallMessage("grep"));
+        await model.DrainHistoryAsync();
 
         var groupSummaryUpdate = sink.Operations.FirstOrDefault(op => op.Path.Contains("-summary"));
         Assert.True(groupSummaryUpdate != default);
@@ -107,6 +109,7 @@ public sealed class ToolCallGroupViewModelTests
         sink.Operations.Clear();
 
         history.Add(ToolCallMessage("edit"));
+        await model.DrainHistoryAsync();
 
         // When two consecutive tool calls exist, they should be grouped
         var groupSummaryUpdate = sink.Operations.FirstOrDefault(op => op.Path.Contains("-summary"));

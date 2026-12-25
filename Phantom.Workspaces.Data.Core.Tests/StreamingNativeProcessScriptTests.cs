@@ -1,5 +1,8 @@
 using System.Text;
+using System.Security.Cryptography;
 using Phantom.Workspaces;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Data.Tests;
 
@@ -12,13 +15,15 @@ public sealed class StreamingNativeProcessScriptTests
             return;
 
         var root = FindRepositoryRoot();
-        var artifacts = Path.Combine(root, "artifacts", $"streaming-native-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(artifacts);
-        var release = Path.Combine(artifacts, "release");
+        using var storage = TempDirectory.ForTest("streaming-gate");
+        var eventName = "Phantom.Streaming." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(storage.Path)))[..16];
+        using var release = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
         var observedEarly = false;
         var child = $$"""
+            $release = [Threading.EventWaitHandle]::OpenExisting('{{eventName}}')
             [Console]::Out.WriteLine('EARLY')
-            while (-not [IO.File]::Exists('{{Escape(release)}}')) { [Threading.Thread]::Sleep(10) }
+            [void] $release.WaitOne()
+            $release.Dispose()
             [Console]::Out.WriteLine('LATE')
             [Console]::Error.WriteLine('STDERR')
             exit 0
@@ -36,7 +41,7 @@ public sealed class StreamingNativeProcessScriptTests
             if (line == "EARLY")
             {
                 observedEarly = true;
-                File.WriteAllText(release, "release child after forwarded output");
+                release.Set();
             }
         });
 
@@ -110,18 +115,27 @@ public sealed class StreamingNativeProcessScriptTests
         Assert.DoesNotContain("UNEXPECTED_SUCCESS", result.StandardOut);
     }
 
-    private static Task<ProcessResult> RunAsync(string root, string command, Action<string>? observer = null)
-        => ProcessRunner.RunProcessAsync(new RunProcessParameters(
+    private static async Task<ProcessResult> RunAsync(string root, string command, Action<string>? observer = null)
+    {
+        using var storage = TempDirectory.ForTest("streaming-process");
+        var scope = TestStorageBroker.GetOwnedScope(storage.Path);
+        var startInfo = new System.Diagnostics.ProcessStartInfo("pwsh");
+        scope.ConfigureChildProcess(startInfo);
+        using var use = scope.AcquireUse("Streaming script and nested child exit and pipe drains");
+        return await ProcessRunner.RunProcessAsync(new RunProcessParameters(
             "pwsh", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Encode(
                 "$ErrorActionPreference = 'Stop'\n" +
                 $"$helper = '{Escape(Path.Combine(root, "scripts", "Invoke-StreamingNativeProcess.ps1"))}'\n" +
                 command)],
             KillOnClose: KillOnCloseAction.KillTree,
-            WorkingDirectory: root,
-            Timeout: TimeSpan.FromSeconds(30))
+            WorkingDirectory: startInfo.WorkingDirectory,
+            Timeout: TimeSpan.FromSeconds(30),
+            EnvironmentVariables: startInfo.Environment.Where(entry => entry.Value is not null)
+                .ToDictionary(entry => entry.Key, entry => entry.Value!))
         {
             WindowsTestOptions = new ProcessRunnerWindowsTestOptions { StandardOutputObserver = observer },
         });
+    }
 
     private static string Invoke(string child)
         => $"$result = & $helper -FileName pwsh -ProcessArguments @('-NoProfile', '-NonInteractive', '-EncodedCommand', '{Encode(child)}')\n";

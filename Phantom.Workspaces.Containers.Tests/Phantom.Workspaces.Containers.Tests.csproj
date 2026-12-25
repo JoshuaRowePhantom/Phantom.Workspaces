@@ -17,5 +17,10 @@
   <ItemGroup>
     <ProjectReference Include="..\Phantom.Workspaces.Containers\Phantom.Workspaces.Containers.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Data.Core\Phantom.Workspaces.Data.Core.csproj" />
+    <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Phantom.Workspaces.Testing\TestDockerCommandRunner.cs" Link="Infrastructure\TestDockerCommandRunner.cs" />
+  </ItemGroup>
+  <Import Project="..\scripts\TestStorageXunit2.targets" />
 </Project>

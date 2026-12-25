@@ -5,9 +5,8 @@ using Microsoft.Extensions.Time.Testing;
 using Moq;
 using MongoDB.Bson;
 using Phantom.Workspaces.Llm.Interfaces;
-using Phantom.Workspaces.Llm.Secrets;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Transport;
-using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Reflection;
 using System.Security;
@@ -91,6 +90,50 @@ public sealed class AgentChatTests
             ClientOverride = client,
             DisplayNameOverride = "test-chat",
         }).GetAwaiter().GetResult();
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task CompleteRunningItem_ContainerIdentity_PreservesReferenceAndHistoryWritingSemantics(
+        bool identifyContainer,
+        bool writeToHistory)
+    {
+        await using var chat = CreateChat();
+        await chat.HistoryPopulated;
+        var promoted = new AgentChatHistoryItem
+        {
+            Role = ChatRole.Assistant,
+            AssistantRunId = "container-identity",
+            Contents = [new TextContent("equal payload")],
+        };
+        var equal = promoted with { };
+        var tail = promoted with { Contents = [new TextContent("tail")] };
+        Assert.Equal(promoted, equal);
+        Assert.NotSame(promoted, equal);
+        var running = chat.CreateRunningItem(promoted, equal, tail);
+        Assert.Null(running.AssistantRunId);
+        if (identifyContainer)
+            running.AssistantRunId = "container-identity";
+        Assert.Equal(identifyContainer ? "container-identity" : null, running.AssistantRunId);
+        chat.History.AddRange([promoted, promoted]);
+        var completions = new List<AgentChatHistoryItem>();
+        chat.TurnCompleted += (_, item) => completions.Add(item);
+
+        chat.CompleteRunningItem(running, writeToHistory);
+
+        AgentChatHistoryItem[] appended = !writeToHistory ? []
+            : identifyContainer ? [equal, tail] : [promoted, equal, tail];
+        AgentChatHistoryItem[] expected = [promoted, promoted, .. appended];
+        Assert.Equal(expected.Length, chat.History.Count);
+        for (var index = 0; index < expected.Length; index++)
+            Assert.Same(expected[index], chat.History[index]);
+        Assert.Equal(appended.Length, completions.Count);
+        for (var index = 0; index < appended.Length; index++)
+            Assert.Same(appended[index], completions[index]);
+        Assert.Empty(chat.RunningItems);
     }
 
     [Fact]
@@ -855,15 +898,10 @@ public sealed class AgentChatTests
     }
 
     [Fact]
-    public async Task StreamingInProgress_SurfacesToolCallAndResultInHistoryBeforeCompletion()
+    public async Task StreamingInProgress_SurfacesSealedCallAndMutableResultBeforeCompletion()
     {
-        // Mid-turn promotion (fix #305) promotes stable items to History as soon as a role
-        // boundary makes them stable. Once the tool result arrives, CoalesceAsync appends a blank
-        // assistant placeholder, making both the FunctionCallContent turn and the tool-result turn
-        // stable (stableCount = 2). Both are promoted to History immediately, while only the blank
-        // placeholder remains as the active tail in RunningItems.
-        // This test verifies that both items are observable in History before the final "Done."
-        // update is released, i.e. while the run is still in progress.
+        // A presentation placeholder does not seal a provider segment. Both tools remain
+        // observable mid-turn, but only the role-sealed call is safe to promote to History.
         var client = new DeterministicTestChatClient();
         var stream = client.EnqueueStreamingResponse();
         stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "Let me check. "));
@@ -886,22 +924,27 @@ public sealed class AgentChatTests
 
         using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
 
-        // Both stable items (assistant turn with FunctionCallContent, and the tool-result turn)
-        // are promoted to History mid-stream once the tool result arrives. Verify they appear in
-        // History before the gated final update is released.
         await WaitForConditionAsync(
             chat.History,
-            () => chat.History.Any(h => h.Contents.OfType<FunctionCallContent>().Any(c => c.CallId == "call-1"))
-                && chat.History.Any(h => h.Contents.OfType<FunctionResultContent>().Any(c => c.CallId == "call-1")),
-            "tool call and result to be promoted to history before final update is released",
+            () => chat.History.Any(h => h.Contents.OfType<FunctionCallContent>().Any(c => c.CallId == "call-1")),
+            "sealed tool call to be promoted before final update is released",
             cts.Token);
 
-        // The running item should hold only the blank assistant placeholder (the active tail).
-        Assert.Single(chat.RunningItems);
+        var running = Assert.Single(chat.RunningItems);
+        await WaitForConditionAsync(
+            running.Items,
+            () => running.Items.Any(h => h.Contents.OfType<FunctionCallContent>().Any(c => c.CallId == "call-1"))
+                && running.Items.Any(h => h.Contents.OfType<FunctionResultContent>().Any(c => c.CallId == "call-1")),
+            "call and mutable result to remain visible before final update is released",
+            cts.Token);
+        Assert.DoesNotContain(chat.History, h => h.Contents.OfType<FunctionResultContent>().Any());
+        Assert.Same(chat.History.Single(h => h.Contents.OfType<FunctionCallContent>().Any()), running.Items[0]);
 
         blockedFinal.MarkReady();
         blockedComplete.MarkReady();
         await WaitForConditionAsync(chat.RunningItems, () => chat.RunningItems.Count == 0, "run to complete", cts.Token);
+        Assert.Equal("found 3 widgets", Assert.Single(chat.History.SelectMany(h => h.Contents)
+            .OfType<FunctionResultContent>()).Result);
     }
 
     [Fact]
@@ -2295,13 +2338,18 @@ public sealed class AgentChatTests
     {
         // #1430: while an OAuth MCP server resolves its credentials during background connection, a
         // "gathering credentials" running item is surfaced so the otherwise-ready session shows the
-        // in-flight authentication. The credential resolver signals and then throws so the assertion
+        // in-flight authentication. The credential catalog signals and then throws so the assertion
         // is deterministic and no network connection is attempted.
-        const string clientIdPlaceholder = "${SECRET:OAuthClientId}";
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var resolver = new SignalingThenThrowingSecretResolver(clientIdPlaceholder, reached);
+        var catalog = new Mock<IMcpOAuthCredentialRequestCatalog>();
+        catalog.Setup(value => value.CreateRequest(
+                It.IsAny<McpTool>(), It.IsAny<AccessRequestor>(),
+                It.IsAny<CredentialUseDescriptor>(), It.IsAny<AccessPresentationScope>()))
+            .Callback(() => reached.TrySetResult())
+            .Throws(new InvalidOperationException("credential configuration failed (test)."));
 
         var seenRunningTexts = new List<string>();
+        var gatheringCredentialsObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Capture(AgentChat chat)
             => ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged +=
                 (_, e) =>
@@ -2315,7 +2363,12 @@ public sealed class AgentChatTests
                     {
                         lock (seenRunningTexts)
                         {
-                            seenRunningTexts.Add(FirstDiagnosticText(item));
+                            var text = FirstDiagnosticText(item);
+                            seenRunningTexts.Add(text);
+                            if (text.Contains("Gathering credentials for oauth-server", StringComparison.Ordinal))
+                            {
+                                gatheringCredentialsObserved.TrySetResult();
+                            }
                         }
                     }
                 };
@@ -2329,7 +2382,7 @@ public sealed class AgentChatTests
                 Connection = new OAuthConnection
                 {
                     Endpoint = "https://example.test/mcp",
-                    ClientId = clientIdPlaceholder,
+                    ClientId = "public-test-client",
                 },
             },
         ];
@@ -2339,15 +2392,22 @@ public sealed class AgentChatTests
             ConfiguredStore = new InMemoryAgentPersistenceStore(),
             ClientOverride = CreateEchoClient(),
             DisplayNameOverride = "test-chat",
-            AgentServices = new AgentServices { SecretPlaceholderResolver = resolver },
+            AgentServices = new AgentServices
+            {
+                AccessBroker = Mock.Of<IAccessBroker>(),
+                McpOAuthCredentials = catalog.Object,
+            },
         };
 
         await using var chat = await AgentChat.CreateAsync(request, Capture);
 
         // The background init reached credential resolution, and Initialization completes (the OAuth
         // failure is caught per-server).
-        await reached.Task;
         await chat.Initialization;
+        Assert.True(reached.Task.IsCompletedSuccessfully);
+
+        // Initialization does not await the foreground collection notification.
+        await gatheringCredentialsObserved.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         List<string> Snapshot()
         {
@@ -2357,45 +2417,8 @@ public sealed class AgentChatTests
             }
         }
 
-        await WaitForConditionAsync(
-            chat.RunningItems,
-            () => Snapshot().Any(text => text.Contains("Gathering credentials for oauth-server", StringComparison.Ordinal)),
-            "a 'gathering credentials' running item to be surfaced during OAuth connection");
-    }
-
-    // Resolves the given placeholder to a retriever that signals it was reached and then throws, so a
-    // test can deterministically observe that credential resolution began (and the "gathering
-    // credentials" status was reported) without attempting any real network connection (issue #1430).
-    private sealed class SignalingThenThrowingSecretResolver : ISecretPlaceholderResolver
-    {
-        private readonly string placeholder;
-        private readonly TaskCompletionSource reached;
-
-        public SignalingThenThrowingSecretResolver(string placeholder, TaskCompletionSource reached)
-        {
-            this.placeholder = placeholder;
-            this.reached = reached;
-        }
-
-        public bool TryResolve(string candidate, [NotNullWhen(true)] out SecretRetriever? retriever)
-        {
-            if (!string.Equals(candidate, this.placeholder, StringComparison.Ordinal))
-            {
-                retriever = null;
-                return false;
-            }
-
-            retriever = new SecretRetriever
-            {
-                SecretName = "OAuthClientId",
-                Secret = _ =>
-                {
-                    this.reached.TrySetResult();
-                    throw new InvalidOperationException("credential resolution failed (test).");
-                },
-            };
-            return true;
-        }
+        Assert.Contains(Snapshot(),
+            text => text.Contains("Gathering credentials for oauth-server", StringComparison.Ordinal));
     }
 
     private static string GetText(IReadOnlyList<AIContent> contents)

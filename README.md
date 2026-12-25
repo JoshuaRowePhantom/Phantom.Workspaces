@@ -31,8 +31,13 @@ per-user managed-layout install.
 ### Build from source
 
 ```powershell
-dotnet publish Phantom.Workspaces/Phantom.Workspaces.csproj -c Release -r win-x64
+.\scripts\run-desktop.ps1 -Configuration Release
 ```
+
+The developer launcher publishes and validates the desktop payload before starting it.
+Use `-PrepareOnly` to prepare the same payload without opening the application.
+For contained Copilot sessions, launch the published executable, not the raw
+`dotnet build` or IDE output: those outputs do not stage the complete runtime.
 
 Install the public Rust 1.93 toolchain before building. The pinned `microsoft/mxc` source dependency
 builds `Microsoft.Mxc.Sdk`, `mxc_ffi.dll`, and `plm.exe` through the normal solution build. Published

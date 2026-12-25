@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
+using GitHub.Copilot;
 using Phantom.Workspaces.Agent.Gui.ViewModels;
 using Phantom.Workspaces.Agent.Gui.ViewModels.DocumentModels;
 using Phantom.Workspaces.Agent.Gui.ViewModels.Visualization;
@@ -16,18 +17,193 @@ using Phantom.Workspaces.Testing.Gui;
 
 namespace Phantom.Workspaces.Agent.Gui.Tests;
 
-public sealed class ChatOutputHtmlModelTests
+public sealed class ChatOutputHtmlModelTests(ITestOutputHelper output)
 {
+    [AvaloniaFact]
+    public async Task ChatOutput_WorkerFailure_NotifiesOutsideItsFailedQueueWithoutRepublishing()
+    {
+        var history = new ObservableCollection<AgentChatHistoryItem>
+        {
+            TextMessage(ChatRole.User, "already displayed"),
+        };
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel(history, [], () => false, sink);
+        await model.HistoryLoaded;
+        await model.DrainHistoryAsync();
+        Assert.False(model.FailureNotification.IsCompleted);
+        var original = new IOException("synthetic original publication failure");
+        sink.OnBeginBatch = () => throw original;
+        var accepted = TextMessage(ChatRole.User, "accepted synthetic input");
+        history.Add(accepted);
+        Assert.Same(original, await model.FailureNotification);
+        Assert.Same(original, await Assert.ThrowsAsync<IOException>(() => model.DrainHistoryAsync()));
+        Assert.Same(original, await Assert.ThrowsAsync<IOException>(() => model.HistoryProjectionSettled));
+        var batches = sink.BatchCount;
+        model.Refresh();
+        Assert.Equal(batches, sink.BatchCount);
+        Assert.Equal(2, history.Count);
+        Assert.Same(accepted, history[1]);
+        Assert.Equal(0, model.PendingRecords);
+        Assert.Equal(0, model.PendingSinkRecords);
+    }
+
+    [AvaloniaFact]
+    public async Task ChatOutput_NormalRetirement_SettlesFailureObserverWithoutReportingFailure()
+    {
+        using var model = new ChatOutputHtmlModel([], [], () => false, new RecordingSink());
+        await model.HistoryLoaded;
+        Assert.False(model.FailureNotification.IsCompleted);
+        model.Dispose();
+        Assert.Null(await model.FailureNotification);
+        await model.HistoryProjectionSettled;
+    }
+
     private sealed record Operation(string Kind, string Path, ChatOutputUpdateLocation Location, string Content);
+
+    private async Task FinishHistoryFixtureAsync(
+        ChatOutputHtmlModel model,
+        RecordingSink sink,
+        Exception? primary)
+    {
+        model.Dispose();
+        var afterDispose = sink.Operations.ToArray();
+        try
+        {
+            await model.HistoryProjectionSettled;
+            Assert.Equal(afterDispose, sink.Operations);
+            output.WriteLine("History fixture disposed and projection settled; sink unchanged.");
+        }
+        catch (Exception error) when (primary is not null)
+        {
+            output.WriteLine($"Secondary cleanup failure (primary preserved): {error}");
+        }
+    }
+
+    private static string ExpectedUserMessage(int index, string text)
+        => $"<div class=\"chat-message chat-user-message\" id=\"history-{index}\" data-sticky-base-level=\"0\" data-message-inspect-target=\"history-{index}-0\">" +
+            $"<div class=\"chat-header\" id=\"history-{index}-header\" data-sticky-level=\"0\"><span class=\"chat-sender\">user</span><span class=\"chat-meta\"></span></div>" +
+            $"<div class=\"chat-contents\" id=\"history-{index}-contents\"><div class=\"chat-content chat-text\" data-copy-target data-details-target=\"{{\r\n" +
+            "  &quot;$type&quot;: &quot;text&quot;,\r\n" +
+            $"  &quot;Text&quot;: &quot;{text}&quot;,\r\n" +
+            "  &quot;Annotations&quot;: null,\r\n" +
+            "  &quot;AdditionalProperties&quot;: null\r\n" +
+            $"}}\" data-inspect-target id=\"history-{index}-0\"><p>{text}</p></div></div></div>";
+
+    private static Operation ExpectedSuppressedHeader(int index)
+        => new("update", $"history-{index}-header", ChatOutputUpdateLocation.Replace,
+            $"<div class=\"chat-header chat-header-suppressed\" id=\"history-{index}-header\" hidden><span class=\"chat-sender\"></span><span class=\"chat-meta\"></span></div>");
+
+    private void AssertHistoryMessageStream(
+        RecordingSink sink,
+        bool hasBaseline,
+        params string[] texts)
+    {
+        var expected = new List<Operation>();
+        var scroll = new Operation("scroll", string.Empty, ChatOutputUpdateLocation.Replace, string.Empty);
+        if (hasBaseline)
+        {
+            expected.Add(new("update", "chat-history-container", ChatOutputUpdateLocation.Prepend, ExpectedUserMessage(0, "baseline")));
+            expected.Add(scroll);
+        }
+        for (var item = 0; item < texts.Length; item++)
+        {
+            var index = item + (hasBaseline ? 1 : 0);
+            expected.Add(scroll);
+            expected.Add(new("update",
+                index == 0 ? "chat-history-container" : $"history-{index - 1}",
+                index == 0 ? ChatOutputUpdateLocation.Append : ChatOutputUpdateLocation.After,
+                ExpectedUserMessage(index, texts[item])));
+            if (index > 0) expected.Add(ExpectedSuppressedHeader(index));
+        }
+
+        var content = sink.ContentOperations;
+        var messages = content.Where(operation => operation.Content.Contains("chat-message", StringComparison.Ordinal)).ToArray();
+        var headers = content.Where(operation => operation.Path.EndsWith("-header", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(texts.Length + (hasBaseline ? 1 : 0), messages.Length);
+        Assert.Equal(texts.Length - (hasBaseline ? 0 : 1), headers.Length);
+        if (hasBaseline)
+        {
+            Assert.Equal(new Operation("update", "chat-history-container", ChatOutputUpdateLocation.Prepend,
+                ExpectedUserMessage(0, "baseline")), messages[0]);
+            Assert.Single(content, operation => operation.Content.Contains(">baseline<", StringComparison.Ordinal));
+        }
+        var additions = messages.Skip(hasBaseline ? 1 : 0).ToArray();
+        Assert.Equal(texts.Length, additions.Length);
+        for (var item = 0; item < texts.Length; item++)
+        {
+            Assert.Single(content, operation => operation.Content.Contains($">{texts[item]}<", StringComparison.Ordinal));
+            Assert.Equal(ExpectedUserMessage(item + (hasBaseline ? 1 : 0), texts[item]), additions[item].Content);
+        }
+        Assert.Equal(expected.Where(operation => operation.Path.EndsWith("-header", StringComparison.Ordinal)), headers);
+        Assert.Equal(expected, sink.Operations);
+        output.WriteLine($"All message, per-item-once, order, path, location, full-payload and entire-stream oracles passed: baseline={hasBaseline}; additions={texts.Length}; headers={headers.Length}.");
+    }
+
+    private async Task AssertMessagesBufferedDuringInitialLoadAsync(params string[] texts)
+    {
+        // Empty initialization has no chunk seam. A separately asserted nonempty baseline
+        // holds the owner worker before initial publication, rather than relying on a yield.
+        var history = new ObservableCollection<AgentChatHistoryItem> { TextMessage(ChatRole.User, "baseline") };
+        var sink = new RecordingSink();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var model = new ChatOutputHtmlModel(
+            Guid.NewGuid().ToString("N"),
+            static () => true,
+            history,
+            new ObservableCollection<AgentChatRunningItem>(),
+            () => true,
+            sink,
+            beforeDispatchHistoryChunk: () =>
+            {
+                entered.TrySetResult();
+                // This existing seam runs on the owner worker, not the UI or model gate.
+                release.Wait();
+            });
+        Exception? primary = null;
+        try
+        {
+            var reached = await Task.WhenAny(entered.Task, model.HistoryLoaded);
+            if (!ReferenceEquals(reached, entered.Task)) await model.HistoryLoaded;
+            Assert.True(entered.Task.IsCompletedSuccessfully);
+            Assert.False(model.HistoryLoaded.IsCompleted);
+            foreach (var text in texts)
+            {
+                history.Add(TextMessage(ChatRole.User, text));
+                Assert.False(model.HistoryLoaded.IsCompleted);
+            }
+            Assert.Empty(sink.Operations);
+            output.WriteLine($"Initial chunk held; all {texts.Length} Adds completed while HistoryLoaded remained pending; no sink publication.");
+            release.Set();
+            await model.HistoryLoaded;
+            this.AssertHistoryMessageStream(sink, hasBaseline: true, texts);
+        }
+        catch (Exception error)
+        {
+            primary = error;
+            throw;
+        }
+        finally
+        {
+            release.Set();
+            await this.FinishHistoryFixtureAsync(model, sink, primary);
+        }
+    }
 
     private sealed class RecordingSink : IChatOutputHtmlSink, IAgentStatusSink
     {
         private bool batchActive;
 
         public List<Operation> Operations { get; } = [];
+        public List<ChatOutputActivityPatch> Activity { get; } = [];
+        public void PatchActivity(ChatOutputActivityPatch patch) => this.Activity.Add(patch);
 
         public List<Operation> ContentOperations
-            => this.Operations.Where(operation => operation.Kind is "update" or "remove").ToList();
+            => this.Operations.Where(operation => operation.Kind is "update" or "remove" or "patch").ToList();
+
+        public void PatchToolContent(ChatOutputToolContentPatch patch)
+            => this.Operations.Add(new Operation("patch", patch.Path, ChatOutputUpdateLocation.Replace,
+                System.Text.Json.JsonSerializer.Serialize(patch)));
 
         public int ScrollCount => this.Operations.Count(operation => operation.Kind == "scroll");
 
@@ -102,6 +278,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(TextMessage(ChatRole.Assistant, "second"));
+        await model.DrainHistoryAsync();
 
         var operation = Assert.Single(sink.ContentOperations);
         Assert.Equal(ChatOutputUpdateLocation.After, operation.Location);
@@ -127,6 +304,7 @@ public sealed class ChatOutputHtmlModelTests
             Role = ChatRole.Assistant,
             Contents = [new TextContent("stable"), new TextContent("appended")],
         };
+        await model.DrainHistoryAsync();
 
         var operation = Assert.Single(sink.ContentOperations);
         Assert.Equal(ChatOutputUpdateLocation.Append, operation.Location);
@@ -151,6 +329,7 @@ public sealed class ChatOutputHtmlModelTests
             Role = ChatRole.Assistant,
             Contents = [new TextContent("partial complete")],
         };
+        await model.DrainHistoryAsync();
 
         var operation = Assert.Single(sink.ContentOperations);
         Assert.Equal(ChatOutputUpdateLocation.Replace, operation.Location);
@@ -172,6 +351,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.RemoveAt(1);
+        await model.DrainHistoryAsync();
 
         var operation = Assert.Single(sink.ContentOperations);
         Assert.Equal("remove", operation.Kind);
@@ -201,6 +381,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
         reasoningVisible = true;
         model.Refresh();
+        await model.DrainHistoryAsync();
 
         Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("thinking"));
     }
@@ -278,7 +459,9 @@ public sealed class ChatOutputHtmlModelTests
 
         var realItem = new AgentChatRunningItem();
         realItem.Items.Add(TextMessage(ChatRole.Assistant, "recovered"));
+        await model.DrainHistoryAsync();
         running[0] = realItem;
+        await model.DrainHistoryAsync();
 
         Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains(">recovered<"));
 
@@ -286,6 +469,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Subsequent streaming into the now-activated item must also render.
         realItem.Items.Add(TextMessage(ChatRole.Assistant, "streamed"));
+        await model.DrainHistoryAsync();
 
         Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains(">streamed<"));
     }
@@ -353,6 +537,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Trigger a Replace event with the same reference — ChatMessageHtmlModel.Update must short-circuit.
         history[0] = item;
+        await model.DrainHistoryAsync();
 
         Assert.Empty(sink.ContentOperations);
     }
@@ -370,6 +555,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history[0] = TextMessage(ChatRole.Assistant, "updated");
+        await model.DrainHistoryAsync();
 
         Assert.NotEmpty(sink.ContentOperations);
     }
@@ -414,6 +600,7 @@ public sealed class ChatOutputHtmlModelTests
         // Replace the item in the running item's inner collection with the same reference.
         // ChatMessageHtmlModel.Update must short-circuit on ReferenceEquals.
         runningItem.Items[0] = item;
+        await model.DrainHistoryAsync();
 
         Assert.Empty(sink.ContentOperations);
     }
@@ -436,6 +623,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Replace the item with new content — HTML ops must be emitted.
         runningItem.Items[0] = TextMessage(ChatRole.Assistant, "partial complete");
+        await model.DrainHistoryAsync();
 
         Assert.NotEmpty(sink.ContentOperations);
     }
@@ -490,6 +678,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(ToolCallMessage("write_file", "c2"));
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
         Assert.True(contentOps.Count >= 2, "Expected Replace + Append + summary update");
@@ -529,6 +718,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(ToolCallMessage("list_files", "c3"));
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
 
@@ -577,6 +767,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(TextMessage(ChatRole.Assistant, "done"));
+        await model.DrainHistoryAsync();
 
         // Two ops: the insert After, plus the #1222 header-suppression Replace on the new element
         // (same role as the predecessor assistant tool-call group).
@@ -605,6 +796,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(TextMessage(ChatRole.Assistant, "finished"));
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
         var insertOp = contentOps.First(op => op.Content.Contains("finished"));
@@ -786,6 +978,7 @@ public sealed class ChatOutputHtmlModelTests
             Role = ChatRole.Tool,
             Contents = [new FunctionResultContent("call-2", "\"result data\"")],
         });
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
 
@@ -845,8 +1038,10 @@ public sealed class ChatOutputHtmlModelTests
             Role = ChatRole.Tool,
             Contents = [new FunctionResultContent("call-1", "\"result data\"")],
         });
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
+        Assert.Contains(contentOps, op => op.Content.Contains("result data", StringComparison.Ordinal));
 
         // No message-level chat-tool-group (ToolCallGroupHtmlModel) should be created.
         Assert.DoesNotContain(contentOps, op => op.Content.Contains("chat-tool-group-body"));
@@ -873,9 +1068,11 @@ public sealed class ChatOutputHtmlModelTests
 
         // Tool result for batch 1 (injected — no DOM element)
         history.Add(ToolResultMessage("c1"));
+        await model.DrainHistoryAsync();
 
         // batch 2 — should be grouped with batch 1 even though a result message sits between them
         history.Add(ToolCallMessage("write_file", "c2"));
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
 
@@ -919,6 +1116,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // batch 3 — must extend the existing group, not create a new one
         history.Add(ToolCallMessage("list_files", "c3"));
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
 
@@ -1202,16 +1400,19 @@ public sealed class ChatOutputHtmlModelTests
         model.NotifyInsertionFailed(contentBinding
             ? ChatOutputHtmlRenderer.ContentId(messageId, 0)
             : ChatOutputHtmlRenderer.ContentsContainerId(messageId));
+        await model.DrainHistoryAsync();
         Assert.Contains(sink.ContentOperations, operation => operation.Kind == "remove" && operation.Path == runId);
         Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("parent reply", StringComparison.Ordinal));
         sink.Clear();
         item.Items[0] = TextMessage(ChatRole.Assistant, "parent reply continued");
+        await model.DrainHistoryAsync();
         Assert.Contains(sink.ContentOperations, operation =>
             operation.Path == ChatOutputHtmlRenderer.ContentId(messageId, 0) &&
             operation.Content.Contains("continued", StringComparison.Ordinal));
         model.Dispose();
         sink.Clear();
         model.NotifyInsertionFailed(ChatOutputHtmlRenderer.ContentId(messageId, 0));
+        await model.DrainHistoryAsync();
         Assert.Empty(sink.ContentOperations);
     }
 
@@ -1263,6 +1464,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Seed: partial text + tool call already streamed.
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "thinking..."));
+        await model.DrainHistoryAsync();
         runningItem.Items.Add(new AgentChatHistoryItem
         {
             Role = ChatRole.Assistant,
@@ -1280,6 +1482,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Next streaming chunk after the tool result.
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "done"));
+        await model.DrainHistoryAsync();
 
         var ops = sink.ContentOperations;
         Assert.Contains(ops, op => op.Content.Contains(">done<"));
@@ -1304,6 +1507,7 @@ public sealed class ChatOutputHtmlModelTests
         // (the anchor used to insert it was stale — e.g. after a page reset/reload).
         var runningItemId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
         model.NotifyInsertionFailed(runningItemId);
+        await model.DrainHistoryAsync();
 
         // The model must re-insert the container via Append into the running region.
         var reInsertOps = sink.ContentOperations;
@@ -1317,6 +1521,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Subsequent streaming chunks must now land correctly.
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "recovered stream"));
+        await model.DrainHistoryAsync();
 
         var streamOps = sink.ContentOperations;
         Assert.Contains(streamOps, op => op.Content.Contains(">recovered stream<"));
@@ -1339,6 +1544,7 @@ public sealed class ChatOutputHtmlModelTests
         model.Dispose();
         sink.Clear();
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "after dispose"));
+        await model.DrainHistoryAsync();
 
         Assert.Empty(sink.Operations);
     }
@@ -1360,8 +1566,10 @@ public sealed class ChatOutputHtmlModelTests
         model.Dispose();
         model.Dispose();
         running.Remove(runningItem);
+        await model.DrainHistoryAsync();
         sink.Clear();
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "after double dispose"));
+        await model.DrainHistoryAsync();
 
         Assert.Empty(sink.Operations);
     }
@@ -1383,9 +1591,145 @@ public sealed class ChatOutputHtmlModelTests
         model.Dispose();
         sink.Clear();
         model.NotifyInsertionFailed(runningId);
+        await model.DrainHistoryAsync();
         model.Refresh();
 
         Assert.Empty(sink.Operations);
+    }
+
+    [AvaloniaTheory]
+    [InlineData("disposed")]
+    [InlineData("superseded")]
+    [InlineData("failed")]
+    public async Task ChatOutput_InactiveInsertionFailure_DoesNotAdmitOrAllocatePublication(string retirement)
+    {
+        var current = true;
+        var sink = new RecordingSink();
+        var primary = new IOException("original output failure");
+        if (retirement == "failed") sink.OnBeginBatch = () => throw primary;
+        using var model = new ChatOutputHtmlModel("inactive-callback", () => current, [],
+            new ObservableCollection<AgentChatRunningItem> { new() { Items = { TextMessage(ChatRole.Assistant, "initial") } } },
+            () => false, sink);
+        if (retirement == "failed")
+            Assert.Same(primary, await Assert.ThrowsAsync<IOException>(() => model.HistoryLoaded));
+        else await model.HistoryLoaded;
+        if (retirement == "disposed") model.Dispose();
+        if (retirement == "superseded") current = false;
+        var publication = model.SinkPublicationsSettled;
+        var path = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
+        sink.Clear();
+        model.NotifyInsertionFailed(path);
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        model.NotifyInsertionFailed(path);
+        Assert.Equal(allocated, GC.GetAllocatedBytesForCurrentThread());
+        Assert.Same(publication, model.SinkPublicationsSettled);
+        Assert.Equal(0, model.PendingSinkRecords);
+        Assert.Equal(0, model.PendingSinkBytes);
+        Assert.Empty(sink.Operations);
+        if (retirement == "failed")
+            Assert.Same(primary, await Assert.ThrowsAsync<IOException>(() => model.DrainHistoryAsync()));
+        else await model.DrainHistoryAsync();
+    }
+
+    [AvaloniaTheory]
+    [InlineData("wrapper")]
+    [InlineData("message")]
+    [InlineData("contents")]
+    [InlineData("content")]
+    public async Task ChatOutput_ActiveInsertionFailure_RepairsOnlyTheExactRunningOwner(string descendant)
+    {
+        var roots = new AgentChatRunningItemCollection();
+        var producer = new AgentRunningItems(roots);
+        var first = producer.Create([TextMessage(ChatRole.Assistant, "first owner"),
+            TextMessage(ChatRole.Assistant, "second message")]);
+        var foreign = producer.Create([TextMessage(ChatRole.Assistant, "independent owner")]);
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel([], roots, () => false, sink);
+        await model.HistoryLoaded;
+        var owners = model.RunningModels.ToArray();
+        var tokens = first.OwnedItems.CaptureTokens();
+        var root = owners[0].ElementId;
+        var message = owners[0].MessageSlots[0].Model.ElementId;
+        var failedPath = descendant switch
+        {
+            "wrapper" => root, "message" => message,
+            "contents" => ChatOutputHtmlRenderer.ContentsContainerId(message),
+            "content" => ChatOutputHtmlRenderer.ContentId(message, 0),
+            _ => throw new ArgumentOutOfRangeException(nameof(descendant)),
+        };
+        sink.Clear();
+        model.NotifyInsertionFailed(failedPath);
+        await model.DrainHistoryAsync();
+        Assert.Equal(owners, model.RunningModels);
+        Assert.Equal(tokens.Select(token => token.Message), first.OwnedItems.CaptureTokens().Select(token => token.Message));
+        Assert.Single(sink.ContentOperations, operation => operation.Kind == "remove" && operation.Path == root);
+        Assert.DoesNotContain(sink.ContentOperations, operation =>
+            operation.Path.StartsWith(owners[1].ElementId, StringComparison.Ordinal) &&
+            !(operation.Path == owners[1].ElementId && operation.Location == ChatOutputUpdateLocation.Before &&
+                operation.Content.Contains($"id=\"{root}\"", StringComparison.Ordinal)));
+        Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("first owner", StringComparison.Ordinal));
+        Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("second message", StringComparison.Ordinal));
+        sink.Clear();
+        producer.Update(first, [TextMessage(ChatRole.Assistant, "continued owner"), TextMessage(ChatRole.Assistant, "second message")]);
+        await model.DrainHistoryAsync();
+        Assert.Same(owners[1], model.RunningModels[1]);
+        Assert.Same(foreign, roots[1]);
+        Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("continued owner", StringComparison.Ordinal));
+        Assert.InRange(model.MaximumUiOperations, 1, ChatOutputHtmlModel.PublicationOperationLimit);
+        Assert.InRange(model.MaximumUiBytes, 1, ChatOutputHtmlModel.PublicationByteLimit);
+        Assert.Equal(0, model.PendingSinkRecords);
+        Assert.Equal(0, model.PendingSinkBytes);
+    }
+
+    [AvaloniaFact]
+    public async Task ChatOutput_InsertionRepairFailure_PreservesOriginalErrorAndRetiresReservation()
+    {
+        var item = new AgentChatRunningItem();
+        item.Items.Add(TextMessage(ChatRole.Assistant, "active failing owner"));
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel([], new ObservableCollection<AgentChatRunningItem> { item },
+            () => false, sink);
+        await model.HistoryLoaded;
+        var primary = new IOException("original native repair publication failure");
+        sink.OnBeginBatch = () => throw primary;
+        var path = model.RunningModels[0].ElementId;
+        model.NotifyInsertionFailed(path);
+        Assert.Same(primary, await Assert.ThrowsAsync<IOException>(() => model.SinkPublicationsSettled));
+        Assert.Same(primary, await Assert.ThrowsAsync<IOException>(() => model.DrainHistoryAsync()));
+        Assert.Equal(0, model.PendingSinkRecords);
+        Assert.Equal(0, model.PendingSinkBytes);
+        var failedPublication = model.SinkPublicationsSettled;
+        model.NotifyInsertionFailed(path);
+        Assert.Same(failedPublication, model.SinkPublicationsSettled);
+        Assert.Same(primary, await Assert.ThrowsAsync<IOException>(() => model.DrainHistoryAsync()));
+    }
+
+    [AvaloniaFact]
+    public async Task ChatOutput_DisposalDuringInsertionRepair_IgnoresReentrantCallbackAndBalancesBatch()
+    {
+        var item = new AgentChatRunningItem();
+        item.Items.Add(TextMessage(ChatRole.Assistant, "retiring owner"));
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel([], new ObservableCollection<AgentChatRunningItem> { item },
+            () => false, sink);
+        await model.HistoryLoaded;
+        var path = model.RunningModels[0].ElementId;
+        var batches = sink.BatchCount;
+        sink.Clear();
+        sink.OnBeginBatch = () =>
+        {
+            model.Dispose();
+            var publication = model.SinkPublicationsSettled;
+            model.NotifyInsertionFailed(path);
+            Assert.Same(publication, model.SinkPublicationsSettled);
+        };
+        model.NotifyInsertionFailed(path);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => model.SinkPublicationsSettled);
+        await model.HistoryProjectionSettled;
+        Assert.Equal(batches + 1, sink.BatchCount);
+        Assert.Empty(sink.ContentOperations);
+        Assert.Equal(0, model.PendingSinkRecords);
+        Assert.Equal(0, model.PendingSinkBytes);
     }
 
     [AvaloniaFact(Timeout = 15_000)]
@@ -1437,6 +1781,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         first.Items[0] = TextMessage(ChatRole.Assistant, "first complete");
+        await model.DrainHistoryAsync();
 
         var firstId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
         var secondId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 1);
@@ -1461,7 +1806,9 @@ public sealed class ChatOutputHtmlModelTests
 
         var finalItem = TextMessage(ChatRole.Assistant, "complete");
         history.Add(finalItem);
+        await model.DrainHistoryAsync();
         running.Remove(runningItem);
+        await model.DrainHistoryAsync();
 
         var runningId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
         Assert.Single(
@@ -1613,7 +1960,7 @@ public sealed class ChatOutputHtmlModelTests
         Assert.Equal(200, ChatOutputHtmlModel.HistoryChunkSize);
     }
 
-    private static ChatOutputHtmlModel.HistoryRenderPlan BuildPlan(
+    private static ChatOutputHtmlProjectionState.HistoryRenderPlan BuildPlan(
         IReadOnlyList<AgentChatHistoryItem> snapshot,
         RecordingSink sink)
         => ChatOutputHtmlModel.BuildHistoryRenderPlan(snapshot, sink, () => true);
@@ -1713,6 +2060,51 @@ public sealed class ChatOutputHtmlModelTests
         Assert.False(plan.Slots[1].HasDomElement);
     }
 
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 2)]
+    public void GenerateHistoryChunk_InvisibleTextAndReasoning_UsesRenderedToolBoundaries(
+        bool includeReasoning,
+        int expectedGroups)
+    {
+        var snapshot = new List<AgentChatHistoryItem>
+        {
+            new() { Role = ChatRole.Assistant, AssistantRunId = "run", Contents = [new TextContent(""), new FunctionCallContent("c1", "read_agent")] },
+            new() { Role = ChatRole.Assistant, AssistantRunId = "run", Contents = [new TextContent(" "), new FunctionCallContent("c2", "powershell")] },
+            new() { Role = ChatRole.Assistant, AssistantRunId = "run", Contents = [new TextReasoningContent("thinking"), new FunctionCallContent("c3", "view")] },
+        };
+        var plan = ChatOutputHtmlModel.BuildHistoryRenderPlan(snapshot, new RecordingSink(), () => includeReasoning);
+        var html = ChatOutputHtmlModel.GenerateHistoryChunk(plan, 0, snapshot.Count);
+
+        Assert.Equal(expectedGroups, System.Text.RegularExpressions.Regex.Matches(html, "chat-tool-group\"").Count);
+        Assert.Same(plan.Slots[0].Group, plan.Slots[1].Group);
+        Assert.Equal(!includeReasoning, ReferenceEquals(plan.Slots[0].Group, plan.Slots[2].Group));
+        Assert.Contains("read_agent", html);
+        Assert.Contains("powershell", html);
+        Assert.Contains("view", html);
+        Assert.Equal(includeReasoning, html.Contains("thinking", StringComparison.Ordinal));
+        Assert.Contains(includeReasoning ? "2 calls" : "3 calls", html);
+    }
+
+    [Theory]
+    [InlineData(null, 1)]
+    [InlineData("foreign", 2)]
+    public void GenerateHistoryChunk_IdentitylessSlot_RequiresMatchingRunContext(
+        string? placeholderRun,
+        int expectedGroups)
+    {
+        var snapshot = new List<AgentChatHistoryItem>
+        {
+            new() { Role = ChatRole.Assistant, AssistantRunId = "run", Contents = [new FunctionCallContent("c1", "read")] },
+            new() { Role = ChatRole.Assistant, AssistantRunId = placeholderRun, Contents = [] },
+            new() { Role = ChatRole.Assistant, AssistantRunId = "run", Contents = [new FunctionCallContent("c2", "view")] },
+        };
+        var plan = BuildPlan(snapshot, new RecordingSink());
+        var html = ChatOutputHtmlModel.GenerateHistoryChunk(plan, 0, snapshot.Count);
+
+        Assert.Equal(expectedGroups, System.Text.RegularExpressions.Regex.Matches(html, "chat-tool-group\"").Count);
+    }
+
     [Fact]
     public void BuildHistoryRenderPlan_NonDisplayedInterveningItem_ProducesNoDomElement()
     {
@@ -1744,7 +2136,9 @@ public sealed class ChatOutputHtmlModelTests
 
         // A non-displayed empty message, then a second tool call: the two calls must coalesce.
         history.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, Contents = [] });
+        await model.DrainHistoryAsync();
         history.Add(ToolCallMessage("tool_b", "c2"));
+        await model.DrainHistoryAsync();
 
         var summaryOp = sink.ContentOperations.FirstOrDefault(op => op.Path.Contains("summary"));
         Assert.NotNull(summaryOp);
@@ -1755,6 +2149,53 @@ public sealed class ChatOutputHtmlModelTests
             sink.ContentOperations,
             op => op.Location == ChatOutputUpdateLocation.Append
                 && op.Path == ChatOutputHtmlRenderer.HistoryContainerId);
+    }
+
+    [AvaloniaFact]
+    public async Task LiveTransformer_SameRunInvisibleTextAndIdentitylessSlot_CoalescesCallsAndPairsResults()
+    {
+        var history = new ObservableCollection<AgentChatHistoryItem>
+        {
+            new() { Role = ChatRole.Assistant, AssistantRunId = "run", Contents = [new TextContent(""), new FunctionCallContent("c1", "read_agent")] },
+        };
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => false, sink);
+        await model.HistoryLoaded;
+        sink.Clear();
+        history.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, Contents = [] });
+        await model.DrainHistoryAsync();
+        history.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, AssistantRunId = "run", Contents = [new TextContent(" "), new FunctionCallContent("c2", "powershell")] });
+        await model.DrainHistoryAsync();
+        history.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, AssistantRunId = "run", Contents = [new TextReasoningContent("invisible-reasoning-payload"), new FunctionCallContent("c3", "view")] });
+        await model.DrainHistoryAsync();
+        history.Add(new AgentChatHistoryItem { Role = ChatRole.Tool, AssistantRunId = "run", Contents = [new FunctionResultContent("c1", "first"), new FunctionResultContent("c2", "second"), new FunctionResultContent("c3", "third")] });
+        await model.DrainHistoryAsync();
+
+        Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("3 calls", StringComparison.Ordinal));
+        Assert.DoesNotContain(sink.ContentOperations, operation => operation.Content.Contains("invisible-reasoning-payload", StringComparison.Ordinal));
+        Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("first", StringComparison.Ordinal));
+        Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("second", StringComparison.Ordinal));
+        Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("third", StringComparison.Ordinal));
+    }
+
+    [AvaloniaFact]
+    public async Task Refresh_ReasoningBecomesVisible_ReestablishesToolBoundary()
+    {
+        var includeReasoning = false;
+        var history = new ObservableCollection<AgentChatHistoryItem>
+        {
+            new() { Role = ChatRole.Assistant, Contents = [new FunctionCallContent("c1", "read")] },
+            new() { Role = ChatRole.Assistant, Contents = [new TextReasoningContent("visible reasoning"), new FunctionCallContent("c2", "view")] },
+        };
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => includeReasoning, sink);
+        await model.HistoryLoaded;
+        sink.Clear();
+        includeReasoning = true;
+        model.Refresh();
+        await model.DrainHistoryAsync();
+        Assert.Contains(sink.ContentOperations, operation => operation.Content.Contains("visible reasoning", StringComparison.Ordinal));
+        Assert.DoesNotContain(sink.ContentOperations, operation => operation.Content.Contains("2 calls", StringComparison.Ordinal));
     }
 
     [AvaloniaFact(Timeout = 15_000)]
@@ -1770,6 +2211,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, Contents = [] });
+        await model.DrainHistoryAsync();
 
         // The empty message must not emit any content operation of its own.
         Assert.DoesNotContain(
@@ -2420,24 +2862,7 @@ public sealed class ChatOutputHtmlModelTests
     [AvaloniaFact(Timeout = 15_000)]
     public async Task ChatOutputHtmlModel_CollectionChangedWhileLoading_IsBuffered()
     {
-        // Start with empty history so there are no initial chunks.
-        var history = new ObservableCollection<AgentChatHistoryItem>();
-        var sink = new RecordingSink();
-
-        using var model = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => true, sink);
-
-        // Add an item while historyLoading is true (before HistoryLoaded completes).
-        // Since there are no initial items, Phase B has no chunks to process, but Phase C
-        // still dispatches asynchronously. The Add arrives before Phase C completes.
-        history.Add(TextMessage(ChatRole.User, "buffered-item"));
-
-        // At this point the item should NOT yet be rendered (transformer not yet constructed).
-        Assert.Empty(sink.ContentOperations);
-
-        // After Phase C completes, the live transformer handles it via ApplyInitialTransform.
-        await model.HistoryLoaded;
-
-        Assert.Contains(sink.ContentOperations, op => op.Content?.Contains("buffered-item") == true);
+        await this.AssertMessagesBufferedDuringInitialLoadAsync("buffered-item");
     }
 
     [AvaloniaFact(Timeout = 15_000)]
@@ -2453,6 +2878,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Add after loading is complete; transformer should process it immediately.
         history.Add(TextMessage(ChatRole.User, "live-item"));
+        await model.DrainHistoryAsync();
 
         Assert.Contains(sink.ContentOperations, op => op.Content?.Contains("live-item") == true);
     }
@@ -2460,24 +2886,45 @@ public sealed class ChatOutputHtmlModelTests
     [AvaloniaFact(Timeout = 15_000)]
     public async Task ChatOutputHtmlModel_NoBufferedEventsAreDroppedOrReplayedTwice()
     {
+        await this.AssertMessagesBufferedDuringInitialLoadAsync("item-0", "item-1", "item-2");
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutputHtmlModel_ThreeAddsBeforeInitialLoadPublication_RendersEachItemOnce()
+    {
+        await this.AssertMessagesBufferedDuringInitialLoadAsync("item-0", "item-1", "item-2");
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutputHtmlModel_ThreeAddsAfterEmptyInitialization_RendersEachItemOnce()
+    {
         var history = new ObservableCollection<AgentChatHistoryItem>();
         var sink = new RecordingSink();
-
-        using var model = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => true, sink);
-
-        history.Add(TextMessage(ChatRole.User, "item-0"));
-        history.Add(TextMessage(ChatRole.User, "item-1"));
-        history.Add(TextMessage(ChatRole.User, "item-2"));
-
-        Assert.Empty(sink.ContentOperations);
-
-        await model.HistoryLoaded;
-
-        var contentOps = sink.ContentOperations;
-        Assert.Equal(3, contentOps.Count(op => op.Content?.Contains("chat-message") == true));
-        Assert.Equal(1, contentOps.Count(op => op.Content?.Contains("item-0") == true));
-        Assert.Equal(1, contentOps.Count(op => op.Content?.Contains("item-1") == true));
-        Assert.Equal(1, contentOps.Count(op => op.Content?.Contains("item-2") == true));
+        var model = new ChatOutputHtmlModel(Guid.NewGuid().ToString("N"), static () => true,
+            history, new ObservableCollection<AgentChatRunningItem>(), () => true, sink);
+        Exception? primary = null;
+        try
+        {
+            await model.HistoryLoaded;
+            Assert.True(model.HistoryLoaded.IsCompletedSuccessfully);
+            Assert.Empty(sink.Operations);
+            output.WriteLine("Empty initialization completed before the three live Adds.");
+            history.Add(TextMessage(ChatRole.User, "item-0"));
+            history.Add(TextMessage(ChatRole.User, "item-1"));
+            history.Add(TextMessage(ChatRole.User, "item-2"));
+            await model.DrainHistoryAsync();
+            output.WriteLine("Explicit live DrainHistoryAsync returned.");
+            this.AssertHistoryMessageStream(sink, hasBaseline: false, "item-0", "item-1", "item-2");
+        }
+        catch (Exception error)
+        {
+            primary = error;
+            throw;
+        }
+        finally
+        {
+            await this.FinishHistoryFixtureAsync(model, sink, primary);
+        }
     }
 
     [AvaloniaFact(Timeout = 15_000)]
@@ -2677,6 +3124,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         running.Add(new AgentChatRunningItem());
+        await model.DrainHistoryAsync();
 
         var op = Assert.Single(sink.ContentOperations);
         Assert.Equal(ChatOutputHtmlRenderer.RunningContainerId, op.Path);
@@ -2700,6 +3148,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "streamed"));
+        await model.DrainHistoryAsync();
 
         var op = Assert.Single(sink.ContentOperations);
         Assert.Equal(
@@ -2724,6 +3173,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "streamed"));
+        await model.DrainHistoryAsync();
 
         var runId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
         var op = Assert.Single(sink.ContentOperations);
@@ -2747,6 +3197,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "second"));
+        await model.DrainHistoryAsync();
 
         var runId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
         // Two ops: the insert After, plus the #1222 header-suppression Replace on the new element.
@@ -2774,6 +3225,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         model.NotifyInsertionFailed(ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0));
+        await model.DrainHistoryAsync();
 
         Assert.Equal(2, sink.ContentOperations.Count);
         Assert.Equal("remove", sink.ContentOperations[0].Kind);
@@ -2802,7 +3254,9 @@ public sealed class ChatOutputHtmlModelTests
         // Replace the running item with a new source (fresh Items collection).
         var replacement = new AgentChatRunningItem();
         replacement.Items.Add(TextMessage(ChatRole.Assistant, "new stream"));
+        await model.DrainHistoryAsync();
         running[0] = replacement;
+        await model.DrainHistoryAsync();
 
         var runId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
         var contentsId = ChatOutputHtmlRenderer.RunningItemContentsId(runId);
@@ -2830,6 +3284,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         running.RemoveAt(0);
+        await model.DrainHistoryAsync();
 
         var removeOp = Assert.Single(sink.ContentOperations);
         Assert.Equal("remove", removeOp.Kind);
@@ -2838,6 +3293,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // The inner transformer is disposed: further additions to the removed item emit nothing.
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "after removal"));
+        await model.DrainHistoryAsync();
 
         Assert.Empty(sink.ContentOperations);
     }
@@ -2856,6 +3312,7 @@ public sealed class ChatOutputHtmlModelTests
 
         history.Add(ToolCallMessage("tool_a", "c1"));
         history.Add(ToolCallMessage("tool_b", "c2"));
+        await model.DrainHistoryAsync();
 
         var promoteOp = sink.ContentOperations.First(op =>
             op.Location == ChatOutputUpdateLocation.Replace && op.Content.Contains("chat-tool-group"));
@@ -2882,8 +3339,11 @@ public sealed class ChatOutputHtmlModelTests
         await model.HistoryLoaded;
 
         history.Add(ToolCallMessage("tool_c", "c3"));
+        await model.DrainHistoryAsync();
         history.Add(TextMessage(ChatRole.Assistant, "after group"));
+        await model.DrainHistoryAsync();
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "more streaming"));
+        await model.DrainHistoryAsync();
 
         Assert.DoesNotContain(sink.Operations, op =>
             op.Path.Contains("insert-after") || op.Content.Contains("insert-after"));
@@ -2904,6 +3364,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         runningItem.Items.Add(TextMessage(ChatRole.Assistant, "first running message"));
+        await model.DrainHistoryAsync();
 
         var op = Assert.Single(sink.ContentOperations);
         Assert.Equal(
@@ -2965,6 +3426,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(TextMessage(ChatRole.User, "sent while agent is running"));
+        await model.DrainHistoryAsync();
 
         var op = Assert.Single(sink.ContentOperations);
         Assert.Equal(ChatOutputUpdateLocation.After, op.Location);
@@ -3001,6 +3463,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Stream: the grouped member (index 1) grows from 1 call to 2 calls.
         history[1] = MultiToolCallMessage(("c2", "report_intent"), ("c3", "powershell"));
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
 
@@ -3029,6 +3492,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history[1] = MultiToolCallMessage(("c2", "report_intent"), ("c3", "workspaces_entity_get"));
+        await model.DrainHistoryAsync();
 
         var summaryOps = sink.ContentOperations
             .Where(op => op.Location == ChatOutputUpdateLocation.Replace && op.Path.Contains("summary"))
@@ -3063,6 +3527,7 @@ public sealed class ChatOutputHtmlModelTests
 
         sink.Clear();
         history[1] = MultiToolCallMessage(("c2", "tool_a"));
+        await model.DrainHistoryAsync();
 
         Assert.DoesNotContain(sink.ContentOperations, op => op.Content.Contains("chat-tool-group-wrapper"));
 
@@ -3206,6 +3671,7 @@ public sealed class ChatOutputHtmlModelTests
             () => true, liveSink);
         await live.HistoryLoaded;
         liveHistory.Add(item);
+        await live.DrainHistoryAsync();
         var reloadSink = new RecordingSink();
         using var reload = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem> { item },
             new ObservableCollection<AgentChatRunningItem>(), () => true, reloadSink);
@@ -3376,12 +3842,28 @@ public sealed class ChatOutputHtmlModelTests
     {
         var item = new AgentChatRunningItem();
         var sink = new RecordingSink();
+        var activity = new AgentExecutionActivitySource();
+        var starts = new[] { ("first", "read"), ("second", "write") }.Select((tool, index) => new ToolExecutionStartEvent
+        {
+            Id = Guid.NewGuid(), Timestamp = DateTimeOffset.Parse("2026-12-19T20:00:00Z").AddSeconds(index),
+            Data = new ToolExecutionStartData { ToolCallId = tool.Item1, ToolName = tool.Item2 },
+        }).ToArray();
         using var model = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(),
             new ObservableCollection<AgentChatRunningItem> { item }, () => true, sink);
         await model.HistoryLoaded;
-        item.Items.Add(MultiToolCallMessage(("first", "read"), ("second", "write")) with { AssistantRunId = "run" });
+        model.AttachExecutionActivity(activity);
+        item.Items.Add(new() { Role = ChatRole.Assistant,
+            Contents = starts.Select(CopilotToolEventMapper.MapToolStart).Cast<AIContent>().ToArray(), AssistantRunId = "run" });
+        foreach (var start in starts) activity.Observe(start);
+        await model.DrainHistoryAsync();
         var html = string.Concat(sink.ContentOperations.Select(op => op.Content));
-        Assert.Contains("Running: read, write", html);
+        Assert.Equal(starts.Select(start => start.Id.ToString("N")), activity.CaptureSnapshot().Invocations.Select(value => value.Key));
+        Assert.Equal(2, sink.Activity.Count(value => !value.Reset));
+        Assert.All(sink.Activity.Where(value => !value.Reset).SelectMany(value => value.Invocations),
+            value => Assert.Equal("Working", value.State));
+        Assert.Contains("read", html);
+        Assert.Contains("write", html);
+        Assert.DoesNotContain("Running:", html);
         Assert.Contains("aria-live=\"polite\"", html);
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(html, "class=\"chat-content chat-tool-group\"").Cast<object>());
     }
@@ -3391,20 +3873,41 @@ public sealed class ChatOutputHtmlModelTests
     {
         var item = new AgentChatRunningItem();
         var sink = new RecordingSink();
+        var activity = new AgentExecutionActivitySource();
+        var time = DateTimeOffset.Parse("2026-12-19T20:00:00Z");
+        var starts = new[] { ("first", "read"), ("second", "write") }.Select((tool, index) => new ToolExecutionStartEvent
+        {
+            Id = Guid.NewGuid(), Timestamp = time.AddSeconds(index),
+            Data = new ToolExecutionStartData { ToolCallId = tool.Item1, ToolName = tool.Item2 },
+        }).ToArray();
         using var model = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(),
             new ObservableCollection<AgentChatRunningItem> { item }, () => true, sink);
         await model.HistoryLoaded;
-        item.Items.Add(MultiToolCallMessage(("first", "read"), ("second", "write")) with { AssistantRunId = "run" });
+        model.AttachExecutionActivity(activity);
+        item.Items.Add(new() { Role = ChatRole.Assistant,
+            Contents = starts.Select(CopilotToolEventMapper.MapToolStart).Cast<AIContent>().ToArray(), AssistantRunId = "run" });
+        foreach (var start in starts) activity.Observe(start);
+        await model.DrainHistoryAsync();
         sink.Clear();
+        sink.Activity.Clear();
         item.Items.Add(new AgentChatHistoryItem
         {
             Role = ChatRole.Tool,
             AssistantRunId = "run",
             Contents = [new FunctionResultContent("first", "done")],
         });
-        Assert.Contains(sink.ContentOperations, op => op.Path.EndsWith("-summary", StringComparison.Ordinal) &&
-            op.Content.Contains("Running: write", StringComparison.Ordinal) &&
-            !op.Content.Contains("Running: read", StringComparison.Ordinal));
+        activity.Observe(new ToolExecutionCompleteEvent
+        {
+            Id = Guid.NewGuid(), Timestamp = time.AddSeconds(2),
+            Data = new ToolExecutionCompleteData { ToolCallId = "first", Success = true },
+        });
+        await model.DrainHistoryAsync();
+        Assert.Equal(starts[1].Id.ToString("N"), Assert.Single(activity.CaptureSnapshot().Invocations).Key);
+        var settled = Assert.Single(Assert.Single(sink.Activity).Invocations);
+        Assert.Equal(starts[0].Id.ToString("N"), settled.Key);
+        Assert.Equal("Idle", settled.State);
+        Assert.Contains(sink.ContentOperations, op => op.Content.Contains("done", StringComparison.Ordinal));
+        Assert.DoesNotContain(sink.ContentOperations, op => op.Content.Contains("Running:", StringComparison.Ordinal));
         Assert.DoesNotContain(sink.ContentOperations, op => op.Content.Contains("class=\"chat-content chat-tool-group\"", StringComparison.Ordinal));
     }
 
@@ -3451,6 +3954,7 @@ public sealed class ChatOutputHtmlModelTests
         // Replace the second grouped member with a functionally-equivalent single-call message
         // (still tool-call-only, still one FunctionCallContent).
         history[1] = ToolCallMessage("write_file", "c2");
+        await model.DrainHistoryAsync();
 
         // No wrapper anywhere in the fast-path ops.
         Assert.DoesNotContain(sink.ContentOperations, op => op.Content.Contains("chat-tool-group-wrapper"));
@@ -3478,15 +3982,18 @@ public sealed class ChatOutputHtmlModelTests
 
         // Chunk 2: grow member[1] with a 2nd call.
         history[1] = MultiToolCallMessage(("c2", "second_call"), ("c3", "third_call"));
+        await model.DrainHistoryAsync();
 
         // Chunk 3: grow member[1] with a 3rd call.
         history[1] = MultiToolCallMessage(("c2", "second_call"), ("c3", "third_call"), ("c4", "fourth_call"));
+        await model.DrainHistoryAsync();
 
         // Chunk 4: replace one of them with new arguments to trigger another equal-category update.
         history[1] = MultiToolCallMessage(
             ("c2", "second_call"),
             ("c3", "third_call_renamed"),
             ("c4", "fourth_call"));
+        await model.DrainHistoryAsync();
 
         // Assert: never a wrapper inside a body across all ops.
         Assert.DoesNotContain(sink.ContentOperations, op => op.Content.Contains("chat-tool-group-wrapper"));
@@ -3547,9 +4054,11 @@ public sealed class ChatOutputHtmlModelTests
         await model.HistoryLoaded;
 
         running.Remove(runningItem);
+        await model.DrainHistoryAsync();
         sink.Clear();
 
         history.Add(TextMessage(ChatRole.User, "sent after completion"));
+        await model.DrainHistoryAsync();
 
         var op = Assert.Single(sink.ContentOperations);
         Assert.Equal(ChatOutputUpdateLocation.After, op.Location);
@@ -3572,6 +4081,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(TextMessage(ChatRole.User, "latest question"));
+        await model.DrainHistoryAsync();
 
         // Two ops: the insert After, plus the #1222 header-suppression Replace on the new element
         // (same user role as the predecessor history-2).
@@ -3768,6 +4278,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         model.NotifyInsertionFailed(ChatOutputHtmlRenderer.MessageId(2));
+        await model.DrainHistoryAsync();
 
         // The tail from the failed slot onward is removed and re-emitted; the first re-inserted
         // slot anchors on the last still-attached element before the repair range.
@@ -3794,6 +4305,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         model.NotifyInsertionFailed(ChatOutputHtmlRenderer.MessageId(0));
+        await model.DrainHistoryAsync();
 
         var op = Assert.Single(sink.ContentOperations, op => op.Content.Contains("only item"));
         Assert.Equal(ChatOutputUpdateLocation.Append, op.Location);
@@ -3815,6 +4327,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         model.NotifyInsertionFailed(ChatOutputHtmlRenderer.ToolGroupId(1));
+        await model.DrainHistoryAsync();
 
         // The whole group is rebuilt: removed once, first member re-inserted standalone after the
         // intro message, then promoted back into a group when the second member is re-inserted.
@@ -3840,7 +4353,9 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         model.NotifyInsertionFailed("history-99");
+        await model.DrainHistoryAsync();
         model.NotifyInsertionFailed("no-such-element");
+        await model.DrainHistoryAsync();
 
         Assert.Empty(sink.Operations);
     }
@@ -3860,11 +4375,13 @@ public sealed class ChatOutputHtmlModelTests
 
         // The live tail Add targets history-1; the host then reports that anchor missing.
         history.Add(TextMessage(ChatRole.User, "new tail item"));
+        await model.DrainHistoryAsync();
         var addOp = Assert.Single(sink.ContentOperations);
         Assert.Equal(ChatOutputHtmlRenderer.MessageId(1), addOp.Path);
         sink.Clear();
 
         model.NotifyInsertionFailed(ChatOutputHtmlRenderer.MessageId(1));
+        await model.DrainHistoryAsync();
 
         // Recovery re-emits both the missing anchor slot and the dropped payload.
         var anchorOp = Assert.Single(sink.ContentOperations, op => op.Content.Contains("item one"));
@@ -4003,6 +4520,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Append a second tool call to trigger the streaming summary-replace path.
         history.Add(ToolCallMessage("write_file", "c2"));
+        await model.DrainHistoryAsync();
 
         var summaryOp = sink.ContentOperations.FirstOrDefault(op =>
             op.Location == ChatOutputUpdateLocation.Replace && op.Path.Contains("summary"));
@@ -4164,6 +4682,7 @@ public sealed class ChatOutputHtmlModelTests
 
         history.Add(ToolCallMessage("tool_b", "c2"));
         history.Add(ToolCallMessage("tool_c", "c3"));
+        await model.DrainHistoryAsync();
 
         // The Replace op creates the group with a single chat-message frame.
         var replaceOp = sink.ContentOperations.First(op =>
@@ -4190,6 +4709,7 @@ public sealed class ChatOutputHtmlModelTests
 
         // Remove one member, leaving a single survivor that must ungroup to standalone.
         history.RemoveAt(1);
+        await model.DrainHistoryAsync();
 
         // The surviving member is re-emitted as a standalone chat-message with its own header.
         var replaceOp = sink.ContentOperations.First(op =>
@@ -4308,6 +4828,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(TextMessage(ChatRole.Assistant, "second"));
+        await model.DrainHistoryAsync();
 
         // The reconciliation pass fires a Replace op on the new element's -header placeholder.
         var suppression = sink.ContentOperations
@@ -4330,6 +4851,7 @@ public sealed class ChatOutputHtmlModelTests
         sink.Clear();
 
         history.Add(TextMessage(ChatRole.User, "second"));
+        await model.DrainHistoryAsync();
 
         Assert.DoesNotContain(sink.ContentOperations, op =>
             op.Location == ChatOutputUpdateLocation.Replace && op.Content.Contains("chat-header-suppressed"));
@@ -4433,6 +4955,7 @@ public sealed class ChatOutputHtmlModelTests
                 new FunctionResultContent("c3", "RES-GAMMA"),
             ],
         });
+        await model.DrainHistoryAsync();
 
         var contentOps = sink.ContentOperations;
         var perCall = new (string CallResult, string OtherA, string OtherB)[]

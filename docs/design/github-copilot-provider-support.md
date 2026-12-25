@@ -562,6 +562,13 @@ is resumed:
   calls `SetResumeSessionId`; it subscribes to `SessionEstablished` to keep the persisted id
   current.
 
+Mongo persistence explicitly maps session `NextSequence` and message `MessageId` /
+`AssistantRunId` fields. Reads retain the complete serialized message payload and sort by
+recorded `Sequence`. Appends atomically reserve a contiguous batch above both the highest
+recorded sequence and any existing reservation; missing counters start after recorded
+messages. Independent store instances share this allocator, while metadata-only updates
+leave it intact. Unused reserved ranges are not reclaimed, and existing history is not rewritten.
+
 ## BYOK testing
 
 `CopilotSdkChatClient` accepts optional `CopilotByokOptions` (and `cliPath`). When provided, the

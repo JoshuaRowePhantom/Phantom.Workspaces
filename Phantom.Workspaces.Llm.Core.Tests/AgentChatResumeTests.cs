@@ -8,6 +8,108 @@ namespace Phantom.Workspaces.Llm.Tests;
 
 public sealed class AgentChatResumeTests
 {
+    [Fact]
+    public async Task AgentChat_RealTurnCommitsWhileAnOlderDisplayPageIsHeldAtTheFencedSource()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var backing = new InMemoryAgentPersistenceStore();
+        await backing.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "fenced" },
+            NewMessages = Enumerable.Range(0, 4504).Select(index =>
+                new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.User, $"ordinary-{index}")).ToArray(),
+        });
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var controlled = new Core.Tests.AgentDisplayHistoryPublisherTests.ControlledStore(backing)
+        {
+            BeforePage = async number =>
+            {
+                if (number == 2)
+                {
+                    entered.TrySetResult();
+                    await allowed.Task;
+                }
+            },
+        };
+        var client = new DeterministicTestChatClient();
+        var stream = client.EnqueueStreamingResponse();
+        stream.EnqueueUpdate(new Microsoft.Extensions.AI.ChatResponseUpdate(
+            Microsoft.Extensions.AI.ChatRole.Assistant, "live answer")
+        {
+            FinishReason = Microsoft.Extensions.AI.ChatFinishReason.Stop,
+        });
+        stream.Complete();
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = EchoAgentDefinition,
+            AgentSessionId = "fenced",
+            ConfiguredStore = controlled,
+            ClientOverride = client,
+        });
+        var tail = new List<AgentDisplayHistoryMessage>();
+        var source = Assert.IsAssignableFrom<IAgentDisplayHistorySource>(
+            chat.GetService(typeof(IAgentDisplayHistorySource)));
+        await using var subscription = await source.SubscribeAsync((commit, _) =>
+        {
+            tail.AddRange(commit.Messages);
+            return Task.CompletedTask;
+        }, cancellation.Token);
+        var recent = await subscription.Store.ReadDisplayHistoryAsync(
+            new() { Snapshot = subscription.Snapshot }, cancellation.Token);
+        Assert.Equal("ordinary-4503", recent.Messages[^1].Message.Text);
+        var older = subscription.Store.ReadDisplayHistoryAsync(
+            new() { Snapshot = subscription.Snapshot, Before = recent.Continuation }, cancellation.Token).AsTask();
+        await entered.Task;
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        chat.TurnCompleted += (_, _) => completed.TrySetResult();
+        try
+        {
+            chat.EnqueueUserMessage("live request");
+            await completed.Task;
+            Assert.False(older.IsCompleted);
+            Assert.Equal(4504, subscription.Snapshot.Count);
+            Assert.Equal(new[] { "live request", "live answer" }, tail.Select(row => row.Message.Text));
+            Assert.Equal(4506, chat.History.Count);
+            Assert.Equal(4506, (await backing.ReadMessagesAsync(
+                new() { AgentSessionId = "fenced" }, cancellation.Token)).Length);
+        }
+        finally { allowed.TrySetResult(); }
+        var olderPage = await older;
+        Assert.Equal("ordinary-4303", olderPage.Messages[^1].Message.Text);
+        Assert.DoesNotContain(olderPage.Messages, historical =>
+            tail.Any(live => live.Position == historical.Position));
+    }
+
+    [Fact]
+    public async Task AgentChat_DisplaySourceCanBeAcquiredFromTheRealConstructionHook()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var backing = new InMemoryAgentPersistenceStore();
+        await backing.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "display-real-construction" },
+            NewMessages = [new(Microsoft.Extensions.AI.ChatRole.User, "original ordinary history")],
+        });
+        Task<IAgentDisplayHistorySubscription>? acquiring = null;
+        await using var chat = await CreateRestoredParentAsync(backing, "display-real-construction",
+            onConstructed: constructing =>
+            {
+                var source = Assert.IsAssignableFrom<IAgentDisplayHistorySource>(
+                    constructing.GetService(typeof(IAgentDisplayHistorySource)));
+                acquiring = source.SubscribeAsync((_, _) => Task.CompletedTask,
+                    cancellation.Token).AsTask();
+            });
+        await using var subscription = await acquiring!;
+        Assert.Equal("display-real-construction", subscription.Snapshot.AgentSessionId);
+        Assert.Equal(1, subscription.Snapshot.Count);
+        var page = await subscription.Store.ReadDisplayHistoryAsync(
+            new() { Snapshot = subscription.Snapshot }, cancellation.Token);
+        Assert.Equal("original ordinary history", Assert.Single(page.Messages).Message.Text);
+        Assert.Equal("original ordinary history",
+            Assert.IsType<Microsoft.Extensions.AI.TextContent>(Assert.Single(chat.History).Contents[0]).Text);
+    }
+
     private const string EchoAgentDefinitionJson =
         """
         {
@@ -621,7 +723,7 @@ public sealed class AgentChatResumeTests
     }
 
     [Fact]
-    public async Task AgentChat_Create_SynchronousInitializationCompletesSharedTask()
+    public async Task AgentChat_Create_EmptyHistoryCompletesSharedTaskSynchronouslyOnInlineScheduler()
     {
         AgentChat? observed = null;
         var creation = CreateRestoredParentAsync(
@@ -633,6 +735,680 @@ public sealed class AgentChatResumeTests
         Assert.True(creation.IsCompletedSuccessfully);
         await using var chat = await creation;
         Assert.Same(creation, Assert.IsType<AgentChat>(observed).RestoreCompleted);
+    }
+
+    [Fact]
+    public async Task AgentChat_Create_CancelledPersistedHistoryDoesNotPublishAndCleansUp()
+    {
+        const string sessionId = "parent-cancelled-persisted-history";
+        var store = new InMemoryAgentPersistenceStore();
+        await store.StoreAsync(new StoreRequestAgent
+        {
+            Agent = new PersistedAgent { AgentSessionId = sessionId },
+            NewMessages = [new Microsoft.Extensions.AI.ChatMessage(
+                Microsoft.Extensions.AI.ChatRole.User, "retained in persistence")],
+        });
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var resource = new TrackingAsyncDisposable();
+        AgentChat? observed = null;
+
+        var creation = CreateRestoredParentAsync(
+            store,
+            sessionId,
+            onConstructed: chat => observed = chat,
+            cancellationToken: cancellation.Token,
+            ownedResources: [resource]);
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.Same(creation, initializingChat.RestoreCompleted);
+        Assert.Empty(initializingChat.History);
+        Assert.True(initializingChat.HistoryPopulated.IsCanceled);
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.Single(await store.ReadMessagesAsync(new ReadMessagesRequest { AgentSessionId = sessionId }));
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AgentChat_Create_FullRestoreCapacity_CancellationSettlesWithoutReleasingObservers(
+        bool disposeChat,
+        bool unregisterBlockedObserver)
+    {
+        const string sessionId = "parent-full-restore-capacity";
+        var store = await StoreRestoreHistoryAsync(sessionId);
+        using var cancellation = new CancellationTokenSource();
+        var resource = new TrackingAsyncDisposable();
+        var capacityReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var batches = new List<AgentChatHistoryItem[]>();
+        AgentChat? observed = null;
+        IDisposable? blockedObserver = null;
+        IDisposable? survivingObserver = null;
+        var survivingCalls = 0;
+        var creation = CreateRestoredParentAsync(
+            store,
+            sessionId,
+            cancellationToken: cancellation.Token,
+            ownedResources: [resource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                ((System.Collections.Specialized.INotifyCollectionChanged)chat.History).CollectionChanged +=
+                    (_, change) =>
+                    {
+                        if (change.NewItems is { Count: > 1 })
+                            batches.Add(change.NewItems.Cast<AgentChatHistoryItem>().ToArray());
+                    };
+                blockedObserver = chat.History.RegisterProjectionCapacity(() =>
+                {
+                    if (chat.History.Count == 0)
+                        return Task.CompletedTask;
+                    capacityReached.TrySetResult();
+                    return acceptedWork.Task;
+                });
+                survivingObserver = chat.History.RegisterProjectionCapacity(() =>
+                {
+                    Interlocked.Increment(ref survivingCalls);
+                    return Task.CompletedTask;
+                });
+            });
+
+        await capacityReached.Task;
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        Assert.False(creation.IsCompleted);
+        Assert.False(initializingChat.HistoryPopulated.IsCompleted);
+        Assert.Equal(4096, Assert.Single(batches).Length);
+        if (unregisterBlockedObserver)
+            blockedObserver!.Dispose();
+
+        var disposal = disposeChat ? initializingChat.DisposeAsync().AsTask() : null;
+        if (!disposeChat)
+            cancellation.Cancel();
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        if (disposal is not null)
+            await disposal;
+        var checkpoint = Assert.Single(initializingChat.InitializationCheckpoints, value => !value.Completed);
+        Assert.Equal("first-history-capacity", checkpoint.Stage);
+        Assert.Equal(4096, checkpoint.HistoryCount);
+        Assert.True(checkpoint.CancellationRequested);
+        Assert.Contains("InitializeAsync", checkpoint.FailureStack);
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+        var historyCancellation = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => initializingChat.HistoryPopulated);
+        Assert.Equal(exception.CancellationToken, historyCancellation.CancellationToken);
+        Assert.True(exception.CancellationToken.IsCancellationRequested);
+        if (disposeChat)
+            Assert.False(cancellation.IsCancellationRequested);
+        else
+            Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.False(acceptedWork.Task.IsCompleted);
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.Single(batches);
+        Assert.Equal(
+            Enumerable.Range(0, 4096).Select(index => $"persisted-{index}"),
+            initializingChat.History.Where(item => item.Role == Microsoft.Extensions.AI.ChatRole.User)
+                .Select(item => Assert.IsType<Microsoft.Extensions.AI.TextContent>(Assert.Single(item.Contents)).Text));
+        Assert.Equal(4097, (await store.ReadMessagesAsync(
+            new ReadMessagesRequest { AgentSessionId = sessionId })).Length);
+
+        // A later disposer must observe the same completed cleanup, even when creation won it.
+        await initializingChat.DisposeAsync();
+        Assert.Equal(1, resource.DisposeCount);
+        var callsBefore = survivingCalls;
+        var remainingCapacity = initializingChat.History.WaitForProjectionCapacityAsync();
+        Assert.True(survivingCalls > callsBefore);
+        Assert.Equal(unregisterBlockedObserver, remainingCapacity.IsCompletedSuccessfully);
+        Assert.False(acceptedWork.Task.IsCompleted);
+        acceptedWork.SetResult();
+        await remainingCapacity;
+        blockedObserver!.Dispose();
+        survivingObserver!.Dispose();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AgentChat_Create_FullCapacityBeforeRestore_CancelsWithoutPublishing(
+        bool disposeChat)
+    {
+        const string sessionId = "parent-capacity-before-restore";
+        var store = await StoreRestoreHistoryAsync(sessionId);
+        using var cancellation = new CancellationTokenSource();
+        var resource = new TrackingAsyncDisposable();
+        var capacityReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AgentChat? observed = null;
+        IDisposable? observer = null;
+        var creation = CreateRestoredParentAsync(
+            store,
+            sessionId,
+            cancellationToken: cancellation.Token,
+            ownedResources: [resource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                observer = chat.History.RegisterProjectionCapacity(() =>
+                {
+                    capacityReached.TrySetResult();
+                    return acceptedWork.Task;
+                });
+            });
+        await capacityReached.Task;
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        Assert.Empty(initializingChat.History);
+        var disposal = disposeChat ? initializingChat.DisposeAsync().AsTask() : null;
+        if (!disposeChat)
+            cancellation.Cancel();
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        if (disposal is not null)
+            await disposal;
+        if (!disposeChat)
+            Assert.Equal(cancellation.Token, exception.CancellationToken);
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+        Assert.True(initializingChat.HistoryPopulated.IsCanceled);
+        Assert.Empty(initializingChat.History);
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.False(acceptedWork.Task.IsCompleted);
+        await initializingChat.DisposeAsync();
+        observer!.Dispose();
+        acceptedWork.SetResult();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AgentChat_Create_RestoreFailure_DiagnosticWaitsForEachAdmissionAndPreservesErrors(
+        bool failDiagnostic)
+    {
+        const string sessionId = "parent-restore-diagnostic-capacity";
+        var store = await StoreRestoreHistoryAsync(sessionId);
+        var initiatingError = new ResumeTestException("restore projection failed");
+        var diagnosticError = new ResumeTestException("diagnostic publication failed");
+        var firstAdmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondAdmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failedRestore = false;
+        var diagnosticUpdated = false;
+        AgentChat? observed = null;
+        IDisposable? observer = null;
+        var creation = CreateRestoredParentAsync(store, sessionId, onConstructed: chat =>
+        {
+            observed = chat;
+            ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged +=
+                (_, change) =>
+                {
+                    if (change.NewItems is null) return;
+                    foreach (AgentChatRunningItem item in change.NewItems)
+                        item.Items.CollectionChanged += (_, _) =>
+                            diagnosticUpdated |= item.Items.Any(row =>
+                                row.Contents.Any(content => content is Microsoft.Extensions.AI.ErrorContent));
+                };
+            ((System.Collections.Specialized.INotifyCollectionChanged)chat.History).CollectionChanged +=
+                (_, change) =>
+                {
+                    if (failDiagnostic && change.NewItems is not null &&
+                        change.NewItems.Cast<AgentChatHistoryItem>().Any(row =>
+                            row.Contents.Any(content => content is Microsoft.Extensions.AI.ErrorContent)))
+                        throw diagnosticError;
+                };
+            observer = chat.History.RegisterProjectionCapacity(() =>
+            {
+                if (chat.History.Count == 0) return Task.CompletedTask;
+                if (!failedRestore)
+                {
+                    failedRestore = true;
+                    return Task.FromException(initiatingError);
+                }
+                if (!diagnosticUpdated)
+                {
+                    firstAdmission.TrySetResult();
+                    return firstRelease.Task;
+                }
+                secondAdmission.TrySetResult();
+                return secondRelease.Task;
+            });
+        });
+        await firstAdmission.Task;
+        Assert.False(diagnosticUpdated);
+        Assert.False(creation.IsCompleted);
+        firstRelease.SetResult();
+        await secondAdmission.Task;
+        Assert.True(diagnosticUpdated);
+        Assert.False(creation.IsCompleted);
+        Assert.DoesNotContain(Assert.IsType<AgentChat>(observed).History,
+            row => row.Contents.Any(content => content is Microsoft.Extensions.AI.ErrorContent));
+        secondRelease.SetResult();
+        if (failDiagnostic)
+        {
+            var error = await Assert.ThrowsAsync<AggregateException>(() => creation);
+            Assert.Equal(new Exception[] { initiatingError, diagnosticError }, error.InnerExceptions);
+        }
+        else
+            Assert.Same(initiatingError, await Assert.ThrowsAsync<ResumeTestException>(() => creation));
+        await AssertFailedConstructionTasksSettledAsync(observed!);
+        observer!.Dispose();
+        await observed!.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AgentChat_Create_FullRestoreCapacity_ReleasePreservesSuccessOrOriginalFailure(
+        bool failProjection)
+    {
+        const string sessionId = "parent-restore-capacity-release";
+        var store = await StoreRestoreHistoryAsync(sessionId);
+        var expected = new ResumeTestException("accepted projection failed");
+        var resource = new TrackingAsyncDisposable();
+        var capacityReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AgentChat? observed = null;
+        IDisposable? observer = null;
+        var creation = CreateRestoredParentAsync(
+            store,
+            sessionId,
+            ownedResources: [resource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                observer = chat.History.RegisterProjectionCapacity(() =>
+                {
+                    if (chat.History.Count == 0)
+                        return Task.CompletedTask;
+                    capacityReached.TrySetResult();
+                    return acceptedWork.Task;
+                });
+            });
+        await capacityReached.Task;
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        Assert.Equal(4096, initializingChat.History.Count);
+        Assert.False(creation.IsCompleted);
+        Assert.False(initializingChat.HistoryPopulated.IsCompleted);
+        if (failProjection)
+        {
+            acceptedWork.SetException(expected);
+            Assert.Same(expected, await Assert.ThrowsAsync<ResumeTestException>(() => creation));
+            await AssertFailedConstructionTasksSettledAsync(initializingChat);
+            Assert.True(initializingChat.HistoryPopulated.IsCanceled);
+            Assert.Equal(4096, initializingChat.History.Count(
+                item => item.Role == Microsoft.Extensions.AI.ChatRole.User));
+            Assert.Equal(1, resource.DisposeCount);
+        }
+        else
+        {
+            acceptedWork.SetResult();
+            Assert.Same(initializingChat, await creation);
+            await initializingChat.HistoryPopulated;
+            Assert.Equal(
+                Enumerable.Range(0, 4097).Select(index => $"persisted-{index}"),
+                initializingChat.History.Select(item =>
+                    Assert.IsType<Microsoft.Extensions.AI.TextContent>(Assert.Single(item.Contents)).Text));
+            Assert.Equal(0, resource.DisposeCount);
+        }
+        observer!.Dispose();
+        await initializingChat.DisposeAsync();
+        Assert.Equal(1, resource.DisposeCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AgentChat_Create_CapacityCancellation_CreationOwnedCleanupSettlesConcurrentDisposer(
+        bool failCleanup)
+    {
+        const string sessionId = "parent-capacity-cleanup-owner";
+        var store = await StoreRestoreHistoryAsync(sessionId);
+        using var cancellation = new CancellationTokenSource();
+        var expected = new ResumeTestException("owned resource cleanup failed");
+        var resource = new ControlledAsyncDisposable(failCleanup ? expected : null);
+        var capacityReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AgentChat? observed = null;
+        IDisposable? observer = null;
+        var creation = CreateRestoredParentAsync(
+            store,
+            sessionId,
+            cancellationToken: cancellation.Token,
+            ownedResources: [resource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                observer = chat.History.RegisterProjectionCapacity(() =>
+                {
+                    if (chat.History.Count == 0)
+                        return Task.CompletedTask;
+                    capacityReached.TrySetResult();
+                    return acceptedWork.Task;
+                });
+            });
+        await capacityReached.Task;
+        cancellation.Cancel();
+        await resource.DisposalStarted;
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        var disposal = initializingChat.DisposeAsync().AsTask();
+        Assert.False(disposal.IsCompleted);
+        Assert.False(creation.IsCompleted);
+        Assert.False(acceptedWork.Task.IsCompleted);
+        resource.Release();
+        if (failCleanup)
+        {
+            var creationFailure = await Assert.ThrowsAsync<AggregateException>(() => creation);
+            var cancellationFailure = Assert.IsAssignableFrom<OperationCanceledException>(
+                creationFailure.InnerExceptions[0]);
+            Assert.Equal(cancellation.Token, cancellationFailure.CancellationToken);
+            Assert.IsAssignableFrom<OperationCanceledException>(cancellationFailure.InnerException);
+            Assert.True(creation.IsFaulted);
+            Assert.False(creation.IsCanceled);
+            Assert.Equal(2, creationFailure.InnerExceptions.Count);
+            var cleanupFailure = Assert.IsType<AggregateException>(creationFailure.InnerExceptions[1]);
+            Assert.Same(expected, Assert.Single(cleanupFailure.InnerExceptions));
+            await disposal;
+            Assert.True(disposal.IsCompletedSuccessfully);
+        }
+        else
+        {
+            var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+            Assert.Equal(cancellation.Token, exception.CancellationToken);
+            await disposal;
+        }
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+        var historyFailure = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => initializingChat.HistoryPopulated);
+        Assert.Equal(cancellation.Token, historyFailure.CancellationToken);
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.False(acceptedWork.Task.IsCompleted);
+        await initializingChat.DisposeAsync();
+        Assert.Equal(1, resource.DisposeCount);
+        observer!.Dispose();
+        acceptedWork.SetResult();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AgentChat_Create_CapacityCancellation_DisposerOwnedCleanupPreservesOwnerOutcomes(
+        bool failCleanup,
+        bool cancelRequest)
+    {
+        const string sessionId = "parent-capacity-disposer-owner";
+        var store = await StoreRestoreHistoryAsync(sessionId);
+        using var cancellation = new CancellationTokenSource();
+        var expected = new ResumeTestException("disposer-owned cleanup failed");
+        var resource = new ControlledAsyncDisposable(failCleanup ? expected : null);
+        var capacityReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AgentChat? observed = null;
+        Task? disposal = null;
+        IDisposable? observer = null;
+        var creation = CreateRestoredParentAsync(
+            store,
+            sessionId,
+            cancellationToken: cancellation.Token,
+            ownedResources: [resource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                observer = chat.History.RegisterProjectionCapacity(() =>
+                {
+                    if (chat.History.Count == 0)
+                        return Task.CompletedTask;
+                    // Finish both cancellation requests before the foreground action can exit.
+                    disposal = chat.DisposeAsync().AsTask();
+                    if (cancelRequest)
+                        cancellation.Cancel();
+                    capacityReached.SetResult();
+                    return acceptedWork.Task;
+                });
+            });
+
+        await capacityReached.Task;
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        var owningDisposal = Assert.IsAssignableFrom<Task>(disposal);
+        var creationFailure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        Assert.True(creation.IsCanceled);
+        Assert.False(creation.IsFaulted);
+        var historyFailure = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => initializingChat.HistoryPopulated);
+        Assert.Equal(creationFailure.CancellationToken, historyFailure.CancellationToken);
+        Assert.True(creationFailure.CancellationToken.IsCancellationRequested);
+        Assert.Equal(cancelRequest, cancellation.IsCancellationRequested);
+        if (cancelRequest)
+            Assert.Equal(cancellation.Token, creationFailure.CancellationToken);
+        else
+            Assert.NotEqual(cancellation.Token, creationFailure.CancellationToken);
+        await resource.DisposalStarted;
+        var competingDisposal = initializingChat.DisposeAsync().AsTask();
+        Assert.False(owningDisposal.IsCompleted);
+        Assert.False(competingDisposal.IsCompleted);
+        Assert.False(acceptedWork.Task.IsCompleted);
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+        resource.Release();
+        if (failCleanup)
+        {
+            var cleanupFailure = await Assert.ThrowsAsync<AggregateException>(() => owningDisposal);
+            Assert.Same(expected, Assert.Single(cleanupFailure.InnerExceptions));
+            Assert.True(owningDisposal.IsFaulted);
+        }
+        else
+        {
+            await owningDisposal;
+        }
+        await competingDisposal;
+        await initializingChat.DisposeAsync();
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.False(acceptedWork.Task.IsCompleted);
+        observer!.Dispose();
+        acceptedWork.SetResult();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AgentChat_Create_CallbackCancellation_CleanupFailurePreservesOriginalCause(
+        bool remapCancellation)
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var originatingCancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        originatingCancellation.Cancel();
+        var original = new OperationCanceledException(
+            "original cancellation",
+            remapCancellation ? originatingCancellation.Token : cancellation.Token);
+        var expected = new ResumeTestException("callback cleanup failed");
+        var resource = new ControlledAsyncDisposable(expected);
+        AgentChat? observed = null;
+        var creation = CreateRestoredParentAsync(
+            new InMemoryAgentPersistenceStore(),
+            "parent-callback-cancellation-cleanup",
+            cancellationToken: cancellation.Token,
+            ownedResources: [resource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                throw original;
+            });
+        await resource.DisposalStarted;
+        Assert.False(creation.IsCompleted);
+        resource.Release();
+        var failure = await Assert.ThrowsAsync<AggregateException>(() => creation);
+        Assert.True(creation.IsFaulted);
+        Assert.False(creation.IsCanceled);
+        Assert.Equal(2, failure.InnerExceptions.Count);
+        var cancellationFailure = Assert.IsType<OperationCanceledException>(failure.InnerExceptions[0]);
+        Assert.Equal(cancellation.Token, cancellationFailure.CancellationToken);
+        Assert.Equal(original.Message, cancellationFailure.Message);
+        if (remapCancellation)
+            Assert.Same(original, cancellationFailure.InnerException);
+        else
+            Assert.Same(original, cancellationFailure);
+        var cleanupFailure = Assert.IsType<AggregateException>(failure.InnerExceptions[1]);
+        Assert.Same(expected, Assert.Single(cleanupFailure.InnerExceptions));
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        var historyFailure = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => initializingChat.HistoryPopulated);
+        Assert.Equal(cancellation.Token, historyFailure.CancellationToken);
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+        await initializingChat.DisposeAsync();
+        Assert.Equal(1, resource.DisposeCount);
+    }
+
+    [Fact]
+    public async Task AgentChat_Create_CapacityFailure_CleanupFailurePreservesBothErrors()
+    {
+        const string sessionId = "parent-capacity-and-cleanup-failure";
+        var store = await StoreRestoreHistoryAsync(sessionId);
+        var original = new ResumeTestException("projection failed");
+        var firstCleanupError = new ResumeTestException("first cleanup failed");
+        var secondCleanupError = new ResumeTestException("second cleanup failed");
+        var firstResource = new ControlledAsyncDisposable(firstCleanupError);
+        var secondResource = new ControlledAsyncDisposable(secondCleanupError);
+        secondResource.Release();
+        var capacityReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AgentChat? observed = null;
+        IDisposable? observer = null;
+        var creation = CreateRestoredParentAsync(
+            store,
+            sessionId,
+            ownedResources: [firstResource, secondResource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                observer = chat.History.RegisterProjectionCapacity(() =>
+                {
+                    if (chat.History.Count == 0)
+                        return Task.CompletedTask;
+                    capacityReached.TrySetResult();
+                    return acceptedWork.Task;
+                });
+            });
+        await capacityReached.Task;
+        acceptedWork.SetException(original);
+        await firstResource.DisposalStarted;
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        var disposal = initializingChat.DisposeAsync().AsTask();
+        Assert.False(creation.IsCompleted);
+        Assert.False(disposal.IsCompleted);
+        Assert.Equal(0, secondResource.DisposeCount);
+        firstResource.Release();
+        var failure = await Assert.ThrowsAsync<AggregateException>(() => creation);
+        Assert.True(creation.IsFaulted);
+        Assert.Equal(2, failure.InnerExceptions.Count);
+        Assert.Same(original, failure.InnerExceptions[0]);
+        var cleanupFailure = Assert.IsType<AggregateException>(failure.InnerExceptions[1]);
+        Assert.Equal(2, cleanupFailure.InnerExceptions.Count);
+        Assert.Same(firstCleanupError, cleanupFailure.InnerExceptions[0]);
+        Assert.Same(secondCleanupError, cleanupFailure.InnerExceptions[1]);
+        await disposal;
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+        await initializingChat.DisposeAsync();
+        Assert.Equal(1, firstResource.DisposeCount);
+        Assert.Equal(1, secondResource.DisposeCount);
+        observer!.Dispose();
+    }
+
+    [Fact]
+    public async Task AgentChat_Create_ConstructedCallbackDisposalSettlesSingleReadinessTask()
+    {
+        var resource = new ControlledAsyncDisposable(null);
+        AgentChat? observed = null;
+        Task? readiness = null;
+        Task? disposal = null;
+        var creation = CreateRestoredParentAsync(
+            new InMemoryAgentPersistenceStore(),
+            "parent-callback-disposal",
+            ownedResources: [resource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                readiness = chat.RestoreCompleted;
+                disposal = chat.DisposeAsync().AsTask();
+                Assert.False(disposal.IsCompleted);
+                Assert.False(readiness.IsCompleted);
+            });
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        Assert.Same(creation, readiness);
+        Assert.Same(creation, initializingChat.RestoreCompleted);
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        var historyFailure = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => initializingChat.HistoryPopulated);
+        Assert.Equal(failure.CancellationToken, historyFailure.CancellationToken);
+        Assert.True(failure.CancellationToken.IsCancellationRequested);
+        await resource.DisposalStarted;
+        var owningDisposal = Assert.IsAssignableFrom<Task>(disposal);
+        var competingDisposal = initializingChat.DisposeAsync().AsTask();
+        Assert.False(owningDisposal.IsCompleted);
+        Assert.False(competingDisposal.IsCompleted);
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+        resource.Release();
+        await Task.WhenAll(owningDisposal, competingDisposal);
+        await initializingChat.DisposeAsync();
+        Assert.Equal(1, resource.DisposeCount);
+    }
+
+    [Fact]
+    public async Task AgentChat_Create_CapacityAfterHistoryPopulated_RequestCancellationStillSettlesCreation()
+    {
+        const string sessionId = "parent-capacity-after-history-populated";
+        var store = await StoreRestoreHistoryAsync(sessionId);
+        using var cancellation = new CancellationTokenSource();
+        var resource = new TrackingAsyncDisposable();
+        var capacityReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AgentChat? observed = null;
+        IDisposable? observer = null;
+        var creation = CreateRestoredParentAsync(
+            store,
+            sessionId,
+            cancellationToken: cancellation.Token,
+            ownedResources: [resource],
+            onConstructed: chat =>
+            {
+                observed = chat;
+                observer = chat.History.RegisterProjectionCapacity(() =>
+                {
+                    if (!chat.HistoryPopulated.IsCompleted)
+                        return Task.CompletedTask;
+                    capacityReached.TrySetResult();
+                    return acceptedWork.Task;
+                });
+            });
+        await capacityReached.Task;
+        var initializingChat = Assert.IsType<AgentChat>(observed);
+        Assert.True(initializingChat.HistoryPopulated.IsCompletedSuccessfully);
+        Assert.False(creation.IsCompleted);
+        cancellation.Cancel();
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        await AssertFailedConstructionTasksSettledAsync(initializingChat);
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.False(acceptedWork.Task.IsCompleted);
+        await initializingChat.DisposeAsync();
+        observer!.Dispose();
+        acceptedWork.SetResult();
+    }
+
+    private static async Task<InMemoryAgentPersistenceStore> StoreRestoreHistoryAsync(string sessionId)
+    {
+        var store = new InMemoryAgentPersistenceStore();
+        await store.StoreAsync(new StoreRequestAgent
+        {
+            Agent = new PersistedAgent { AgentSessionId = sessionId },
+            NewMessages = Enumerable.Range(0, 4097).Select(index =>
+                new Microsoft.Extensions.AI.ChatMessage(
+                    Microsoft.Extensions.AI.ChatRole.User,
+                    $"persisted-{index}")).ToArray(),
+        });
+        return store;
     }
 
     [Fact]
@@ -772,6 +1548,27 @@ public sealed class AgentChatResumeTests
         {
             this.DisposeCount++;
             return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ControlledAsyncDisposable(Exception? failure) : IAsyncDisposable
+    {
+        private readonly TaskCompletionSource disposalStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource release =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Task DisposalStarted => this.disposalStarted.Task;
+        internal int DisposeCount { get; private set; }
+        internal void Release() => this.release.SetResult();
+
+        public async ValueTask DisposeAsync()
+        {
+            this.DisposeCount++;
+            this.disposalStarted.TrySetResult();
+            await this.release.Task;
+            if (failure is not null)
+                throw failure;
         }
     }
 

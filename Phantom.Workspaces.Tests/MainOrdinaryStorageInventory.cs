@@ -1,0 +1,48 @@
+namespace Phantom.Workspaces.Tests;
+
+internal static class MainOrdinaryStorageInventory
+{
+    internal static readonly string[] Files =
+    [
+        "ConfigurationPersistenceServiceTests.cs", "WorkspacesConfigurationTests.cs",
+        "WorkspacesSettingsViewModelTests.cs", "SettingsDialogWindowTests.cs", "ThemeProfileStoreTests.cs",
+        "MainWindowViewModelTests.cs", "ThemeSwitchingTests.cs", "MainWindowDockTemplateTests.cs",
+        "ShortcutManagerTests.cs", "WorkspacePaneViewModelTests.cs", "MainWindowIntegrationTests.cs",
+        "RepositorySourceTests.cs", "LogDirectoryProviderTests.cs", "RollingFileLoggerProviderTests.cs",
+        "LoggingWiringTests.cs", "AgentChatLogsIntegrationTests.cs", "AgentManifestLaunchpadViewModelTests.cs",
+        "OpenAgentSessionShortcutHandlerTests.cs", "SessionTeeLoggerFactoryTests.cs",
+        "StartAgentSessionOnProfileViewModelTests.cs", "WorkspacesTransportCompositionTests.cs",
+        "WorkspacesTransportHostTests.cs", "WorkspacesWebHostTests.cs",
+        Path.Combine("Access", "AccessBrokerTests.cs"), Path.Combine("Access", "AccessHostServicesTests.cs"),
+        Path.Combine("Access", "CredentialAccessExecutorRegistryTests.cs"),
+        Path.Combine("Access", "DevTunnelConnectCredentialAccessExecutorTests.cs"),
+        Path.Combine("Access", "DevTunnelConnectMintSessionTests.cs"),
+        Path.Combine("Access", "DevTunnelCredentialConsumerTests.cs"),
+        Path.Combine("Access", "DevTunnelIdentityCredentialAccessExecutorTests.cs"),
+        Path.Combine("Access", "EntraCredentialAccessExecutorTests.cs"),
+        Path.Combine("Access", "EntraPrivateCapabilityTests.cs"), Path.Combine("Access", "GitHubConsumerTestBroker.cs"),
+        Path.Combine("Access", "GitHubCredentialAccessExecutorTests.cs"),
+        Path.Combine("Access", "GitHubPrivateCredentialSessionTests.cs"),
+        Path.Combine("Access", "GitHubSelectedSourcePolicyTests.cs"),
+        Path.Combine("Access", "NamedAnonymousDevTunnelConsumerTests.cs"),
+        Path.Combine("Access", "OAuthCredentialAccessExecutorTests.cs"),
+        Path.Combine("Access", "ProviderCredentialCacheAdministrationTests.cs"),
+        Path.Combine("Access", "ReleaseAuthorizationPolicyTests.cs"),
+        Path.Combine("Access", "ReleaseMemoryFailureObservationTests.cs"),
+        Path.Combine("Access", "SafeApprovalOriginTests.cs"), Path.Combine("Access", "SensitiveValueLeaseTests.cs"),
+        Path.Combine("Access", "StoredSecretExecutionLifetimeTests.cs"),
+        Path.Combine("Access", "StoredSecretAccessExecutorTests.cs"),
+        Path.Combine("Access", "WorkerCopilotProviderBrokerTests.cs"),
+        Path.Combine("Authorization", "AuthorizationEndToEndTests.cs"),
+        Path.Combine("Authorization", "HostAgentServicesAuthorizationTests.cs"),
+        Path.Combine("Authorization", "HostConfiguredAccessGraphTests.cs"),
+        Path.Combine("Authorization", "HostDevTunnelCompositionTests.cs"),
+        "AuthorizationRequestsPopupViewModelTests.cs", "LegacyAuthorizationUiRemovalTests.cs",
+        "ReleaseMemoryAdministrationViewModelTests.cs", "RunningAgentChatTableTests.cs", "MainWindowStartupTests.cs",
+        Path.Combine("Mcp", "McpOAuthCredentialAccessExecutorTests.cs"),
+        "CopilotSessionDiscoveryToolTests.cs", "VsCodeTunnelDiscoveryToolTests.cs",
+        Path.Combine("Access", "GitHubUsageProviderAccessTests.cs"), "CopilotCurrencyLinkTests.cs",
+        "GitHubActionsUsageProviderTests.cs", "GitHubCopilotUsageProviderTests.cs",
+        "AuthorizationRequestRowsControlTests.cs",
+    ];
+}

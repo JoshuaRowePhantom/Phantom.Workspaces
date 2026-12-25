@@ -1,12 +1,59 @@
 using System.Collections.Generic;
 using System.Text.Json;
 using Phantom.Workspaces.Agent.Gui.Controls;
+using Phantom.Workspaces.Agent.Gui.ViewModels.DocumentModels;
 using Xunit;
 
 namespace Phantom.Workspaces.Agent.Gui.Tests;
 
 public sealed class ChatOutputBrowserCommandsTests
 {
+    [Fact]
+    public void BeginGeneration_SerializesPersistentContainerNamespaceWithoutMutationPayload()
+    {
+        using var document = JsonDocument.Parse(ChatOutputBrowserCommands.BeginGeneration("new-generation"));
+        var root = document.RootElement;
+        Assert.Equal("generation", root.GetProperty("type").GetString());
+        Assert.Equal("new-generation", root.GetProperty("generation").GetString());
+        Assert.Equal(2, root.EnumerateObject().Count());
+    }
+
+    [Fact]
+    public void ToolPatch_SerializesExactLeavesAndLosslessOccurrenceRevision()
+    {
+        var patch = new ChatOutputToolContentPatch("result", "message:content", long.MaxValue,
+            "result &lt;changed&gt;", "<span>complete \"body\"</span>", "{\"number\":9007199254740993}");
+        using var document = JsonDocument.Parse(ChatOutputBrowserCommands.PatchToolContent(patch, "generation"));
+        var root = document.RootElement;
+        Assert.Equal("patch-tool", root.GetProperty("type").GetString());
+        Assert.Equal(patch.Path, root.GetProperty("path").GetString());
+        Assert.Equal(patch.Occurrence, root.GetProperty("occurrence").GetString());
+        Assert.Equal("9223372036854775807", root.GetProperty("revision").GetString());
+        Assert.Equal(patch.SummaryHtml, root.GetProperty("summary").GetString());
+        Assert.Equal(patch.BodyHtml, root.GetProperty("body").GetString());
+        Assert.Equal(patch.InspectorJson, root.GetProperty("inspector").GetString());
+        Assert.Equal("generation", root.GetProperty("generation").GetString());
+        Assert.False(root.TryGetProperty("content", out _));
+        Assert.False(root.TryGetProperty("open", out _));
+    }
+
+    [Fact]
+    public void Move_SerializesBothOwnersAndOptionalInsertionFence()
+    {
+        var move = new ChatOutputContentMove("pair", "call:1", "group-body", "group:2", "following", "call:3");
+        using var document = JsonDocument.Parse(ChatOutputBrowserCommands.MoveContent(move, "generation"));
+        var root = document.RootElement;
+        Assert.Equal("move", root.GetProperty("type").GetString());
+        Assert.Equal(move.Path, root.GetProperty("path").GetString());
+        Assert.Equal(move.Occurrence, root.GetProperty("occurrence").GetString());
+        Assert.Equal(move.Destination, root.GetProperty("destination").GetString());
+        Assert.Equal(move.DestinationOccurrence, root.GetProperty("destinationOccurrence").GetString());
+        Assert.Equal(move.Before, root.GetProperty("before").GetString());
+        Assert.Equal(move.BeforeOccurrence, root.GetProperty("beforeOccurrence").GetString());
+        Assert.Equal("generation", root.GetProperty("generation").GetString());
+        Assert.False(root.TryGetProperty("content", out _));
+    }
+
     [Fact]
     public void Update_SerializesTypeLocationAndContent()
     {
@@ -73,6 +120,17 @@ public sealed class ChatOutputBrowserCommandsTests
         var root = document.RootElement;
         Assert.Equal("scroll", root.GetProperty("type").GetString());
         Assert.False(root.TryGetProperty("path", out _));
+        Assert.Single(root.EnumerateObject());
+    }
+
+    [Fact]
+    public void ScrollAutomatically_SerializesPassiveFollowIntent()
+    {
+        using var document = JsonDocument.Parse(ChatOutputBrowserCommands.ScrollAutomatically());
+        var root = document.RootElement;
+        Assert.Equal("scroll", root.GetProperty("type").GetString());
+        Assert.True(root.GetProperty("automatic").GetBoolean());
+        Assert.Equal(2, root.EnumerateObject().Count());
     }
 
     [Fact]

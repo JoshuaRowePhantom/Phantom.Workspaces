@@ -11,8 +11,11 @@ using Microsoft.Extensions.AI;
 using Phantom.Workspaces.Agent.Gui.Controls;
 using Phantom.Workspaces.Agent.Gui.ViewModels;
 using Phantom.Workspaces.Agent.Gui.ViewModels.DocumentModels;
+using Phantom.Workspaces.Agent.Gui.ViewModels.Visualization;
 using Phantom.Workspaces.Gui.Shared.Controls;
 using Phantom.Workspaces.Llm;
+using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.SlashCommands;
 
 using Phantom.Workspaces.Testing.Gui;
 
@@ -20,6 +23,1238 @@ namespace Phantom.Workspaces.Agent.Gui.Tests;
 
 public sealed class AgentChatOutputControlTests
 {
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChatOutput_LivePublicationFailure_IsVisibleOutsideFailedBrowser(bool startupOwner)
+    {
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = CreateAgentDefinition(),
+            ConfiguredStore = new InMemoryAgentPersistenceStore(),
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+        });
+        using var progress = new AgentStartupProgress(useBoundedHistory: true);
+        progress.Observe(chat);
+        using var logger = new ObservableLoggerFactory();
+        await using var agent = new AgentViewModel(chat, "publication-failure", "", logger,
+            TaskScheduler.FromCurrentSynchronizationContext(), startupProgress: progress);
+        var control = new AgentChatOutputControl { DataContext = startupOwner ? progress : agent };
+        var window = new Window { Width = 600, Height = 300, Content = control };
+        window.Show();
+        var model = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
+        var browser = GetBrowser(control);
+        try
+        {
+            await model.HistoryLoaded;
+            await model.DrainHistoryAsync();
+            var banner = control.FindControl<Border>("OutputFailureBanner");
+            var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (banner is not null)
+                banner.PropertyChanged += (_, args) =>
+                {
+                    if (args.Property == Border.IsVisibleProperty && banner.IsVisible)
+                        shown.TrySetResult();
+                };
+            var original = new IOException("synthetic private publication exception");
+            browser.EndBatchAsyncOverride = () => Task.FromException(original);
+            var running = new AgentChatRunningItem();
+            running.Items.Add(new AgentChatHistoryItem
+            {
+                Role = ChatRole.Assistant,
+                Contents = [new TextContent("synthetic active output")],
+            });
+            chat.RunningItems.Add(running);
+            Assert.Same(original, await Assert.ThrowsAsync<IOException>(() => model.DrainHistoryAsync()));
+            Assert.Same(original, await Assert.ThrowsAsync<IOException>(() => model.HistoryProjectionSettled));
+            Assert.NotNull(banner);
+            await shown.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.True(banner.IsEffectivelyVisible);
+            Assert.Same(original, control.OutputFailure);
+            var text = Assert.IsType<TextBlock>(banner.Child).Text!;
+            Assert.Contains("stopped updating", text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("reopen", text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("do not resend", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(original.Message, text, StringComparison.Ordinal);
+            Assert.Same(browser, control.FindControl<Border>("BrowserHost")!.Child);
+            Assert.Empty(chat.History);
+        }
+        finally
+        {
+            browser.EndBatchAsyncOverride = null;
+            window.Close();
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChatOutput_LateFailureFromReplacedGeneration_DoesNotMarkSuccessorStale(bool startupOwner)
+    {
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = CreateAgentDefinition(),
+            ConfiguredStore = new InMemoryAgentPersistenceStore(),
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+        });
+        using var progress = new AgentStartupProgress(useBoundedHistory: true);
+        progress.Observe(chat);
+        using var logger = new ObservableLoggerFactory();
+        await using var agent = new AgentViewModel(chat, "publication-generation", "", logger,
+            TaskScheduler.FromCurrentSynchronizationContext(), startupProgress: progress);
+        var control = new AgentChatOutputControl { DataContext = startupOwner ? progress : agent };
+        var window = new Window { Width = 600, Height = 300, Content = control };
+        window.Show();
+        var browser = GetBrowser(control);
+        var previous = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
+        try
+        {
+            await previous.HistoryLoaded;
+            await previous.DrainHistoryAsync();
+            var observation = control.OutputFailureObserved;
+            var original = new IOException("synthetic retired generation failure");
+            browser.EndBatchAsyncOverride = () =>
+            {
+                browser.EndBatchAsyncOverride = null;
+                browser.FireReady();
+                return Task.FromException(original);
+            };
+            var running = new AgentChatRunningItem();
+            running.Items.Add(new AgentChatHistoryItem
+            {
+                Role = ChatRole.Assistant,
+                Contents = [new TextContent("synthetic current content")],
+            });
+            chat.RunningItems.Add(running);
+            Assert.Same(original, await previous.FailureNotification);
+            Assert.Same(original, await Assert.ThrowsAsync<IOException>(() => previous.HistoryProjectionSettled));
+            await observation;
+            var current = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
+            Assert.NotSame(previous, current);
+            await current.HistoryLoaded;
+            await current.DrainHistoryAsync();
+            Assert.Null(control.OutputFailure);
+            Assert.False(control.FindControl<Border>("OutputFailureBanner")!.IsVisible);
+            Assert.Contains(browser.PostedMessages,
+                message => IsCommand(message, "update", current.GenerationId, contentFragment: "synthetic current content"));
+        }
+        finally
+        {
+            browser.EndBatchAsyncOverride = null;
+            window.Close();
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("/model")]
+    [InlineData("/working-directory C:\\project")]
+    public async Task StartupSlashSubmission_PreservesDraftUntilNormalReadyRoutingExists(string slashCommand)
+    {
+        var store = new GatedDisplayPrefixStore { HoldRuntimeRestore = true };
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "startup-slash-routing" },
+            NewMessages = [new(ChatRole.User, "original persisted history")],
+        });
+        using var progress = new AgentStartupProgress(useBoundedHistory: true);
+        var inputAvailable = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        progress.Conversation.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(AgentChatConversationDetailViewModel.InputQueue) &&
+                progress.Conversation.InputQueue is not null) inputAvailable.TrySetResult();
+        };
+        AgentChat? runtime = null;
+        var creation = AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "startup-slash-routing", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        }, chat => { runtime = chat; progress.Observe(chat); });
+        Window? window = null;
+        try
+        {
+            await store.RuntimeRestoreEntered.Task;
+            await inputAvailable.Task;
+            Assert.False(creation.IsCompleted);
+            Assert.NotNull(runtime);
+            var input = Assert.IsType<InputQueueViewModel>(progress.Conversation.InputQueue);
+            await input.HoldAllQueuesAsync();
+            var queues = ((IAgentChat)runtime).InputQueues;
+            var composer = input.DefaultComposer;
+            var control = new QueueComposerControl { DataContext = composer };
+            window = new Window { Width = 600, Height = 300, Content = control };
+            window.Show();
+            composer.InputText = slashCommand;
+            var submit = Assert.IsType<AsyncRelayCommand>(composer.SubmitCommand);
+            submit.Execute(null);
+            await submit.LastExecutionTask!;
+            await runtime.WaitForNotePublicationsAsync();
+            Assert.Equal(slashCommand, composer.InputText);
+            Assert.Empty(queues.DefaultQueue.Snapshot.Items);
+            Assert.True(composer.HasSubmissionFeedback);
+            Assert.Equal("Slash commands will be available when startup completes. Your draft was preserved.",
+                composer.SubmissionFeedback);
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            var feedback = Assert.IsType<TextBlock>(control.FindControl<TextBlock>("SubmissionFeedbackText"));
+            Assert.True(feedback.IsEffectivelyVisible);
+            Assert.Equal(composer.SubmissionFeedback, feedback.Text);
+            Assert.Empty(runtime.History);
+            Assert.DoesNotContain(runtime.History, item => item.Role == ChatRole.User &&
+                item.Contents.OfType<TextContent>().Any(content => content.Text == slashCommand));
+            composer.InputText = slashCommand + " retained suffix";
+            Assert.True(composer.SubmitBeforeCursor(slashCommand.Length, out _));
+            await runtime.WaitForNotePublicationsAsync();
+            Assert.Equal(slashCommand + " retained suffix", composer.InputText);
+            Assert.Empty(queues.DefaultQueue.Snapshot.Items);
+            Assert.True(composer.HasSubmissionFeedback);
+            Assert.Empty(runtime.History);
+
+            composer.InputText = "normal text before restore";
+            submit.Execute(null);
+            await submit.LastExecutionTask!;
+            var queued = Assert.Single(queues.DefaultQueue.Snapshot.Items);
+            Assert.Equal("normal text before restore", Assert.Single(queued.Messages).Text);
+            Assert.Empty(composer.InputText);
+            Assert.False(composer.HasSubmissionFeedback);
+            Assert.False(feedback.IsVisible);
+            Assert.Equal(AgentInputQueueCommandStatus.Applied,
+                (await input.RemoveQueueItemAsync(queues.DefaultQueue.Snapshot.QueueId, queued.ItemId)).Status);
+            composer.InputText = slashCommand;
+            store.RuntimeRestoreAllowed.TrySetResult();
+            await using var chat = await creation;
+            using var logger = new ObservableLoggerFactory();
+            await using var agent = new AgentViewModel(chat, "startup-slash-routing", "", logger,
+                TaskScheduler.FromCurrentSynchronizationContext(), startupProgress: progress);
+            progress.CompleteReady(agent);
+            Assert.Same(input, agent.InputQueue);
+            Assert.False(await composer.SubmitAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(slashCommand, composer.InputText);
+            Assert.Empty(queues.DefaultQueue.Snapshot.Items);
+            var contexts = 0;
+            agent.ConfigureSlashCommands(() =>
+            {
+                contexts++;
+                return new SlashCommandContext { AgentChat = chat };
+            });
+            Assert.NotNull(composer.SlashCommandInterceptorAsync);
+            Assert.False(composer.HasSubmissionFeedback);
+            Assert.Equal(slashCommand, composer.InputText);
+            composer.InputText = "/help";
+            submit.Execute(null);
+            await submit.LastExecutionTask!;
+            await chat.WaitForNotePublicationsAsync();
+            Assert.Equal(1, contexts);
+            Assert.Empty(composer.InputText);
+            Assert.Empty(queues.DefaultQueue.Snapshot.Items);
+            Assert.Contains(chat.History, item => item.Role == AgentChatHistoryItem.HelpChatRole);
+            Assert.DoesNotContain(chat.History, item => item.Role == ChatRole.User &&
+                item.Contents.OfType<TextContent>().Any(content =>
+                    content.Text == slashCommand || content.Text == "/help"));
+        }
+        finally
+        {
+            window?.Close();
+            store.RuntimeRestoreAllowed.TrySetResult();
+            await using var chat = await creation;
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("complete")]
+    [InlineData("retire")]
+    [InlineData("disposal-failure")]
+    [InlineData("partial")]
+    public async Task DisplayHistory_WithoutContentSearch_HydratesWithoutReadingToolBodiesAndRetires(string outcome)
+    {
+        var partial = outcome is "partial" or "retire";
+        var count = partial ? 404 : 4;
+        var store = new GatedDisplayPrefixStore { HoldRuntimeRestore = true };
+        if (!partial) store.OlderAllowed.TrySetResult();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "opt-in-tool-search" },
+            NewMessages = Enumerable.Range(0, count).Select(index => index % 2 == 0
+                ? new ChatMessage(ChatRole.Assistant, [new FunctionCallContent($"call-{index}", "read")])
+                : new ChatMessage(ChatRole.Tool, [new FunctionResultContent($"call-{index - 1}",
+                    $"body-secret-{index}")])).ToArray(),
+        });
+        var sink = new RecordingChatOutputHtmlSink();
+        using var model = new ChatOutputHtmlModel([], [], () => false, sink);
+        Task? attachment = null;
+        var creation = AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "opt-in-tool-search", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        }, chat => attachment = model.AttachDisplayHistoryAsync(
+            Assert.IsType<AgentChatPresentationSource>(chat.PresentationSource)));
+        InvalidOperationException? disposalFailure = null;
+        try
+        {
+            await store.RuntimeRestoreEntered.Task;
+            await attachment!;
+            await model.InitialDisplayReady;
+            store.RuntimeRestoreAllowed.TrySetResult();
+            var chat = await creation;
+            if (!partial) await model.HistoryLoaded;
+            await model.DrainHistoryAsync();
+            Assert.Equal(0, store.ToolReads);
+            Assert.Equal(0, model.CachedToolPayloadCount);
+            if (partial)
+            {
+                Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+                if (outcome != "retire") store.OlderAllowed.TrySetResult();
+            }
+            if (outcome != "retire")
+            {
+                await model.DisplayHistoryHydrated;
+                await model.DrainHistoryAsync();
+                Assert.Equal(count, (await model.CaptureCanonicalDisplayHistoryAsync()).Length);
+            }
+            Assert.DoesNotContain(sink.Commands, command =>
+                command.Path is "history-search-status" or "history-tool-search-status");
+            Assert.Equal(0, store.ToolReads);
+            Assert.Equal(0, model.CachedToolPayloadCount);
+            Assert.InRange(store.MaximumRequestedMessages, 1, 200);
+            Assert.InRange(store.MaximumRequestedBytes, 1, 4 * 1024 * 1024);
+            if (outcome == "disposal-failure")
+                store.ReleaseFailure = disposalFailure = new InvalidOperationException("owned snapshot release failed");
+        }
+        finally
+        {
+            store.RuntimeRestoreAllowed.TrySetResult();
+            store.OlderAllowed.TrySetResult();
+            store.ToolReadAllowed.TrySetResult();
+            model.Dispose();
+            if (disposalFailure is null) await model.HistoryProjectionSettled;
+            else Assert.Same(disposalFailure,
+                await Assert.ThrowsAsync<InvalidOperationException>(() => model.HistoryProjectionSettled));
+            var chat = await creation;
+            await chat.DisposeAsync();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task DisplayHistory_SourceReplacementPreservesHydrationWithoutSearchOrPayloadReads()
+    {
+        var store = new CanonicalSearchStore();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "search-replacement" },
+            NewMessages =
+            [
+                new(ChatRole.Assistant, [new FunctionCallContent("search-call", "read")]),
+                new(ChatRole.Tool, [new FunctionResultContent("search-call", "complete body")]),
+            ],
+        });
+        var history = new AgentChatHistoryCollection();
+        await using var source = new AgentChatPresentationSource(store, history);
+        await source.InitializeAsync("search-replacement", TestContext.Current.CancellationToken);
+        foreach (var restored in (await source.ReadRestoreAsync(TestContext.Current.CancellationToken))!)
+            history.Add(new() { Role = restored.Message.Role, Contents = restored.Message.Contents.ToArray() });
+        source.BeginRuntimePublication();
+        var sink = new RecordingChatOutputHtmlSink();
+        using var model = new ChatOutputHtmlModel("search-replacement", () => true, [], [], () => false,
+            sink, displaySource: source);
+        await model.AttachDisplayHistoryAsync(source);
+        await model.DisplayHistoryHydrated;
+        try
+        {
+            source.RetainLocalReferencesForRuntimeRestart();
+            await source.DisposeAsync();
+            var replacementHistory = new AgentChatHistoryCollection();
+            await using var replacement = new AgentChatPresentationSource(store, replacementHistory);
+            await replacement.InitializeAsync("search-replacement", TestContext.Current.CancellationToken);
+            foreach (var restored in (await replacement.ReadRestoreAsync(TestContext.Current.CancellationToken))!)
+                replacementHistory.Add(new() { Role = restored.Message.Role, Contents = restored.Message.Contents.ToArray() });
+            replacement.BeginRuntimePublication();
+            await model.ReattachLocalDisplayHistoryAsync(replacement);
+            Assert.Same(replacement, model.AttachedDisplaySource);
+            await model.DisplayHistoryHydrated;
+            Assert.True(model.DisplayHistoryHydrated.IsCompletedSuccessfully);
+            await model.DrainHistoryAsync();
+            Assert.Equal(2, (await model.CaptureCanonicalDisplayHistoryAsync()).Length);
+            Assert.DoesNotContain(sink.Commands, command =>
+                command.Path is "history-search-status" or "history-tool-search-status");
+            Assert.Equal(0, model.CachedToolPayloadCount);
+            Assert.Equal(0, store.ToolReads);
+        }
+        finally
+        {
+            store.ToolReadRetirementAllowed.TrySetResult();
+            model.Dispose();
+            await model.HistoryProjectionSettled;
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("ready")]
+    [InlineData("retire")]
+    [InlineData("failure")]
+    public async Task StartupInput_AppliesAndCancelsBeforeRuntimeRestoreAndRetainsDraftAtReady(string outcome)
+    {
+        var store = new GatedDisplayPrefixStore { HoldRuntimeRestore = true };
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "early-owned-input" },
+            NewMessages = [new(ChatRole.User, "complete persisted history")],
+        });
+        using var progress = new AgentStartupProgress(useBoundedHistory: true);
+        var inputAvailable = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        progress.Conversation.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(AgentChatConversationDetailViewModel.InputQueue) &&
+                progress.Conversation.InputQueue is not null) inputAvailable.TrySetResult();
+        };
+        IAgentChat? constructed = null;
+        var creation = AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "early-owned-input", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        }, chat => { constructed = chat; progress.Observe(chat); });
+        try
+        {
+            await store.RuntimeRestoreEntered.Task;
+            await inputAvailable.Task;
+            Assert.False(creation.IsCompleted);
+            Assert.False(progress.Conversation.IsReady);
+            var input = Assert.IsType<InputQueueViewModel>(progress.Conversation.InputQueue);
+            var runtime = Assert.IsType<AgentChat>(constructed);
+            var modalApplied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var modalRemoved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            progress.Conversation.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName != nameof(AgentChatConversationDetailViewModel.IsInputGated)) return;
+                if (progress.Conversation.IsInputGated) modalApplied.TrySetResult();
+                else modalRemoved.TrySetResult();
+            };
+            runtime.PublishModal(new()
+            {
+                Id = "startup-modal", OwnerAgentId = runtime.AgentId, Title = "Owned approval",
+                Body = "Startup approval", Content = new ApprovalModalContent { ApproveLabel = "Y", RejectLabel = "N" },
+            });
+            await modalApplied.Task;
+            Assert.True(progress.Conversation.IsInputGated);
+            runtime.PublishModalDismiss("startup-modal");
+            await modalRemoved.Task;
+            Assert.False(progress.Conversation.IsInputGated);
+            await input.HoldAllQueuesAsync();
+            var runtimeQueue = ((IAgentChat)runtime).InputQueues.DefaultQueue;
+            var submitted = await input.AppendToQueueAsync(runtimeQueue.Snapshot.QueueId,
+                [new TextContent("accepted before restore")]);
+            Assert.Equal(AgentInputQueueCommandStatus.Applied, submitted.Status);
+            var queued = Assert.Single(runtimeQueue.Snapshot.Items);
+            Assert.Equal("accepted before restore", Assert.Single(queued.Messages).Text);
+            Assert.Equal(AgentInputQueueCommandStatus.Applied,
+                (await input.RemoveQueueItemAsync(runtimeQueue.Snapshot.QueueId, queued.ItemId)).Status);
+            Assert.Empty(runtimeQueue.Snapshot.Items);
+            input.InputText = "retained startup draft";
+            if (outcome != "ready")
+            {
+                if (outcome == "retire") progress.Dispose();
+                else progress.ReportFailure("Owned startup failure");
+                Assert.Null(progress.Conversation.InputQueue);
+            }
+            store.RuntimeRestoreAllowed.TrySetResult();
+            await using var chat = await creation;
+            if (outcome == "ready")
+            {
+                using var logger = new ObservableLoggerFactory();
+                await using var agent = new AgentViewModel(chat, "early-owned-input", "", logger,
+                    TaskScheduler.FromCurrentSynchronizationContext(), startupProgress: progress);
+                progress.CompleteReady(agent);
+                Assert.Same(input, agent.InputQueue);
+                Assert.Same(input, progress.Conversation.InputQueue);
+                Assert.Equal("retained startup draft", agent.InputQueue!.InputText);
+                Assert.Single(chat.History);
+                var readyModalApplied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                progress.Conversation.PropertyChanged += (_, args) =>
+                {
+                    if (args.PropertyName == nameof(AgentChatConversationDetailViewModel.IsInputGated) &&
+                        progress.Conversation.IsInputGated) readyModalApplied.TrySetResult();
+                };
+                runtime.PublishModal(new()
+                {
+                    Id = "ready-modal", OwnerAgentId = runtime.AgentId, Title = "Ready approval",
+                    Body = "Ready approval", Content = new ApprovalModalContent { ApproveLabel = "Y", RejectLabel = "N" },
+                });
+                await readyModalApplied.Task;
+                Assert.True(progress.Conversation.IsInputGated);
+            }
+        }
+        finally
+        {
+            store.RuntimeRestoreAllowed.TrySetResult();
+            await using var chat = await creation;
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("complete")]
+    [InlineData("failure")]
+    [InlineData("retire")]
+    public async Task RecentNativeReceipt_AutomaticOlderHydrationIsIndependentOfRuntimeRestore(string outcome)
+    {
+        var store = new GatedDisplayPrefixStore();
+        store.OlderAllowed.TrySetResult();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "runtime-priority" },
+            NewMessages = Enumerable.Range(0, 4504)
+                .Select(index => new ChatMessage(ChatRole.User, "ordinary-" + index)).ToArray(),
+        });
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "runtime-priority", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        });
+        var runtimePopulation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sink = new RecordingChatOutputHtmlSink();
+        using var model = new ChatOutputHtmlModel(
+            "runtime-priority", static () => true, [], chat.RunningItems, () => false, sink,
+            historyPopulation: () => runtimePopulation.Task,
+            displaySource: Assert.IsType<AgentChatPresentationSource>(chat.PresentationSource));
+        InvalidDataException? expectedFailure = null;
+        try
+        {
+            await model.InitialDisplayReady;
+            await model.DisplayHistoryHydrated;
+            await model.DrainHistoryAsync();
+            Assert.False(runtimePopulation.Task.IsCompleted);
+            Assert.False(model.HistoryLoaded.IsCompleted);
+            Assert.Equal(23, store.DisplayReads);
+            Assert.Equal(4504, model.HistoryMetadataVisits);
+            Assert.Equal(4504, model.LogicalHistoryCount);
+            Assert.Contains(sink.Commands, command => command.Content?.Contains("ordinary-4503") == true);
+            if (outcome == "complete")
+            {
+                runtimePopulation.SetResult();
+                await model.HistoryLoaded;
+                Assert.Equal(23, store.DisplayReads);
+                Assert.Equal(4504, model.HistoryMetadataVisits);
+                Assert.Equal(4504, model.LogicalHistoryCount);
+            }
+            else if (outcome == "failure")
+            {
+                expectedFailure = new InvalidDataException("owned runtime restore failed");
+                runtimePopulation.SetException(expectedFailure);
+                Assert.Same(expectedFailure, await Assert.ThrowsAsync<InvalidDataException>(() => model.HistoryLoaded));
+                Assert.Equal(23, store.DisplayReads);
+                Assert.True(model.DisplayHistoryHydrated.IsCompletedSuccessfully);
+            }
+            else
+            {
+                model.Dispose();
+                await model.HistoryProjectionSettled;
+                Assert.False(runtimePopulation.Task.IsCompleted);
+                Assert.Equal(23, store.DisplayReads);
+            }
+        }
+        finally
+        {
+            runtimePopulation.TrySetResult();
+            model.Dispose();
+            await model.HistoryProjectionSettled;
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task LateSourceStartup_HistoryLoadedJoinsOlderEofAcrossRetainedReadyTransition()
+    {
+        var store = new GatedDisplayPrefixStore();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "late-source-barrier" },
+            NewMessages = Enumerable.Range(0, 4504)
+                .Select(index => new ChatMessage(ChatRole.User, "ordinary-" + index)).ToArray(),
+        });
+        using var progress = new AgentStartupProgress(useBoundedHistory: true);
+        var control = new AgentChatOutputControl();
+        SetAttached(control);
+        control.DataContext = progress;
+        await control.BrowserReadyCompleted;
+        var model = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
+        await model.DrainHistoryAsync();
+        var browser = GetBrowser(control);
+        Assert.Equal(0, browser.BatchCount);
+        Assert.Equal(0, CountUpdateCommands(browser));
+        Assert.DoesNotContain(browser.PostedMessages, message =>
+        {
+            using var document = JsonDocument.Parse(message);
+            return document.RootElement.TryGetProperty("type", out var type) && type.GetString() == "scroll";
+        });
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "late-source-barrier", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        }, progress.Observe);
+        using var logger = new ObservableLoggerFactory();
+        await using var agent = new AgentViewModel(chat, "late-source", "", logger,
+            TaskScheduler.FromCurrentSynchronizationContext(), startupProgress: progress);
+        Task? hydrated = null;
+        try
+        {
+            await model.InitialDisplayReady;
+            await store.OlderEntered.Task;
+            hydrated = model.HistoryLoaded;
+            Assert.False(hydrated.IsCompleted);
+            Assert.Same(hydrated, control.HistoryLoaded);
+            progress.CompleteReady(agent);
+            Assert.Same(model, GetOutputModel(control));
+            Assert.Same(hydrated, control.HistoryLoaded);
+            Assert.False(control.HistoryLoaded.IsCompleted);
+            Assert.Same(agent, progress.Conversation.Agent);
+            var input = Assert.IsType<InputQueueViewModel>(progress.Conversation.InputQueue);
+            await input.HoldAllQueuesAsync();
+            var runtimeQueues = ((IAgentChat)chat).InputQueues;
+            var queueId = runtimeQueues.DefaultQueue.Snapshot.QueueId;
+            var submitted = await input.AppendToQueueAsync(queueId, [new TextContent("before older EOF")]);
+            Assert.Equal(AgentInputQueueCommandStatus.Applied, submitted.Status);
+            var queued = Assert.Single(runtimeQueues.DefaultQueue.Snapshot.Items);
+            Assert.Equal("before older EOF", Assert.Single(queued.Messages).Text);
+            var cancelled = await input.RemoveQueueItemAsync(queueId, queued.ItemId);
+            Assert.Equal(AgentInputQueueCommandStatus.Applied, cancelled.Status);
+            Assert.Empty(runtimeQueues.DefaultQueue.Snapshot.Items);
+            Assert.False(control.HistoryLoaded.IsCompleted);
+        }
+        finally { store.OlderAllowed.TrySetResult(); }
+        await control.HistoryLoaded;
+        Assert.Same(hydrated, control.HistoryLoaded);
+        Assert.True(control.HistoryLoaded.IsCompletedSuccessfully);
+        Assert.Equal(4504, model.LogicalHistoryCount);
+        Assert.Equal(4504, model.HistoryMetadataVisits);
+        Assert.Equal(23, store.DisplayReads);
+        Assert.Equal(0, store.ToolReads);
+        control.DataContext = null;
+        await model.HistoryProjectionSettled;
+    }
+
+    [AvaloniaFact]
+    public async Task SourcePage_ScrollFollowsActualReceiptAndOlderHydrationDoesNotRepeatIt()
+    {
+        var store = new GatedDisplayPrefixStore();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "source-scroll-receipt" },
+            NewMessages = Enumerable.Range(0, 4504)
+                .Select(index => new ChatMessage(ChatRole.User, "ordinary-" + index)).ToArray(),
+        });
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "source-scroll-receipt", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        });
+        var sink = new HeldSourcePageReceiptSink();
+        using var model = new ChatOutputHtmlModel([], chat.RunningItems, () => false, sink);
+        await model.AttachDisplayHistoryAsync(Assert.IsType<AgentChatPresentationSource>(chat.PresentationSource));
+        try
+        {
+            await sink.Entered.Task;
+            Assert.False(model.InitialDisplayReady.IsCompleted);
+            Assert.Equal(0, sink.Scrolls);
+            Assert.Contains(sink.Recorded.Commands, command => command.Path == "history-loading-state");
+            sink.Release.TrySetResult();
+            await model.InitialDisplayReady;
+            await store.OlderEntered.Task;
+            Assert.Equal(1, sink.Scrolls);
+            Assert.False(sink.ScrolledInsideBatch);
+            Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+            chat.History.Add(new() { Role = ChatRole.User, Contents = [new TextContent("live-follow")] });
+            await model.DrainHistoryAsync();
+            Assert.Equal(2, sink.Scrolls);
+        }
+        finally
+        {
+            sink.Release.TrySetResult();
+            store.OlderAllowed.TrySetResult();
+        }
+        await model.DisplayHistoryHydrated;
+        Assert.Equal(2, sink.Scrolls);
+        Assert.False(sink.ScrolledInsideBatch);
+        Assert.Contains(sink.Recorded.Commands, command =>
+            command.Path == "history-loading-state" && command.Content!.Contains("History loaded (4504"));
+        model.Dispose();
+        await model.HistoryProjectionSettled;
+    }
+
+    private sealed class HeldSourcePageReceiptSink : IChatOutputHtmlSink
+    {
+        internal RecordingChatOutputHtmlSink Recorded { get; } = new();
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Scrolls { get; private set; }
+        internal bool ScrolledInsideBatch { get; private set; }
+        private bool inBatch;
+        private bool pageStatusSeen;
+        public void BeginBatch() => this.inBatch = true;
+        public Task EndBatchAsync()
+        {
+            this.inBatch = false;
+            if (!this.pageStatusSeen) return Task.CompletedTask;
+            this.Entered.TrySetResult();
+            return this.Release.Task;
+        }
+        public void UpdateContent(string path, ChatOutputUpdateLocation location, string content)
+        {
+            this.Recorded.UpdateContent(path, location, content);
+            if (path == "history-loading-state") this.pageStatusSeen = true;
+        }
+        public void RemoveContent(string path) => this.Recorded.RemoveContent(path);
+        public void MoveContent(ChatOutputContentMove move) => this.Recorded.MoveContent(move);
+        public void PatchToolContent(ChatOutputToolContentPatch patch) => this.Recorded.PatchToolContent(patch);
+        public void ScrollToBottom()
+        {
+            this.Scrolls++;
+            this.ScrolledInsideBatch |= this.inBatch;
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ReadySourceControl_HistoryLoadedJoinsAuthoritativeEofWithoutBlockingRecentInteraction()
+    {
+        var store = new GatedDisplayPrefixStore();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "ready-source-barrier" },
+            NewMessages = Enumerable.Range(0, 4504)
+                .Select(index => new ChatMessage(ChatRole.User, "ordinary-" + index)).ToArray(),
+        });
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "ready-source-barrier", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        });
+        using var logger = new ObservableLoggerFactory();
+        await using var agent = new AgentViewModel(chat, "ready-source", "", logger,
+            TaskScheduler.FromCurrentSynchronizationContext());
+        var control = new AgentChatOutputControl();
+        SetAttached(control);
+        control.DataContext = agent;
+        await control.BrowserReadyCompleted;
+        var model = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
+        try
+        {
+            await model.InitialDisplayReady;
+            await store.OlderEntered.Task;
+            Assert.False(model.HistoryLoaded.IsCompleted);
+            Assert.False(control.HistoryLoaded.IsCompleted);
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            chat.TurnCompleted += (_, item) =>
+            {
+                if (item.Role == ChatRole.Assistant) completed.TrySetResult();
+            };
+            chat.EnqueueUserMessage("ready-source input before older EOF");
+            await completed.Task;
+            await model.DrainHistoryAsync();
+            Assert.False(control.HistoryLoaded.IsCompleted);
+            Assert.Contains(GetBrowser(control).PostedMessages,
+                message => message.Contains("ready-source input before older EOF"));
+        }
+        finally { store.OlderAllowed.TrySetResult(); }
+        await control.HistoryLoaded;
+        Assert.True(model.DisplayHistoryHydrated.IsCompletedSuccessfully);
+        Assert.True(model.LogicalHistoryCount >= 4506);
+        Assert.Equal(23, store.DisplayReads);
+        Assert.Equal(0, store.ToolReads);
+        control.DataContext = null;
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BoundedProductionSource_LivePressureReachesRuntimeAndRetiringViewReleasesCapturedWait(bool closeView)
+    {
+        var store = new GatedDisplayPrefixStore();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "bounded-pressure" },
+            NewMessages = Enumerable.Range(0, 4504)
+                .Select(index => new ChatMessage(ChatRole.User, "ordinary-" + index)).ToArray(),
+        });
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "bounded-pressure", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        });
+        using var sink = new HeldPreparationSink();
+        using var model = new ChatOutputHtmlModel([], chat.RunningItems, () => false, sink);
+        await model.AttachDisplayHistoryAsync(Assert.IsType<AgentChatPresentationSource>(chat.PresentationSource));
+        await model.InitialDisplayReady;
+        await store.OlderEntered.Task;
+        try
+        {
+            sink.Armed = 1;
+            chat.History.Add(new() { Role = ChatRole.User, Contents = [new TextContent("park-boundary")] });
+            await sink.Entered.Task;
+            chat.History.AddRange(Enumerable.Range(0, 4097).Select(index => new AgentChatHistoryItem
+            {
+                Role = ChatRole.User, Contents = [new TextContent("live-pressure-" + index)],
+            }).ToArray());
+            var pressure = chat.History.WaitForProjectionCapacityAsync();
+            Assert.False(pressure.IsCompleted);
+            Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+            if (closeView)
+            {
+                model.Dispose();
+                await pressure.WaitAsync(TestContext.Current.CancellationToken);
+                Assert.False(sink.Allowed.IsSet);
+                Assert.False(store.OlderAllowed.Task.IsCompleted);
+            }
+            else
+            {
+                sink.Allowed.Set();
+                await pressure;
+                await model.DrainHistoryAsync();
+                Assert.Equal(8602, model.LogicalHistoryCount);
+                Assert.Contains(sink.Recorded.Commands,
+                    command => command.Content?.Contains("live-pressure-4096", StringComparison.Ordinal) == true);
+                Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+            }
+        }
+        finally
+        {
+            sink.Allowed.Set();
+            store.OlderAllowed.TrySetResult();
+        }
+        if (!closeView) await model.DisplayHistoryHydrated;
+        model.Dispose();
+        await model.HistoryProjectionSettled;
+        await chat.History.WaitForProjectionCapacityAsync();
+    }
+
+    private sealed class HeldPreparationSink : IChatOutputHtmlSink, IDisposable
+    {
+        internal int Armed;
+        internal RecordingChatOutputHtmlSink Recorded { get; } = new();
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ManualResetEventSlim Allowed { get; } = new();
+        public Action PrepareUpdateContent(string path, ChatOutputUpdateLocation location, string content)
+        {
+            if (content.Contains("park-boundary", StringComparison.Ordinal) && Interlocked.Exchange(ref this.Armed, 0) != 0)
+            {
+                Assert.False(Avalonia.Threading.Dispatcher.UIThread.CheckAccess());
+                this.Entered.TrySetResult();
+                // Deliberately park only pure preparation on the projection worker, never the UI.
+                this.Allowed.Wait();
+            }
+            return () => this.Recorded.UpdateContent(path, location, content);
+        }
+        public void UpdateContent(string path, ChatOutputUpdateLocation location, string content)
+            => this.Recorded.UpdateContent(path, location, content);
+        public void RemoveContent(string path) => this.Recorded.RemoveContent(path);
+        public void MoveContent(ChatOutputContentMove move) => this.Recorded.MoveContent(move);
+        public void PatchToolContent(ChatOutputToolContentPatch patch) => this.Recorded.PatchToolContent(patch);
+        public void ScrollToBottom() { }
+        public void Dispose() => this.Allowed.Dispose();
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BoundedProductionSource_RecentReadyRuntimeRemainsInteractiveWhileOlderDisplayReadIsHeld(bool interrupt)
+    {
+        var store = new GatedDisplayPrefixStore();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "bounded-control" },
+            NewMessages = Enumerable.Range(0, 4504)
+                .Select(index => new ChatMessage(ChatRole.User, "ordinary-" + index)).ToArray(),
+        });
+        var client = interrupt ? new DeterministicTestChatClient() : null;
+        var interrupted = client?.EnqueueStreamingResponse(isDisposalReady: false);
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "bounded-control", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+            ClientOverride = client,
+        });
+        using var progress = new AgentStartupProgress(useBoundedHistory: true);
+        progress.Observe(chat);
+        Assert.Empty(progress.History);
+        var control = new AgentChatOutputControl();
+        SetAttached(control);
+        control.DataContext = progress;
+        await control.BrowserReadyCompleted;
+        var model = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
+        using var logger = new ObservableLoggerFactory();
+        await using var agent = new AgentViewModel(new()
+        {
+            AgentChat = chat, DisplayName = "bounded", Description = "", LoggerFactory = logger,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(), StartupProgress = progress,
+        });
+        try
+        {
+            await model.InitialDisplayReady;
+            await store.OlderEntered.Task;
+            Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+            Assert.Contains(GetBrowser(control).PostedMessages, message => message.Contains("ordinary-4503"));
+            progress.CompleteReady(agent);
+            Assert.True(progress.Conversation.IsReady);
+            Assert.False(progress.Conversation.IsInputGated);
+            if (interrupt)
+            {
+                var input = Assert.IsType<InputQueueViewModel>(progress.Conversation.InputQueue);
+                var queue = ((IAgentChat)chat).InputQueues.DefaultQueue;
+                var applied = await input.AppendToQueueAsync(queue.Snapshot.QueueId,
+                    [new TextContent("interrupt an actual active provider request")]);
+                Assert.Equal(AgentInputQueueCommandStatus.Applied, applied.Status);
+                await interrupted!.WaitForClaimedAsync(TestContext.Current.CancellationToken);
+                Assert.Contains(client!.LastRequestMessages,
+                    message => message.Text == "interrupt an actual active provider request");
+                Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+                await chat.InterruptAsync(TestContext.Current.CancellationToken);
+                await interrupted.WaitForDisposalStartedAsync(TestContext.Current.CancellationToken);
+                var cleanup = interrupted.WaitForDisposalAsync(TestContext.Current.CancellationToken);
+                Assert.False(cleanup.IsCompleted);
+                Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+                interrupted.ReleaseDisposal();
+                await cleanup;
+                await chat.WaitForProviderCleanupAsync(TestContext.Current.CancellationToken);
+                Assert.Equal(1, interrupted.DisposalCount);
+                var resumed = client.EnqueueStreamingResponse();
+                resumed.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant,
+                    "foreground accepted before older EOF"));
+                resumed.Complete();
+            }
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            chat.TurnCompleted += (_, item) =>
+            {
+                if (item.Role == ChatRole.Assistant) completed.TrySetResult();
+            };
+            chat.EnqueueUserMessage("foreground accepted before older EOF");
+            await completed.Task;
+            await model.DrainHistoryAsync();
+            Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+            Assert.Same(model, GetOutputModel(control));
+            Assert.Contains(GetBrowser(control).PostedMessages,
+                message => message.Contains("foreground accepted before older EOF"));
+        }
+        finally
+        {
+            interrupted?.ReleaseDisposal();
+            store.OlderAllowed.TrySetResult();
+        }
+        await model.DisplayHistoryHydrated;
+        Assert.True(model.LogicalHistoryCount >= 4506);
+        Assert.Equal(23, store.DisplayReads);
+        Assert.Equal(0, store.ToolReads);
+        control.DataContext = null;
+    }
+
+    [AvaloniaFact]
+    public async Task BoundedProductionSource_StructuralEditsSurviveTheHeldOriginalPageAndReachExactOrdinaryEof()
+    {
+        var store = new GatedDisplayPrefixStore();
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = "structural-control" },
+            NewMessages = Enumerable.Range(0, 4504)
+                .Select(index => new ChatMessage(ChatRole.User, "ordinary-" + index)).ToArray(),
+        });
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = "structural-control", ConfiguredStore = store,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            AgentDefinition = CreateAgentDefinition(),
+        });
+        using var progress = new AgentStartupProgress(useBoundedHistory: true);
+        progress.Observe(chat);
+        var control = new AgentChatOutputControl();
+        SetAttached(control);
+        control.DataContext = progress;
+        await control.BrowserReadyCompleted;
+        var model = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
+        try
+        {
+            await model.InitialDisplayReady;
+            await store.OlderEntered.Task;
+            var retained = model.HistorySlots[^1].Model;
+            chat.History.Replace(0, new() { Role = ChatRole.User, Contents = [new TextContent("revised complete first")] });
+            chat.History.Insert(1, new() { Role = ChatRole.User, Contents = [new TextContent("inserted complete first")] });
+            chat.History.Move(0, 4504);
+            chat.History.RemoveAt(1);
+            await model.DrainHistoryAsync();
+            Assert.False(model.DisplayHistoryHydrated.IsCompleted);
+            Assert.Equal(4504, model.LogicalHistoryCount);
+            Assert.Same(retained, model.HistorySlots[^2].Model);
+            Assert.Contains(GetBrowser(control).PostedMessages, message => message.Contains("revised complete first"));
+            store.OlderAllowed.TrySetResult();
+            await model.DisplayHistoryHydrated;
+            var contents = await model.CaptureCanonicalDisplayHistoryAsync();
+            Assert.Equal(new[] { "inserted complete first" }
+                .Concat(Enumerable.Range(2, 4502).Select(index => "ordinary-" + index))
+                .Append("revised complete first"),
+                contents.Select(item => Assert.IsType<TextContent>(Assert.Single(item.Contents)).Text));
+            Assert.Same(retained, model.HistorySlots[^2].Model);
+            Assert.Equal(0, store.ToolReads);
+        }
+        finally
+        {
+            store.OlderAllowed.TrySetResult();
+            control.DataContext = null;
+        }
+    }
+
+    private class GatedDisplayPrefixStore : IAgentPersistenceStore, IAgentDisplayHistoryPrefixStore
+    {
+        protected readonly InMemoryAgentPersistenceStore inner = new();
+        internal TaskCompletionSource OlderEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource OlderAllowed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool HoldRuntimeRestore { get; init; }
+        internal TaskCompletionSource RuntimeRestoreEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource RuntimeRestoreAllowed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int DisplayReads;
+        internal int ToolReads;
+        internal bool HoldToolReads { get; init; }
+        internal Exception? ToolFailure { get; init; }
+        internal Exception? ReleaseFailure;
+        internal bool HoldToolReadRetirement { get; init; }
+        internal TaskCompletionSource ToolReadCancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ToolReadRetirementAllowed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int MaximumConcurrentToolReads;
+        private int concurrentToolReads;
+        internal int MaximumRequestedMessages;
+        internal int MaximumRequestedBytes;
+        internal TaskCompletionSource ToolReadEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ToolReadAllowed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ValueTask StoreAsync(StoreRequestAgent request, CancellationToken cancellationToken = default)
+            => this.inner.StoreAsync(request, cancellationToken);
+        public ValueTask<PersistedAgent?> RestoreAsync(RestoreRequest request, CancellationToken cancellationToken = default)
+            => this.inner.RestoreAsync(request, cancellationToken);
+        public ValueTask<ChatMessage[]> ReadMessagesAsync(ReadMessagesRequest request, CancellationToken cancellationToken = default)
+            => this.inner.ReadMessagesAsync(request, cancellationToken);
+        public async ValueTask<AgentDisplayRestoreMessage[]> ReadDisplayRestoreAsync(AgentDisplayHistorySnapshot snapshot, CancellationToken cancellationToken = default)
+        {
+            if (this.HoldRuntimeRestore)
+            {
+                this.RuntimeRestoreEntered.TrySetResult();
+                await this.RuntimeRestoreAllowed.Task.WaitAsync(cancellationToken);
+            }
+            return await this.inner.ReadDisplayRestoreAsync(snapshot, cancellationToken);
+        }
+        public ValueTask<AgentDisplayHistoryPage> ReadDisplayOccurrencesAsync(AgentDisplayHistorySnapshot snapshot, IReadOnlyList<AgentDisplayHistoryPosition> positions, CancellationToken cancellationToken = default)
+            => this.inner.ReadDisplayOccurrencesAsync(snapshot, positions, cancellationToken);
+        public ValueTask AddSubAgentLinkAsync(string parentSessionId, string childSessionId, CancellationToken cancellationToken = default)
+            => this.inner.AddSubAgentLinkAsync(parentSessionId, childSessionId, cancellationToken);
+        public ValueTask<IReadOnlyList<AgentSessionId>> ReadSubAgentChildIdsAsync(string parentSessionId, CancellationToken cancellationToken = default)
+            => this.inner.ReadSubAgentChildIdsAsync(parentSessionId, cancellationToken);
+        public ValueTask<AgentDisplayHistorySnapshot> OpenDisplayHistoryAsync(ReadMessagesRequest request, CancellationToken cancellationToken = default)
+            => this.inner.OpenDisplayHistoryAsync(request, cancellationToken);
+        public async ValueTask<AgentDisplayHistoryPage> ReadDisplayHistoryAsync(ReadAgentDisplayHistoryRequest request, CancellationToken cancellationToken = default)
+        {
+            this.MaximumRequestedMessages = Math.Max(this.MaximumRequestedMessages, request.MaximumMessages);
+            this.MaximumRequestedBytes = Math.Max(this.MaximumRequestedBytes, request.MaximumBytes);
+            if (Interlocked.Increment(ref this.DisplayReads) == 2)
+            {
+                this.OlderEntered.TrySetResult();
+                await this.OlderAllowed.Task.WaitAsync(cancellationToken);
+            }
+            return await this.inner.ReadDisplayHistoryAsync(request, cancellationToken);
+        }
+        public ValueTask<AIContent> ReadDisplayToolPayloadAsync(ReadAgentDisplayToolPayloadRequest request, CancellationToken cancellationToken = default)
+            => this.ReadToolAsync(token => this.inner.ReadDisplayToolPayloadAsync(request, token), cancellationToken);
+
+        protected async ValueTask<AIContent> ReadToolAsync(Func<CancellationToken, ValueTask<AIContent>> read, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref this.ToolReads);
+            var concurrent = Interlocked.Increment(ref this.concurrentToolReads);
+            this.MaximumConcurrentToolReads = Math.Max(this.MaximumConcurrentToolReads, concurrent);
+            try
+            {
+                if (this.HoldToolReads)
+                {
+                    this.ToolReadEntered.TrySetResult();
+                    await this.ToolReadAllowed.Task.WaitAsync(cancellationToken);
+                }
+                if (this.ToolFailure is { } failure) throw failure;
+                return await read(cancellationToken);
+            }
+            finally
+            {
+                if (this.HoldToolReadRetirement && cancellationToken.IsCancellationRequested)
+                {
+                    this.ToolReadCancelled.TrySetResult();
+                    await this.ToolReadRetirementAllowed.Task;
+                }
+                Interlocked.Decrement(ref this.concurrentToolReads);
+            }
+        }
+        public async ValueTask ReleaseDisplayHistoryAsync(AgentDisplayHistorySnapshot snapshot, CancellationToken cancellationToken = default)
+        {
+            await this.inner.ReleaseDisplayHistoryAsync(snapshot, cancellationToken);
+            if (Interlocked.Exchange(ref this.ReleaseFailure, null) is { } failure) throw failure;
+        }
+    }
+
+    private sealed class CanonicalSearchStore : GatedDisplayPrefixStore, IAgentCanonicalHistoryStore
+    {
+        private IAgentCanonicalHistoryStore Canonical => this.inner;
+        public ValueTask<AgentCanonicalHistoryHead?> ReadCanonicalHeadAsync(string sessionId, CancellationToken cancellationToken = default)
+            => this.Canonical.ReadCanonicalHeadAsync(sessionId, cancellationToken);
+        public ValueTask<AgentCanonicalHistoryHead> ClaimCanonicalWriterAsync(string sessionId, AgentCanonicalHistoryHead? expected, Guid writerId, CancellationToken cancellationToken = default)
+            => this.Canonical.ClaimCanonicalWriterAsync(sessionId, expected, writerId, cancellationToken);
+        public ValueTask<AgentCanonicalHistoryHead> CommitCanonicalHistoryAsync(AgentCanonicalHistoryWrite request, CancellationToken cancellationToken = default)
+            => this.Canonical.CommitCanonicalHistoryAsync(request, cancellationToken);
+        public ValueTask<AgentCanonicalHistoryHead> DiscardTransientCanonicalHistoryAsync(AgentCanonicalHistoryHead head, CancellationToken cancellationToken = default)
+            => this.Canonical.DiscardTransientCanonicalHistoryAsync(head, cancellationToken);
+        public ValueTask<AgentDisplayHistorySnapshot> OpenCanonicalSnapshotAsync(string sessionId, AgentCanonicalHistoryCursor cursor, CancellationToken cancellationToken = default)
+            => this.Canonical.OpenCanonicalSnapshotAsync(sessionId, cursor, cancellationToken);
+        public ValueTask<AgentDisplayHistoryPage> ReadCanonicalPageAsync(ReadAgentDisplayHistoryRequest request, CancellationToken cancellationToken = default)
+            => this.Canonical.ReadCanonicalPageAsync(request, cancellationToken);
+        public ValueTask<AgentCanonicalHistoryChange[]> ReadCanonicalChangesAsync(string sessionId, AgentCanonicalHistoryCursor after, AgentCanonicalHistoryCursor through, int maximumChanges = 64, CancellationToken cancellationToken = default)
+            => this.Canonical.ReadCanonicalChangesAsync(sessionId, after, through, maximumChanges, cancellationToken);
+        public ValueTask<ChatMessage> ReadCanonicalMessageAsync(string sessionId, Guid streamId, AgentCanonicalHistoryOccurrence occurrence, CancellationToken cancellationToken = default)
+            => this.Canonical.ReadCanonicalMessageAsync(sessionId, streamId, occurrence, cancellationToken);
+        public ValueTask<AIContent> ReadCanonicalToolAsync(string sessionId, Guid streamId, AgentDisplayToolPayloadReference payload, CancellationToken cancellationToken = default)
+            => this.ReadToolAsync(token => this.Canonical.ReadCanonicalToolAsync(sessionId, streamId, payload, token), cancellationToken);
+    }
+
+    [AvaloniaFact]
+    public async Task StartupReady_PreservesPageScrollLockAndBufferedStatusWithoutReloadingTheModel()
+    {
+        await using var chat = await AgentFactory.CreateAgentChatAsync(
+            new() { AgentDefinition = CreateAgentDefinition() });
+        using var progress = new AgentStartupProgress();
+        progress.Observe(chat);
+        var control = new AgentChatOutputControl();
+        SetAttached(control);
+        control.DataContext = progress;
+        await control.HistoryLoaded;
+        var model = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
+        await model.DrainHistoryAsync();
+        var browser = GetBrowser(control);
+        browser.FireMessage("""{"type":"scrollState","atBottom":false}""");
+        control.UpdateStatus(AgentStatusField.Intent, "retained startup intent");
+        browser.PostedMessages.Clear();
+        using var logger = new ObservableLoggerFactory();
+        await using var agent = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = chat, DisplayName = "scroll", Description = "", LoggerFactory = logger,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(), StartupProgress = progress,
+        });
+        progress.CompleteReady(agent);
+        await model.DrainHistoryAsync();
+        Assert.Same(model, GetOutputModel(control));
+        Assert.False(agent.AutoScrollEnabled);
+        Assert.Equal("retained startup intent",
+            Assert.IsType<AgentChatStatusLineViewModel>(agent.ConversationDetail.StatusLine).IntentDisplay);
+        Assert.DoesNotContain(browser.PostedMessages, message =>
+        {
+            using var document = JsonDocument.Parse(message);
+            return document.RootElement.GetProperty("type").GetString() == "scroll";
+        });
+        control.DataContext = null;
+    }
+
+    [AvaloniaFact]
+    public async Task StartupRetirement_HiddenAttachedControl_DoesNotReactivateOnBrowserReady()
+    {
+        using var progress = new AgentStartupProgress();
+        progress.Report("retirement", "owner-decision");
+        var control = new AgentChatOutputControl();
+        var browser = GetBrowser(control);
+        SetAttached(control);
+        control.DataContext = progress;
+        await control.HistoryLoaded;
+        control.IsVisible = false;
+        progress.Dispose();
+        var messageCount = browser.PostedMessages.Count;
+        browser.LoadShell(ReadShellHtml());
+        await control.BrowserReadyCompleted;
+        Assert.DoesNotContain(browser.PostedMessages.Skip(messageCount),
+            message => message.Contains("Waiting for your owner selection", StringComparison.Ordinal));
+        progress.Report("late", "owner-decision");
+        Assert.Empty(progress.RunningItems);
+        control.DataContext = null;
+    }
+
+    [AvaloniaFact]
+    public async Task AgentChatOutput_ConstructingChat_ShowsAuthorizationActionsBeforeLeasePublication()
+    {
+        using var progress = new AgentStartupProgress();
+        progress.Report("Research assistant", "remote-flight-chat-acquisition");
+        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new GatedStartupStore(release.Task);
+        await using var factory = new AgentChatFactory(store, new AgentServices(),
+            TaskScheduler.FromCurrentSynchronizationContext());
+        using var attempt = new AgentChatAcquisitionProgress("pending-html", chat =>
+        {
+            progress.Observe(chat);
+            observed.TrySetResult();
+        });
+        var acquisition = factory.GetOrCreateAsync(new AgentSessionId("pending-html"), CreateAgentDefinition());
+        await observed.Task;
+        try
+        {
+            var control = new AgentChatOutputControl();
+            var browser = GetBrowser(control);
+            SetAttached(control);
+            control.DataContext = progress;
+            await control.HistoryLoaded;
+            Assert.False(acquisition.IsCompleted);
+            Assert.Empty(factory.RunningSessions);
+            Assert.Contains(browser.PostedMessages, message =>
+                message.Contains("Loading session and history", StringComparison.Ordinal)
+                && message.Contains("Research assistant", StringComparison.Ordinal));
+            await using var authorization = await AgentChatAcquisitionProgress.WaitingForAuthorizationAsync(
+                "Example MCP", _ => Task.CompletedTask);
+            await GetOutputModel(control)!.DrainHistoryAsync();
+            Assert.Contains(browser.PostedMessages, message =>
+                message.Contains("Example MCP", StringComparison.Ordinal)
+                && message.Contains("Open sign-in", StringComparison.Ordinal)
+                && message.Contains("Cancel startup", StringComparison.Ordinal)
+                && message.Contains("phantom-startup:", StringComparison.Ordinal));
+            control.DataContext = null;
+        }
+        finally { release.TrySetResult(); }
+        await using var lease = await acquisition;
+        Assert.Single(factory.RunningSessions);
+    }
+
+    private sealed class GatedStartupStore(Task release) : IAgentPersistenceStore
+    {
+        private readonly InMemoryAgentPersistenceStore inner = new();
+        public ValueTask StoreAsync(StoreRequestAgent request, CancellationToken cancellationToken = default)
+            => this.inner.StoreAsync(request, cancellationToken);
+        public async ValueTask<PersistedAgent?> RestoreAsync(RestoreRequest request, CancellationToken cancellationToken = default)
+        {
+            await release.WaitAsync(cancellationToken);
+            return await this.inner.RestoreAsync(request, cancellationToken);
+        }
+        public ValueTask<ChatMessage[]> ReadMessagesAsync(ReadMessagesRequest request, CancellationToken cancellationToken = default)
+            => this.inner.ReadMessagesAsync(request, cancellationToken);
+        public ValueTask AddSubAgentLinkAsync(string parentSessionId, string childSessionId, CancellationToken cancellationToken = default)
+            => this.inner.AddSubAgentLinkAsync(parentSessionId, childSessionId, cancellationToken);
+        public ValueTask<IReadOnlyList<AgentSessionId>> ReadSubAgentChildIdsAsync(string parentSessionId, CancellationToken cancellationToken = default)
+            => this.inner.ReadSubAgentChildIdsAsync(parentSessionId, cancellationToken);
+    }
+
+    [AvaloniaFact]
+    public async Task AgentChatOutput_StartupBeforeAcquisition_RendersNamedOrdinaryHtml()
+    {
+        var progress = new AgentStartupProgress();
+        progress.Report("Research assistant", "owner-decision");
+        var control = new AgentChatOutputControl();
+        var browser = GetBrowser(control);
+        SetAttached(control);
+        control.DataContext = progress;
+        await control.HistoryLoaded;
+
+        Assert.Contains(browser.PostedMessages, message => message.Contains("Waiting for your owner selection", StringComparison.Ordinal));
+        Assert.Contains(browser.PostedMessages, message => message.Contains("Research assistant", StringComparison.Ordinal));
+        progress.Report("Research assistant", "remote-flight-chat-acquisition");
+        await GetOutputModel(control)!.DrainHistoryAsync();
+        Assert.Contains(browser.PostedMessages, message => message.Contains("Loading session and history", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void ChatOutputShellHtml_ContainsAnchorClickInterceptor()
     {
@@ -27,7 +1262,7 @@ public sealed class AgentChatOutputControlTests
         var html = ReadShellHtml();
 
         Assert.Contains("closest(\"a[href]\")", html, StringComparison.Ordinal);
-        Assert.Contains("postToHost({ type: \"openUrl\", url: anchor.href })", html, StringComparison.Ordinal);
+        Assert.Contains("postToHost({ type: \"openUrl\", url: href, assistantRunId:", html, StringComparison.Ordinal);
         Assert.Contains("e.preventDefault()", html, StringComparison.Ordinal);
     }
 
@@ -66,9 +1301,10 @@ public sealed class AgentChatOutputControlTests
     {
         var html = ReadShellHtml();
 
-        Assert.Contains("host.appendChild(makeButton(message));", html, StringComparison.Ordinal);
-        Assert.Contains("querySelector(\":scope > .chat-header\")", html, StringComparison.Ordinal);
-        Assert.Contains("header.querySelector(\":scope > .chat-meta\")", html, StringComparison.Ordinal);
+        Assert.Contains("InlineToolSegmentGutter.rememberButton(message, \"usage-gutter-btn\", button);", html, StringComparison.Ordinal);
+        Assert.Contains("host.appendChild(button);", html, StringComparison.Ordinal);
+        Assert.Contains("directChild(message, \"chat-header\")", html, StringComparison.Ordinal);
+        Assert.Contains("meta: directChild(header, \"chat-meta\")", html, StringComparison.Ordinal);
         Assert.Contains(".chat-content.chat-usage", html, StringComparison.Ordinal);
         Assert.DoesNotContain(".chat-usage-marker { display: none; }", html, StringComparison.Ordinal);
     }
@@ -78,9 +1314,9 @@ public sealed class AgentChatOutputControlTests
     {
         var html = ReadShellHtml();
         Assert.DoesNotContain("header.hidden = false", html, StringComparison.Ordinal);
-        Assert.Contains("var host = header.hidden", html, StringComparison.Ordinal);
-        Assert.Contains("message.querySelector(\":scope > .chat-contents > .chat-tool-group-actions\")", html, StringComparison.Ordinal);
-        Assert.Contains("message.querySelector(\":scope > .chat-contents\")", html, StringComparison.Ordinal);
+        Assert.Contains("value.header?.hidden ? origins.get(value.contents)?.localHost || value.contents : value.meta", html, StringComparison.Ordinal);
+        Assert.Contains("var host = InlineToolSegmentGutter.defaultHost(message);", html, StringComparison.Ordinal);
+        Assert.Contains("directChild(message, \"chat-contents\")", html, StringComparison.Ordinal);
         Assert.Contains("postToHost({", html, StringComparison.Ordinal);
         Assert.Contains("type: \"inspect\"", html, StringComparison.Ordinal);
         Assert.Contains("CopyGutter.init(document)", html, StringComparison.Ordinal);
@@ -91,8 +1327,10 @@ public sealed class AgentChatOutputControlTests
     {
         var html = ReadShellHtml();
         Assert.Contains("prefers-reduced-motion: reduce", html, StringComparison.Ordinal);
-        Assert.Contains(".tool-active-indicator { animation: none; }", html, StringComparison.Ordinal);
-        Assert.Contains("animation: tool-active-pulse", html, StringComparison.Ordinal);
+        Assert.Contains(".tool-invocation-dot { opacity: 1 !important; }", html, StringComparison.Ordinal);
+        Assert.DoesNotContain("animation: tool-active-pulse", html, StringComparison.Ordinal);
+        Assert.Contains("document.hidden || media.matches || !slots.size", html, StringComparison.Ordinal);
+        Assert.Contains("document.documentElement.dataset.activityFrame = phase", html, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -100,11 +1338,13 @@ public sealed class AgentChatOutputControlTests
     {
         var html = ReadShellHtml();
 
-        Assert.Contains("var leader = runId && Array.from(document.querySelectorAll(\"details.chat-tool-group[data-assistant-run-id]\"))", html, StringComparison.Ordinal);
+        Assert.Contains("var leader = state.run && ToolRunIndex.leader(state.run);", html, StringComparison.Ordinal);
         Assert.Contains("var host = leader && leader.previousElementSibling;", html, StringComparison.Ordinal);
-        Assert.Contains("var ids = new Set(targets.map(function (target) { return target.id; }));", html, StringComparison.Ordinal);
-        Assert.Contains("if (!ids.has(button.getAttribute(\"data-segment-target-id\"))) { button.remove(); }", html, StringComparison.Ordinal);
-        Assert.Contains("if (button.parentElement !== host) { button.remove(); }", html, StringComparison.Ordinal);
+        Assert.Contains("var button = buttons.get(id), target = targets.get(id);", html, StringComparison.Ordinal);
+        Assert.Contains("if (button) { return; }", html, StringComparison.Ordinal);
+        Assert.Contains("buttons.delete(id); button.remove();", html, StringComparison.Ordinal);
+        Assert.Contains("button.parentElement !== host) { host.appendChild(button); }", html, StringComparison.Ordinal);
+        Assert.DoesNotContain("document.querySelectorAll(\".\" + buttonClass", html, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -114,6 +1354,18 @@ public sealed class AgentChatOutputControlTests
         var html = ReadShellHtml();
 
         Assert.DoesNotContain("DetailsGutter.init", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ChatOutputShellHtml_VirtualResultReplacement_PreservesTargetAndDescendantExpansion()
+    {
+        var html = ReadShellHtml();
+        var capture = html.IndexOf("if (target.matches(\"details[id]\"))", StringComparison.Ordinal);
+        var target = html.IndexOf("openDetails.set(target.id, target.open);", capture, StringComparison.Ordinal);
+        var descendants = html.IndexOf("target.querySelectorAll(\"details[id]\")", target, StringComparison.Ordinal);
+        var replace = html.IndexOf("target.outerHTML = command.content;", descendants, StringComparison.Ordinal);
+        var restore = html.IndexOf("details.open = open;", replace, StringComparison.Ordinal);
+        Assert.True(capture >= 0 && target > capture && descendants > target && replace > descendants && restore > replace);
     }
 
     [Fact]
@@ -561,11 +1813,8 @@ public sealed class AgentChatOutputControlTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public async Task AgentChatOutputControl_IncrementalMessageAfterInitial_DoesNotStartNewBatch()
+    public async Task AgentChatOutputControl_IncrementalMessageAfterInitial_UsesOneBoundedBatch()
     {
-        // Verify that messages appended after the initial load are not batched —
-        // they go through the normal single-message path. The batch count must remain at 2
-        // (1 from OnBrowserReady + 1 from history chunk).
         var chat = await AgentFactory.CreateAgentChatAsync(
             new CreateAgentChatRequest { AgentDefinition = CreateAgentDefinition() });
         chat.History.Add(new AgentChatHistoryItem { Role = ChatRole.User, Contents = [new TextContent("hello")] });
@@ -587,11 +1836,11 @@ public sealed class AgentChatOutputControlTests
         await control.HistoryLoaded;
         Assert.Equal(2, browser.BatchCount);
 
-        // Add a message incrementally — this must not open a new batch.
         browser.PostedMessages.Clear();
         chat.History.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, Contents = [new TextContent("reply")] });
+        await GetOutputModel(control)!.DrainHistoryAsync();
 
-        Assert.Equal(2, browser.BatchCount); // Still 2; no extra batch for incremental adds.
+        Assert.Equal(3, browser.BatchCount);
         Assert.True(browser.PostedMessages.Count > 0, "Expected incremental update messages.");
     }
 
@@ -638,9 +1887,7 @@ public sealed class AgentChatOutputControlTests
     [AvaloniaFact(Timeout = 15_000)]
     public async Task OnBrowserReady_WhenHistoryPopulatedAfterBrowserReady_RendersPersistedMessages()
     {
-        // #1009: the WebView can report Ready before persistence finishes loading history. The
-        // control must wait for AgentViewModel.HistoryPopulated before snapshotting History so the
-        // persisted messages are rendered even though Ready fired first.
+        // Startup diagnostics render immediately while the live model reconciles later history.
         var chat = await AgentFactory.CreateAgentChatAsync(
             new CreateAgentChatRequest { AgentDefinition = CreateAgentDefinition() });
         using var loggerFactory = new ObservableLoggerFactory();
@@ -649,6 +1896,11 @@ public sealed class AgentChatOutputControlTests
         // Simulate a session whose history is still loading when the browser becomes ready.
         var historyPopulated = new TaskCompletionSource();
         viewModel.SetHistoryPopulatedForTest(historyPopulated.Task);
+        chat.CreateRunningItem(new AgentChatHistoryItem
+        {
+            Role = AgentChatHistoryItem.DiagnosticChatRole,
+            Contents = [new TextContent("Waiting for your authorization: GitHub")],
+        });
 
         var control = new AgentChatOutputControl();
         var browser = GetBrowser(control);
@@ -656,9 +1908,9 @@ public sealed class AgentChatOutputControlTests
 
         // Fire the ready path before history is available.
         control.DataContext = viewModel;
+        await GetOutputModel(control)!.DrainHistoryAsync();
 
-        // Nothing should be rendered yet: the snapshot is deferred until HistoryPopulated completes.
-        Assert.Equal(0, CountUpdateCommands(browser));
+        Assert.Contains(browser.PostedMessages, message => message.Contains("Waiting for your authorization", StringComparison.Ordinal));
         Assert.False(control.HistoryLoaded.IsCompleted);
 
         // History becomes available, then persistence signals completion.
@@ -671,6 +1923,8 @@ public sealed class AgentChatOutputControlTests
 
         // The persisted messages are now rendered.
         Assert.True(CountUpdateCommands(browser) > 0, "Expected persisted history to be rendered after HistoryPopulated completed.");
+        Assert.Single(browser.PostedMessages, message => message.Contains("one", StringComparison.Ordinal)
+            && message.Contains("chat-text", StringComparison.Ordinal));
     }
 
     [AvaloniaFact(Timeout = 15_000)]
@@ -759,6 +2013,7 @@ public sealed class AgentChatOutputControlTests
             Role = ChatRole.Assistant,
             Contents = [new TextContent("complete text")],
         };
+        await GetOutputModel(control)!.DrainHistoryAsync();
 
         Assert.Single(
             browser.PostedMessages,
@@ -787,10 +2042,10 @@ public sealed class AgentChatOutputControlTests
 
         control.DataContext = viewModel;
         var firstGeneration = GetActiveOutputGeneration(control);
+        browser.PostedMessages.Clear();
         browser.FireReady();
         var latestGeneration = GetActiveOutputGeneration(control);
         Assert.NotEqual(firstGeneration, latestGeneration);
-        browser.PostedMessages.Clear();
 
         historyPopulated.SetResult();
         await control.HistoryLoaded;
@@ -846,6 +2101,7 @@ public sealed class AgentChatOutputControlTests
 
         var currentModel = Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control));
         Assert.NotSame(losingCandidate, currentModel);
+        await Assert.IsType<ChatOutputHtmlModel>(losingCandidate).HistoryProjectionSettled;
         var disposedTargets = Assert.IsType<RunningChatItemHtmlModel[]>(losingTargets);
         Assert.Empty(Assert.IsType<ChatOutputHtmlModel>(losingCandidate).RunningModels);
         Assert.All(disposedTargets, target =>
@@ -868,6 +2124,7 @@ public sealed class AgentChatOutputControlTests
             Role = ChatRole.Assistant,
             Contents = [new TextContent("current generation only")],
         };
+        await currentModel.DrainHistoryAsync();
         var currentGeneration = GetActiveOutputGeneration(control);
         Assert.Single(
             browser.PostedMessages,
@@ -930,6 +2187,7 @@ public sealed class AgentChatOutputControlTests
             path = activeRunningId,
             generation = activeGeneration,
         }));
+        await activeModel.DrainHistoryAsync();
         Assert.Contains(browser.PostedMessages, message =>
             IsCommand(message, "update", activeGeneration, contentFragment: "chat-running-item"));
     }
@@ -1162,6 +2420,20 @@ public sealed class AgentChatOutputControlTests
             $"Expected scroll (index {scrollIndex}) to appear after all update messages (last update index {lastUpdateIndex}).");
     }
 
+    [AvaloniaFact]
+    public void RendererScrollToBottom_PostsPassiveFollowRequest()
+    {
+        var control = new AgentChatOutputControl();
+        var browserField = typeof(AgentChatOutputControl)
+            .GetField("browser", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(browserField);
+        var browser = Assert.IsType<HeadlessControllableBrowser>(browserField.GetValue(control));
+
+        control.ScrollToBottom();
+
+        Assert.Contains(ChatOutputBrowserCommands.ScrollAutomatically(), browser.PostedMessages);
+    }
+
     [Trait("Category", "SlowLayout")]
     [AvaloniaFact(Timeout = 15_000)]
     public async Task AutoScrollEnabled_SetToTrue_PostsScrollCommandToBrowser()
@@ -1203,6 +2475,7 @@ public sealed class AgentChatOutputControlTests
                 catch (JsonException) { return false; }
             }),
             "Expected a 'scroll' command to be posted when AutoScrollEnabled is set to true.");
+        Assert.Contains(ChatOutputBrowserCommands.Scroll(), browser.PostedMessages);
     }
 
     [Trait("Category", "SlowLayout")]
@@ -1715,6 +2988,7 @@ public sealed class AgentChatOutputControlTests
 
             browser.PostedMessages.Clear();
             chat.History.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, Contents = [new TextContent("live-reply")] });
+            await GetOutputModel(control)!.DrainHistoryAsync();
 
             Assert.True(
                 browser.PostedMessages.Any(msg =>
@@ -1795,6 +3069,8 @@ public sealed class AgentChatOutputControlTests
                 historyNotifications.CollectionChanged -= OnCollectionChanged;
                 runningItemsNotifications.CollectionChanged -= OnCollectionChanged;
             }
+
+            await Assert.IsType<ChatOutputHtmlModel>(GetOutputModel(control)).DrainHistoryAsync();
 
             Assert.True(
                 browser.PostedMessages.Any(msg => msg.Contains("hello-live", StringComparison.Ordinal)),

@@ -12,7 +12,7 @@ namespace Phantom.Workspaces.Llm.Tests;
 /// <summary>
 /// #1485 retry: behavioural tests around <see cref="AgentChat"/> (modal accept-once via owner-side
 /// dismiss, notes, interrupt idempotence, dispose idempotence, service resolution, and tool-snapshot
-/// immutability). These pin the invariants added to <c>AgentChat</c> in this retry. All tests use a
+/// immutability). These pin the invariants added to <c>AgentChat</c> in this retry. Modal tests use a
 /// synchronous foreground scheduler so <c>PublishModal</c>/<c>PublishModalDismiss</c> and
 /// <c>RespondToModalAsync</c> execute inline — no <c>Task.Yield</c> polling loops.
 /// </summary>
@@ -384,66 +384,98 @@ public sealed class AgentChatRetryTests
             () => lease.AgentChat.InterruptAsync(cancellation.Token));
     }
 
-    [Fact]
-    public async Task InterruptAsync_ActiveTurn_CancelsTurnWithoutDisposingChat()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptAsync_ActiveTurn_CancelsTurnWithoutDisposingChat(bool holdProjection)
     {
-        var client = new DeterministicTestChatClient();
-        var subsequentTurn = client.EnqueueStreamingResponse();
-        subsequentTurn.EnqueueUpdate(
-            new ChatResponseUpdate
+        using var pump = new AgentChatForegroundContextTests.SingleThreadPump(installSynchronizationContext: true);
+        var scheduler = new SynchronizationContextTaskScheduler(pump.Context);
+        await pump.PostAsync(async () =>
+        {
+            var client = new DeterministicTestChatClient();
+            var subsequentTurn = client.EnqueueStreamingResponse();
+            subsequentTurn.EnqueueUpdate(
+                new ChatResponseUpdate
+                {
+                    Role = ChatRole.Assistant,
+                    Contents = [new TextContent("still-usable")],
+                    FinishReason = ChatFinishReason.Stop,
+                });
+            subsequentTurn.Complete();
+            await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
             {
-                Role = ChatRole.Assistant,
-                Contents = [new TextContent("still-usable")],
-                FinishReason = ChatFinishReason.Stop,
+                AgentDefinition = EchoDef,
+                ConfiguredStore = new InMemoryAgentPersistenceStore(),
+                ClientOverride = client,
+                ForegroundScheduler = scheduler,
             });
-        subsequentTurn.Complete();
-        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
-        {
-            AgentDefinition = EchoDef,
-            ConfiguredStore = new InMemoryAgentPersistenceStore(),
-            ClientOverride = client,
-            ForegroundScheduler = this.foregroundScheduler,
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var interrupted = false;
+            Task? interruptTask = null;
+            ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, _) =>
+            {
+                if (!interrupted && chat.RunningItems.Count > 0)
+                {
+                    interrupted = true;
+                    interruptTask = chat.InterruptAsync(timeout.Token);
+                }
+            };
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, _) =>
+            {
+                if (interrupted && chat.RunningItems.Count == 0)
+                {
+                    stopped.TrySetResult();
+                }
+            };
+
+            chat.EnqueueUserMessage("interrupt immediately");
+            await stopped.Task.WaitAsync(timeout.Token);
+            await interruptTask!;
+
+            Assert.Contains(
+                chat.History,
+                item => item.Contents.OfType<TextContent>().Any(content => content.Text == "Interrupted by user."));
+
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseProjection = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completionPrecedesRemoval = false;
+            chat.TurnCompleted += (_, item) =>
+            {
+                if (item.Contents.OfType<TextContent>().Any(content => content.Text == "still-usable"))
+                {
+                    completionPrecedesRemoval = chat.RunningItems.Count > 0;
+                    completed.TrySetResult();
+                }
+            };
+            ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, _) =>
+            {
+                if (completed.Task.IsCompleted && chat.RunningItems.Count == 0)
+                    removed.TrySetResult();
+            };
+            using var capacity = chat.History.RegisterProjectionCapacity(() =>
+                holdProjection && completed.Task.IsCompleted ? releaseProjection.Task : Task.CompletedTask);
+            try
+            {
+                chat.EnqueueUserMessage("next turn");
+                await completed.Task.WaitAsync(timeout.Token);
+                if (holdProjection)
+                {
+                    Assert.NotEmpty(chat.RunningItems);
+                    Assert.False(removed.Task.IsCompleted);
+                }
+            }
+            finally { releaseProjection.TrySetResult(); }
+            await removed.Task.WaitAsync(timeout.Token);
+
+            // History promotion is not terminal cleanup, even on the owner thread.
+            Assert.Equal(pump.ThreadId, Environment.CurrentManagedThreadId);
+            Assert.True(completionPrecedesRemoval);
+            Assert.Empty(chat.RunningItems);
+            return true;
         });
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var interrupted = false;
-        Task? interruptTask = null;
-        ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, _) =>
-        {
-            if (!interrupted && chat.RunningItems.Count > 0)
-            {
-                interrupted = true;
-                interruptTask = chat.InterruptAsync(timeout.Token);
-            }
-        };
-        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, _) =>
-        {
-            if (interrupted && chat.RunningItems.Count == 0)
-            {
-                stopped.TrySetResult();
-            }
-        };
-
-        chat.EnqueueUserMessage("interrupt immediately");
-        await stopped.Task.WaitAsync(timeout.Token);
-        await interruptTask!;
-
-        Assert.Contains(
-            chat.History,
-            item => item.Contents.OfType<TextContent>().Any(content => content.Text == "Interrupted by user."));
-
-        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        chat.TurnCompleted += (_, item) =>
-        {
-            if (item.Contents.OfType<TextContent>().Any(content => content.Text == "still-usable"))
-            {
-                completed.TrySetResult();
-            }
-        };
-        chat.EnqueueUserMessage("next turn");
-        await completed.Task.WaitAsync(timeout.Token);
-
-        Assert.Empty(chat.RunningItems);
     }
 
     [Fact]

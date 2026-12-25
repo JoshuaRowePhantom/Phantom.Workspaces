@@ -28,12 +28,12 @@ namespace Phantom.Workspaces.Tests;
 /// directly, which bypassed the factory, tripped the #1109 guard when a Copilot SDK client was
 /// resolved, and surfaced as "Failed to load agent session from manifest".
 /// </summary>
-public sealed class AgentManifestLaunchpadViewModelTests
+public sealed class AgentManifestLaunchpadViewModelTests : MainGuiTest
 {
     [AvaloniaFact(Timeout = 30_000)]
     public async Task AgentManifestSessionLauncher_NewSession_LogsToSessionMemoryAndProcessFile()
     {
-        var directory = Path.Combine(AppContext.BaseDirectory, "launch-logging-tests", Guid.NewGuid().ToString("N"));
+        var directory = MainTestStorage.Path("launch-logging-tests");
         try
         {
             using var process = HostFileLoggerFactory.Create(directory);
@@ -57,7 +57,7 @@ public sealed class AgentManifestLaunchpadViewModelTests
         finally
         {
             if (Directory.Exists(directory))
-                Directory.Delete(directory, recursive: true);
+                MainTestStorage.RequestCleanup(directory);
         }
     }
 
@@ -170,7 +170,8 @@ public sealed class AgentManifestLaunchpadViewModelTests
         ILoggerFactory? processFactory = null)
     {
         var applicationServices = processFactory is null ? null : new ApplicationServices(
-            CreateTestRunningAgentChatTable(), new AgentPersistenceStoreCache(), processFactory);
+            CreateTestRunningAgentChatTable(), new AgentPersistenceStoreCache(), processFactory,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         var viewModel = MainWindowIntegrationTests.CreateTestMainWindowViewModel(
             applicationServices: applicationServices);
         await viewModel.InitializeAsync();

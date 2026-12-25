@@ -5,6 +5,7 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Phantom.Workspaces.Agent.Gui.ViewModels.DocumentModels;
+using Phantom.Workspaces.Agent.Gui.ViewModels.Visualization;
 using Phantom.Workspaces.Transport;
 using Xunit;
 
@@ -13,12 +14,116 @@ namespace Phantom.Workspaces.Agent.Gui.Tests;
 public sealed class ChatOutputHtmlRendererTests
 {
     [Fact]
+    public void DefaultVisualizers_UnmatchedResultRetainsCompleteNativeInspectorAndPatching()
+    {
+        var factory = CompositeToolVisualizerFactory.Combine(new AgentSessionVisualizerFactory(),
+            new WorkspaceVisualizerFactory(), new CopilotToolVisualizerFactory());
+        var result = new FunctionResultContent("opaque-unmatched", "complete <value> & \"quoted\";");
+        Assert.Null(factory.Visualize(new(result)));
+        var html = ChatOutputHtmlRenderer.RenderOwnedStandaloneResult("owned", result, factory, null, out var native);
+        Assert.True(native);
+        Assert.Contains("data-chat-owned-result", html);
+        Assert.Contains("data-inspect-target", html);
+        Assert.Contains(WebUtility.HtmlEncode("complete <value> & \"quoted\";"), html);
+        var marker = "data-details-target=\"";
+        var start = html.IndexOf(marker, StringComparison.Ordinal) + marker.Length;
+        var end = html.IndexOf('"', start);
+        var inspector = WebUtility.HtmlDecode(html[start..end]).ReplaceLineEndings("\n");
+        Assert.Equal(JsonSerializer.Serialize<AIContent>(result,
+            new JsonSerializerOptions { WriteIndented = true, NewLine = "\n" }), inspector);
+        var changed = new FunctionResultContent("opaque-unmatched", "complete replacement <body> &;");
+        var patch = ChatOutputHtmlRenderer.PrepareStandaloneResultPatch("owned", 2, changed);
+        Assert.Equal("owned", patch.Path);
+        Assert.Equal("owned", patch.Occurrence);
+        Assert.Equal(JsonSerializer.Serialize<AIContent>(changed,
+            new JsonSerializerOptions { WriteIndented = true, NewLine = "\n" }), patch.InspectorJson);
+        Assert.Contains(WebUtility.HtmlEncode("complete replacement <body> &;"), patch.BodyHtml);
+    }
+
+    [Fact]
+    public void WorkspaceVisualizer_StillRecognizesKnownCallsWithoutInferringResultProvenance()
+    {
+        var factory = new WorkspaceVisualizerFactory();
+        var call = new FunctionCallContent("opaque", "view", new Dictionary<string, object?> { ["path"] = "synthetic.txt" });
+        Assert.Equal("view synthetic.txt", Assert.IsType<Summary>(factory.Visualize(new(call))).Label);
+        Assert.Null(factory.Visualize(new(new FunctionResultContent(call.CallId, "complete result"))));
+        Assert.Null(factory.Visualize(new(new FunctionCallContent("other", "unknown", null))));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("complete <tag> & \"quoted\";\r\nnext line;\nlast line;")]
+    public void PrepareToolCallPatch_PreservesCompletePayloadAndCanonicalNativeInspector(string? text)
+    {
+        var call = new FunctionCallContent("call", "read<&",
+            new Dictionary<string, object?> { ["payload"] = text, ["integer"] = 9007199254740993L })
+            { InformationalOnly = true, AdditionalProperties = new() { ["metadata"] = "complete call metadata;" } };
+        var patch = ChatOutputHtmlRenderer.PrepareToolCallPatch("pair", 7, call);
+        var expected = JsonSerializer.Serialize<AIContent>(call,
+            new JsonSerializerOptions { WriteIndented = true, NewLine = "\n" });
+        Assert.Equal(expected, patch.InspectorJson);
+        Assert.DoesNotContain("\r", patch.InspectorJson);
+        Assert.Equal("pair-call", patch.Path);
+        Assert.Equal(patch.Path, patch.Occurrence);
+        Assert.Equal(7, patch.Revision);
+        Assert.Equal("call  read&lt;&amp;(…)", patch.SummaryHtml);
+        Assert.Contains("9007199254740993", patch.BodyHtml);
+        var initial = ChatOutputHtmlRenderer.RenderToolGroup("pair", [call], null);
+        var marker = "data-details-target=\"";
+        var start = initial.IndexOf(marker, StringComparison.Ordinal) + marker.Length;
+        var end = initial.IndexOf('"', start);
+        Assert.Equal(patch.InspectorJson, WebUtility.HtmlDecode(initial[start..end]).ReplaceLineEndings("\n"));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("complete <tag> & \"quoted\";\r\nnext line;\nlast line;")]
+    public void PrepareToolResultPatch_PreservesCompletePayloadAndCanonicalNativeInspector(string? text)
+    {
+        var result = new FunctionResultContent("call", new Dictionary<string, object?>
+            { ["payload"] = text, ["integer"] = 9007199254740993L });
+        var patch = ChatOutputHtmlRenderer.PrepareToolResultPatch("pair", 7, result);
+        var expected = JsonSerializer.Serialize<AIContent>(result,
+            new JsonSerializerOptions { WriteIndented = true, NewLine = "\n" });
+        Assert.Equal(expected, patch.InspectorJson);
+        Assert.DoesNotContain("\r", patch.InspectorJson);
+        Assert.Equal("pair-result", patch.Path);
+        Assert.Equal(patch.Path, patch.Occurrence);
+        Assert.Equal(7, patch.Revision);
+        Assert.Contains("9007199254740993", patch.BodyHtml);
+        var initial = ChatOutputHtmlRenderer.RenderToolResult("pair", result);
+        var marker = "data-details-target=\"";
+        var start = initial.IndexOf(marker, StringComparison.Ordinal) + marker.Length;
+        var end = initial.IndexOf('"', start);
+        Assert.Equal(patch.InspectorJson, WebUtility.HtmlDecode(initial[start..end]).ReplaceLineEndings("\n"));
+    }
+
+    [Theory]
+    [InlineData("plain")]
+    [InlineData("<&\"日本語\n")]
+    public void RenderToolResult_IsIdenticalToCompletePairPayload(string text)
+    {
+        var call = new FunctionCallContent("call", "read");
+        var result = new FunctionResultContent("call", new Dictionary<string, object?> { ["result"] = text });
+        var complete = ChatOutputHtmlRenderer.RenderToolGroup("content", [call],
+            new Dictionary<string, FunctionResultContent> { ["call"] = result });
+        var incremental = ChatOutputHtmlRenderer.RenderToolResult("content", result);
+        Assert.EndsWith(incremental + "</details>", complete);
+        Assert.Contains("id=\"content-result\"", incremental);
+        Assert.Contains("data-details-target=", incremental);
+        Assert.DoesNotContain("chat-tool-call", incremental);
+    }
+
+    [Fact]
     public void RenderToolCallGroup_ActiveAndCompletedStates_EmitsAccessibleStatusWithoutCompletedAnimation()
     {
         var active = ChatOutputHtmlRenderer.RenderToolCallGroup(
             "g", ["read", "write"], 2, "<div>calls</div>", pendingToolNames: ["write"], assistantRunId: "run-1");
         Assert.Contains("role=\"status\" aria-live=\"polite\"", active);
         Assert.Contains("data-assistant-run-id=\"run-1\"", active);
+        Assert.Contains("data-tool-segment-id=\"g\"", active);
         Assert.Contains("Running: write", active);
         Assert.DoesNotContain("Running: read", active);
         var completed = ChatOutputHtmlRenderer.RenderToolCallGroup("g", ["read", "write"], 2, "<div>calls</div>");
@@ -47,6 +152,7 @@ public sealed class ChatOutputHtmlRendererTests
         Assert.Contains("id=\"history-0-1\"", html);
         Assert.Contains("id=\"history-0-1-details\"", html);
         Assert.Contains("data-assistant-run-id=\"run\"", html);
+        Assert.Contains("data-tool-segment-id=\"history-0-1\"", html);
         Assert.Contains("data-segment-call-count=\"1\"", html);
         Assert.Contains("call payload", html);
     }

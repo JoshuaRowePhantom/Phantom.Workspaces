@@ -36,7 +36,7 @@ try
         foreach ($item in Get-ChildItem -LiteralPath $root -Force)
         {
             if (-not $item.PSIsContainer -or
-                $item.Name -notmatch '^(?:[0-9a-f]{16}|[0-9a-f]{16}\.staging-[0-9]+)$')
+                $item.Name -notmatch '^[0-9a-f]{16}(?:\.staging(?:-[0-9]+)?)?$')
             {
                 throw "Unexpected entry in Copilot wrapper prerequisite cache: '$($item.FullName)'."
             }

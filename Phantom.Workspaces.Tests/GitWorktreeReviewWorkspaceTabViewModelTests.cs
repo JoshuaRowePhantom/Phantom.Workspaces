@@ -18,7 +18,7 @@ namespace Phantom.Workspaces.Tests;
 
 public sealed class GitWorktreeReviewWorkspaceTabViewModelTests : IDisposable
 {
-    private readonly TempDirectory temp = new("pw-review-tab-");
+    private readonly TempDirectory temp = TempDirectory.ForGit("pw-review-tab-");
     private string repoDir => this.temp.Path;
 
     public void Dispose()
@@ -1112,8 +1112,7 @@ public sealed class GitWorktreeReviewWorkspaceTabViewModelTests : IDisposable
         var vm = CreateViewModel(entityJson);
         await using (vm)
         {
-            await Dispatcher.UIThread.InvokeAsync(() => { });
-            await vm.RefreshAsync();
+            await vm.CurrentRefresh!;
 
             Assert.Equal("Files changed", vm.FileListHeader);
         }

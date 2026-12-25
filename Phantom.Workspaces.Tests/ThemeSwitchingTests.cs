@@ -160,10 +160,6 @@ public sealed class ThemeSwitchingTests
 
     private static string CreateTempProfileStorePath()
     {
-        return Path.Combine(
-            Path.GetTempPath(),
-            "Phantom.Workspaces.Tests",
-            Guid.NewGuid().ToString("N"),
-            "profile.json");
+        return MainTestStorage.Path("profile", "profile.json");
     }
 }

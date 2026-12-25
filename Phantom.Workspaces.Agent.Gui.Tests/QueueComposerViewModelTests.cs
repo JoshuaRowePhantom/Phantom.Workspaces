@@ -193,8 +193,10 @@ public sealed class QueueComposerViewModelTests
         inputQueue.Dispose();
     }
 
-    [Fact]
-    public async Task SubmitCommand_RejectedQueue_PreservesDraftAndReportsFailure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubmitCommand_RejectedQueue_PreservesDraftAndReportsFailure(bool concurrentDiagnostics)
     {
         await using var chat = await AgentFactory.CreateAgentChatAsync(
             new CreateAgentChatRequest { AgentDefinition = CreateAgentDefinition() });
@@ -204,20 +206,39 @@ public sealed class QueueComposerViewModelTests
         inputQueue.RemoveInputQueue(queue.Queue.QueueId);
         composer.InputText = "preserve me";
 
-        composer.SubmitCommand.Execute(null);
-        await Assert.IsType<AsyncRelayCommand>(composer.SubmitCommand).LastExecutionTask!;
-        await WaitForConditionAsync(
-            chat.History,
-            () => chat.History.Any(item =>
-                item.Contents.OfType<TextContent>().Any(content =>
-                    content.Text.Contains("could not be submitted", StringComparison.Ordinal))),
-            "submission failure diagnostic to reach history");
-
-        Assert.Equal("preserve me", composer.InputText);
-        Assert.Contains(chat.History, item =>
-            item.Contents.OfType<TextContent>().Any(content =>
-                content.Text.Contains("could not be submitted", StringComparison.Ordinal)));
-        inputQueue.Dispose();
+        var failure = new TaskCompletionSource<AgentChatHistoryItem>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unrelated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Capture(IEnumerable<AgentChatHistoryItem> items)
+        {
+            foreach (var item in items)
+                foreach (var content in item.Contents.OfType<TextContent>())
+                {
+                    if (content.Text.Contains("could not be submitted", StringComparison.Ordinal))
+                        failure.TrySetResult(item);
+                    if (content.Text == "independent diagnostic") unrelated.TrySetResult();
+                }
+        }
+        NotifyCollectionChangedEventHandler changed = (_, args) =>
+        {
+            if (args.NewItems is { } items) Capture(items.Cast<AgentChatHistoryItem>());
+        };
+        chat.History.SubscribeAndCapture(changed, Capture);
+        try
+        {
+            if (concurrentDiagnostics) chat.EnqueueTransientDiagnostic("independent diagnostic");
+            composer.SubmitCommand.Execute(null);
+            await Assert.IsType<AsyncRelayCommand>(composer.SubmitCommand).LastExecutionTask!;
+            var diagnostic = await failure.Task.WaitAsync(TestContext.Current.CancellationToken);
+            if (concurrentDiagnostics) await unrelated.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal("preserve me", composer.InputText);
+            Assert.Contains(diagnostic.Contents.OfType<TextContent>(), content =>
+                content.Text.Contains("could not be submitted", StringComparison.Ordinal));
+        }
+        finally
+        {
+            ((INotifyCollectionChanged)chat.History).CollectionChanged -= changed;
+            inputQueue.Dispose();
+        }
     }
 
     private static async Task WaitForConditionAsync(

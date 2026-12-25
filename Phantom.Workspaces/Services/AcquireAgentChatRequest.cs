@@ -10,6 +10,13 @@ namespace Phantom.Workspaces.Services;
 
 public sealed class AcquireAgentChatRequest
 {
+    internal bool OwnerRuntimeAcquisition { get; init; }
+    internal bool IsViewerReattachment { get; init; }
+    internal AgentRuntimeQueueCheckpoint? RuntimeQueueCheckpoint { get; init; }
+    public Action<IAgentChat>? ObserveInitializingChat { get; init; }
+    public bool UseBoundedDisplayHistory { get; init; }
+    public Action? CancelStartup { get; init; }
+    public CancellationToken? ProgressCancellation { get; init; }
     public required AgentSessionId AgentSessionId { get; init; }
     public JsonElement? AgentSessionEntity { get; init; }
     public AgentDefinition? AgentDefinition { get; init; }

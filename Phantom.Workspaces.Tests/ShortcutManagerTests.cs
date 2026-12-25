@@ -15,7 +15,7 @@ using Phantom.Workspaces.Testing.Gui;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class ShortcutManagerTests
+public sealed class ShortcutManagerTests : MainGuiTest
 {
     [AvaloniaFact]
     public void Shortcut_OperatorEquality_MatchesByValue()
@@ -381,9 +381,7 @@ public sealed class ShortcutManagerTests
 
     private static string CreateTempProfileStorePath()
     {
-        return Path.Combine(
-            Path.GetTempPath(),
-            $"phantom-test-profile-{Guid.NewGuid()}");
+        return MainTestStorage.Path("phantom-test-profile");
     }
 
     private static SubscribedEntityViewModel CreateEntity(
@@ -494,7 +492,8 @@ public sealed class ShortcutManagerTests
         public override ValueTask<bool> ShouldApplyTo(
             MainWindowViewModel mainWindowViewModel,
             Shortcut shortcut,
-            SubscribedEntityViewModel entityViewModel)
+            SubscribedEntityViewModel entityViewModel,
+            CancellationToken cancellationToken = default)
             => ValueTask.FromResult(this.shouldApply
                 && this.supportedShortcutNames.Contains(shortcut.Name, StringComparer.Ordinal));
 
@@ -556,7 +555,8 @@ public sealed class ShortcutManagerTests
         public override async ValueTask<bool> ShouldApplyTo(
             MainWindowViewModel mainWindowViewModel,
             Shortcut shortcut,
-            SubscribedEntityViewModel entityViewModel)
+            SubscribedEntityViewModel entityViewModel,
+            CancellationToken cancellationToken = default)
         {
             await Task.Yield();
             return shortcut == Shortcut.Open;

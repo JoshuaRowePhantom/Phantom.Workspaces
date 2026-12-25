@@ -1095,10 +1095,7 @@ public sealed class CopilotCliWrapperTests
     {
         public WrapperFiles()
         {
-            BaseDirectory = Path.Combine(
-                Environment.CurrentDirectory,
-                "TestResults",
-                $"copilot-wrapper-{Guid.NewGuid():N}");
+            BaseDirectory = Phantom.Workspaces.Testing.TempDirectory.ForTest("wrapper-files").Path;
             var native = Directory.CreateDirectory(Path.Combine(BaseDirectory, "runtime")).FullName;
             CopilotPath = Path.Combine(native, "copilot.exe");
             WrapperPath = Path.Combine(native, "phantom-copilot-wrapper.exe");
@@ -1114,22 +1111,18 @@ public sealed class CopilotCliWrapperTests
         public string LaunchRoot { get; }
         public CopilotLaunchPolicyStore Store { get; }
 
-        public void Dispose() => Directory.Delete(BaseDirectory, recursive: true);
+        public void Dispose() => Phantom.Workspaces.Testing.TempDirectory.RequestCleanup(BaseDirectory);
 
         internal sealed class TestDirectory : IDisposable
         {
             internal TestDirectory(string prefix)
             {
-                Path = System.IO.Path.Combine(
-                    Environment.CurrentDirectory,
-                    "TestResults",
-                    $"{prefix}-{Guid.NewGuid():N}");
-                Directory.CreateDirectory(Path);
+                Path = Phantom.Workspaces.Testing.TempDirectory.ForTest(prefix).Path;
             }
 
             internal string Path { get; }
 
-            public void Dispose() => Directory.Delete(Path, recursive: true);
+            public void Dispose() => Phantom.Workspaces.Testing.TempDirectory.RequestCleanup(Path);
         }
     }
 }

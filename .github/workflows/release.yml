@@ -116,10 +116,12 @@ jobs:
             # publish dir, so a packaging regression cannot reach a release.
             $zipPath = Join-Path $output "Phantom.Workspaces-$version-$rid.zip"
             .\packaging\validate\Assert-CopilotRuntimeZip.ps1 `
-              -ZipPath $zipPath -RuntimeIdentifier $rid -SkipStartupSmoke:$skipSmoke
+              -ZipPath $zipPath -RuntimeIdentifier $rid -SkipStartupSmoke:$skipSmoke `
+              -HostBinaryLocation (Join-Path $publishDir 'Phantom.Workspaces.exe')
             .\packaging\validate\Assert-MxcRuntimeZip.ps1 `
               -ZipPath $zipPath -RuntimeIdentifier $rid `
-              -ManagedOutputPath $buildArtifacts
+              -ManagedOutputPath $buildArtifacts `
+              -HostBinaryLocation (Join-Path $publishDir 'Phantom.Workspaces.exe')
           }
           "assets=$output" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 

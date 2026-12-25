@@ -18,13 +18,13 @@ public sealed class MxcRuntimeZipTests
     private static readonly string MxcLicenseEntry = $"runtimes/{Rid}/native/MXC-LICENSE.md";
 
     [Fact]
-    public void NewReleaseZip_PreservesRuntimesNativeSubpath()
+    public async Task NewReleaseZip_PreservesRuntimesNativeSubpath()
     {
         using var sandbox = new TempDirectory();
         var publishDirectory = SeedPublishDirectory(sandbox.Path);
         var outputDirectory = Path.Combine(sandbox.Path, "packages");
 
-        var zipPath = InvokePackaging(publishDirectory, outputDirectory);
+        var zipPath = await InvokePackagingAsync(publishDirectory, outputDirectory);
 
         using var archive = ZipFile.OpenRead(zipPath);
         var entries = archive.Entries.Select(entry => entry.FullName).ToArray();
@@ -34,13 +34,13 @@ public sealed class MxcRuntimeZipTests
     }
 
     [Fact]
-    public void ReleaseZip_Excludes_Pdb_ButKeepsStructure()
+    public async Task ReleaseZip_Excludes_Pdb_ButKeepsStructure()
     {
         using var sandbox = new TempDirectory();
         var publishDirectory = SeedPublishDirectory(sandbox.Path);
         var outputDirectory = Path.Combine(sandbox.Path, "packages");
 
-        var zipPath = InvokePackaging(publishDirectory, outputDirectory);
+        var zipPath = await InvokePackagingAsync(publishDirectory, outputDirectory);
 
         using var archive = ZipFile.OpenRead(zipPath);
         var entries = archive.Entries.Select(entry => entry.FullName).ToArray();
@@ -52,13 +52,13 @@ public sealed class MxcRuntimeZipTests
     }
 
     [Fact]
-    public void MxcRuntimeZip_NativeUnit_PreservesRelativePaths()
+    public async Task MxcRuntimeZip_NativeUnit_PreservesRelativePaths()
     {
         using var sandbox = new TempDirectory();
         var publishDirectory = SeedPublishDirectory(sandbox.Path);
         var outputDirectory = Path.Combine(sandbox.Path, "packages");
 
-        var zipPath = InvokePackaging(publishDirectory, outputDirectory);
+        var zipPath = await InvokePackagingAsync(publishDirectory, outputDirectory);
 
         using var archive = ZipFile.OpenRead(zipPath);
         var entries = archive.Entries.Select(entry => entry.FullName).ToArray();
@@ -70,7 +70,7 @@ public sealed class MxcRuntimeZipTests
     }
 
     [Fact]
-    public void MxcRuntimeZip_MissingZip_Fails()
+    public async Task MxcRuntimeZip_MissingZip_Fails()
     {
         using var sandbox = new TempDirectory();
         var script = Path.Combine(
@@ -91,11 +91,17 @@ public sealed class MxcRuntimeZipTests
         startInfo.ArgumentList.Add(Rid);
         startInfo.ArgumentList.Add("-ManagedOutputPath");
         startInfo.ArgumentList.Add(sandbox.Path);
+        var owner = Phantom.Workspaces.Testing.Storage.TestStorageBroker.GetOwnedScope(sandbox.Path);
+        owner.ConfigureChildProcess(startInfo);
+        using var use = owner.AcquireUse("Missing release archive validator exit and pipe drains");
 
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start MXC zip validator.");
-        var stderr = process.StandardError.ReadToEnd();
-        process.WaitForExit();
+        var stderrRead = process.StandardError.ReadToEndAsync();
+        var stdoutRead = process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var stderr = await stderrRead;
+        await stdoutRead;
 
         Assert.NotEqual(0, process.ExitCode);
         Assert.Contains("Release zip not found", stderr, StringComparison.Ordinal);
@@ -117,7 +123,7 @@ public sealed class MxcRuntimeZipTests
         return publishDirectory;
     }
 
-    private static string InvokePackaging(string publishDirectory, string outputDirectory)
+    private static async Task<string> InvokePackagingAsync(string publishDirectory, string outputDirectory)
     {
         var script = Path.Combine(
             FindRepositoryRoot().FullName, "packaging", "zip", "New-ReleaseZip.ps1");
@@ -141,12 +147,17 @@ public sealed class MxcRuntimeZipTests
         startInfo.ArgumentList.Add(Rid);
         startInfo.ArgumentList.Add("-OutputDirectory");
         startInfo.ArgumentList.Add(outputDirectory);
+        var owner = Phantom.Workspaces.Testing.Storage.TestStorageBroker.GetOwnedScope(publishDirectory);
+        owner.ConfigureChildProcess(startInfo);
+        using var use = owner.AcquireUse("Release packaging process and stdout/stderr drain");
 
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start pwsh for New-ReleaseZip.ps1.");
-        var stdout = process.StandardOutput.ReadToEnd();
-        var stderr = process.StandardError.ReadToEnd();
-        process.WaitForExit();
+        var stdoutRead = process.StandardOutput.ReadToEndAsync();
+        var stderrRead = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var stdout = await stdoutRead;
+        var stderr = await stderrRead;
 
         Assert.True(
             process.ExitCode == 0,
@@ -177,25 +188,14 @@ public sealed class MxcRuntimeZipTests
     {
         public TempDirectory()
         {
-            this.Path = System.IO.Path.Combine(
-                System.IO.Path.GetTempPath(), $"phantom-releasezip-test-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(this.Path);
+            this.Path = Phantom.Workspaces.Testing.TempDirectory.ForTest("release-zip").Path;
         }
 
         public string Path { get; }
 
         public void Dispose()
         {
-            try
-            {
-                if (Directory.Exists(this.Path))
-                {
-                    Directory.Delete(this.Path, recursive: true);
-                }
-            }
-            catch (IOException)
-            {
-            }
+            Phantom.Workspaces.Testing.TempDirectory.RequestCleanup(this.Path);
         }
     }
 }

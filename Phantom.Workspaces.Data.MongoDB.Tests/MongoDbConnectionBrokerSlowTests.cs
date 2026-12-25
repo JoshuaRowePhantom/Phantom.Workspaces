@@ -5,6 +5,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using Phantom.Workspaces.Containers;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Data.MongoDB.Tests;
 
@@ -25,8 +27,7 @@ public sealed class MongoDbConnectionBrokerSlowTests
     {
         await _fixture.ResetCollectionAsync();
 
-        var broker = new MongoDbConnectionBroker();
-        var client = await broker.GetClientAsync(_fixture.ConnectionDefinition);
+        using var client = await _fixture.CreateClientAsync();
         var database = client.GetDatabase(_fixture.ConnectionDefinition.DatabaseName);
         var collection = database.GetCollection<BsonDocument>(_fixture.ConnectionDefinition.CollectionName);
 
@@ -77,35 +78,66 @@ public sealed class MongoDbConnectionBrokerSlowTests
     public async Task EnsureContainerStarted_MismatchedPersistedReplicaSet_ReconfiguresToPrimary()
     {
         var identifier = $"pw-mongo-1415-mismatch-{Guid.NewGuid():N}".Substring(0, 40);
-        var dataDirectory = Path.Combine(Path.GetTempPath(), identifier);
+        using var storage = TempDirectory.ForTest("docker", TestStorageCleanupPolicy.NormalizeOwnedReadOnlyFiles);
+        var commands = new TestDockerCommandRunner(TestStorageBroker.GetOwnedScope(storage.Path));
+        var dataDirectory = Path.Combine(storage.Path, "data");
         var connection = new MongoDbContainerConnectionDefinition
         {
             ContainerName = identifier,
             DataDirectory = dataDirectory,
             DatabaseName = "pw_1415_db",
             CollectionName = "pw_1415_collection",
-            HostPort = 37037,
+            HostPort = 0,
         };
         var staleHostname = "old-ephemeral-container-id";
-        var engine = new WindowsDockerDesktopEngine(NullLogger<DockerCommandRunner>.Instance);
+        var engine = new WindowsDockerDesktopEngine(commands);
 
         try
         {
             Directory.CreateDirectory(dataDirectory);
             Directory.CreateDirectory(Path.Combine(dataDirectory, "configdb"));
 
-            // Phase A: bring the node up with a STALE hostname so Atlas Local commits a persisted
-            // replica-set config whose only member is the stale host, then remove the container while
-            // /data/db (the config) persists.
-            await StartContainerWithHostnameAsync(engine, connection, staleHostname);
-            await InsertMarkerAndWaitForPrimaryAsync(connection, "before-recreate");
+            // Keep Atlas's production hostname/set name. Only the persisted MEMBER host is stale;
+            // changing the container hostname also changes --replSet in current Atlas images.
+            var bootstrap = new WindowsDockerDesktopEngine(new BootstrapAliasRunner(commands, staleHostname));
+            await bootstrap.CreateAsync(new MongoDbContainerDefinitionGenerator().Generate(connection));
+            await bootstrap.StartAsync(connection.ContainerName);
+            connection = WithPort(connection, await commands.PublishedMongoPortAsync(connection.ContainerName));
+            await commands.WaitForHealthyAsync(connection.ContainerName);
+            BsonDocument seededConfig;
+            using (var seedClient = await new MongoDbConnectionBroker(bootstrap).GetClientAsync(connection))
+            {
+                var admin = seedClient.GetDatabase("admin");
+                var configured = await admin.RunCommandAsync<BsonDocument>(new BsonDocument("getCmdLineOpts", 1));
+                seededConfig = (await admin.RunCommandAsync<BsonDocument>(
+                    new BsonDocument("replSetGetConfig", 1)))["config"].AsBsonDocument;
+                Assert.Equal(configured["parsed"]["replication"]["replSet"], seededConfig["_id"]);
+                seededConfig["members"][0]["host"] = staleHostname + ":27017";
+                seededConfig["version"] = seededConfig["version"].AsInt32 + 1;
+                await admin.RunCommandAsync<BsonDocument>(new BsonDocument("replSetReconfig", seededConfig));
+                await seedClient.GetDatabase(connection.DatabaseName)
+                    .GetCollection<BsonDocument>(connection.CollectionName)
+                    .InsertOneAsync(new BsonDocument { ["_id"] = "before-recreate", ["value"] = 1 });
+                var persisted = (await admin.RunCommandAsync<BsonDocument>(
+                    new BsonDocument("replSetGetConfig", 1)))["config"];
+                Assert.Equal(staleHostname + ":27017", persisted["members"][0]["host"].AsString);
+                Assert.Equal(seededConfig["_id"], persisted["_id"]);
+            }
+            await engine.StopAsync(connection.ContainerName);
             await engine.DestroyAsync(connection.ContainerName);
 
             // Phase B: the broker recreates the container with the STABLE hostname. The persisted
             // config still names the stale host, so no primary can be elected until the broker
             // reconciles the single member onto the stable host.
-            var broker = new MongoDbConnectionBroker();
-            var client = await broker.GetClientAsync(connection);
+            var broker = new MongoDbConnectionBroker(engine);
+            using var client = await broker.GetClientAsync(connection);
+            var recoveredConfig = (await client.GetDatabase("admin").RunCommandAsync<BsonDocument>(
+                new BsonDocument("replSetGetConfig", 1)))["config"];
+            Assert.Equal(seededConfig["_id"], recoveredConfig["_id"]);
+            Assert.Equal(seededConfig["settings"]["replicaSetId"], recoveredConfig["settings"]["replicaSetId"]);
+            Assert.Equal(MongoDbContainerDefinitionGenerator.ReplicaSetHostname + ":27017",
+                recoveredConfig["members"][0]["host"].AsString);
+            await commands.WaitForHealthyAsync(connection.ContainerName);
             var collection = client.GetDatabase(connection.DatabaseName)
                 .GetCollection<BsonDocument>(connection.CollectionName);
 
@@ -120,8 +152,7 @@ public sealed class MongoDbConnectionBrokerSlowTests
         }
         finally
         {
-            await TryDestroyAsync(engine, connection.ContainerName);
-            TryDeleteDirectory(dataDirectory);
+            await commands.DisposeAsync();
         }
     }
 
@@ -132,32 +163,42 @@ public sealed class MongoDbConnectionBrokerSlowTests
     public async Task EnsureContainerStarted_AfterImageRefresh_RemainsWritable()
     {
         var identifier = $"pw-mongo-1415-refresh-{Guid.NewGuid():N}".Substring(0, 40);
-        var dataDirectory = Path.Combine(Path.GetTempPath(), identifier);
+        using var storage = TempDirectory.ForTest("docker", TestStorageCleanupPolicy.NormalizeOwnedReadOnlyFiles);
+        var commands = new TestDockerCommandRunner(TestStorageBroker.GetOwnedScope(storage.Path));
+        var dataDirectory = Path.Combine(storage.Path, "data");
         var connection = new MongoDbContainerConnectionDefinition
         {
             ContainerName = identifier,
             DataDirectory = dataDirectory,
             DatabaseName = "pw_1415_db",
             CollectionName = "pw_1415_collection",
-            HostPort = 37047,
+            HostPort = 0,
         };
-        var engine = new WindowsDockerDesktopEngine(NullLogger<DockerCommandRunner>.Instance);
+        var engine = new WindowsDockerDesktopEngine(commands);
 
         try
         {
+            Directory.CreateDirectory(dataDirectory);
+            Directory.CreateDirectory(Path.Combine(dataDirectory, "configdb"));
+            await engine.CreateAsync(new MongoDbContainerDefinitionGenerator().Generate(connection));
+            await engine.StartAsync(connection.ContainerName);
+            connection = WithPort(connection, await commands.PublishedMongoPortAsync(connection.ContainerName));
+            await commands.WaitForHealthyAsync(connection.ContainerName);
             // Create + start via the broker (stable hostname) and write data.
-            var broker = new MongoDbConnectionBroker();
-            var client = await broker.GetClientAsync(connection);
+            var broker = new MongoDbConnectionBroker(engine);
+            using var client = await broker.GetClientAsync(connection);
             var collection = client.GetDatabase(connection.DatabaseName)
                 .GetCollection<BsonDocument>(connection.CollectionName);
             await collection.InsertOneAsync(new BsonDocument { { "_id", "pre-refresh" }, { "value", 1 } });
 
             // Simulate an image refresh: destroy the container but keep /data/db. The broker's start
             // path fails and recreates the container with the SAME stable hostname.
+            await engine.StopAsync(connection.ContainerName);
             await engine.DestroyAsync(connection.ContainerName);
 
-            var brokerAfterRefresh = new MongoDbConnectionBroker();
-            var clientAfterRefresh = await brokerAfterRefresh.GetClientAsync(connection);
+            var brokerAfterRefresh = new MongoDbConnectionBroker(engine);
+            using var clientAfterRefresh = await brokerAfterRefresh.GetClientAsync(connection);
+            await commands.WaitForHealthyAsync(connection.ContainerName);
             var collectionAfterRefresh = clientAfterRefresh.GetDatabase(connection.DatabaseName)
                 .GetCollection<BsonDocument>(connection.CollectionName);
 
@@ -171,76 +212,26 @@ public sealed class MongoDbConnectionBrokerSlowTests
         }
         finally
         {
-            await TryDestroyAsync(engine, connection.ContainerName);
-            TryDeleteDirectory(dataDirectory);
+            await commands.DisposeAsync();
         }
     }
 
-    private static async Task StartContainerWithHostnameAsync(
-        ContainerEngine engine,
-        MongoDbContainerConnectionDefinition connection,
-        string hostname)
+    private static MongoDbContainerConnectionDefinition WithPort(
+        MongoDbContainerConnectionDefinition connection, int port) => new()
     {
-        var baseDefinition = new MongoDbContainerDefinitionGenerator().Generate(connection);
-        var definition = new ContainerDefinition
-        {
-            ContainerName = baseDefinition.ContainerName,
-            Hostname = hostname,
-            ImageName = baseDefinition.ImageName,
-            NetworkType = baseDefinition.NetworkType,
-            EnvironmentVariables = baseDefinition.EnvironmentVariables,
-            Mounts = baseDefinition.Mounts,
-            PortMappings = baseDefinition.PortMappings,
-        };
+        ContainerName = connection.ContainerName, DataDirectory = connection.DataDirectory,
+        DatabaseName = connection.DatabaseName, CollectionName = connection.CollectionName,
+        HostPort = port, ImageName = connection.ImageName,
+    };
 
-        await engine.CreateAsync(definition);
-        await engine.StartAsync(connection.ContainerName);
-    }
-
-    private static async Task InsertMarkerAndWaitForPrimaryAsync(
-        MongoDbContainerConnectionDefinition connection,
-        string markerId)
+    private sealed class BootstrapAliasRunner(IDockerCommandRunner inner, string staleHost) : IDockerCommandRunner
     {
-        // A write with a directConnection client blocks until the node is a writable primary (up to
-        // the server-selection timeout), so it doubles as a "wait for primary" without polling.
-        var settings = MongoClientSettings.FromConnectionString(
-            $"mongodb://localhost:{connection.HostPort}/?directConnection=true");
-        settings.ServerSelectionTimeout = TimeSpan.FromSeconds(90);
-        settings.ConnectTimeout = TimeSpan.FromSeconds(30);
-        var client = new MongoClient(settings);
-        var collection = client.GetDatabase(connection.DatabaseName)
-            .GetCollection<BsonDocument>(connection.CollectionName);
-
-        await collection.InsertOneAsync(new BsonDocument { { "_id", markerId }, { "value", 1 } });
-    }
-
-    private static async Task TryDestroyAsync(ContainerEngine engine, string containerName)
-    {
-        try
+        public ValueTask<ProcessResult> RunAsync(IReadOnlyList<string> arguments,
+            CancellationToken cancellationToken = default)
         {
-            await engine.DestroyAsync(containerName);
-        }
-        catch (InvalidOperationException)
-        {
-            // Best-effort cleanup.
-        }
-    }
-
-    private static void TryDeleteDirectory(string directory)
-    {
-        try
-        {
-            if (Directory.Exists(directory))
-            {
-                Directory.Delete(directory, recursive: true);
-            }
-        }
-        catch (IOException)
-        {
-            // Best-effort cleanup; the bind mount may briefly hold a handle.
-        }
-        catch (UnauthorizedAccessException)
-        {
+            return inner.RunAsync(arguments[0] == "create"
+                ? ["create", "--add-host", staleHost + ":127.0.0.1", .. arguments.Skip(1)]
+                : arguments, cancellationToken);
         }
     }
 }

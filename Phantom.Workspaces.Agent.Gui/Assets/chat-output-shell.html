@@ -61,14 +61,17 @@
     html, body {
       margin: 0;
       padding: 0;
-      height: 100%;
       background: var(--chat-background);
       color: var(--chat-foreground);
       font-family: var(--chat-font-family);
       font-size: var(--chat-font-size);
     }
 
+    html { height: 100%; }
+
     body {
+      /* Keep the footer clearance after the transcript, even when it exceeds the viewport. */
+      min-height: 100%;
       padding: 8px 2.5em 8px 2.5em;
       box-sizing: border-box;
       overflow-y: auto;
@@ -115,11 +118,16 @@
       font-weight: bold;
     }
 
-    .chat-assistant-message > .chat-header .chat-sender::before {
+    .chat-assistant-message > .chat-header:not([hidden]):not(.chat-header-suppressed) .chat-sender::before {
       content: "◉ ";
     }
 
-    .chat-header-suppressed .chat-sender::before {
+    .chat-header[hidden],
+    .chat-header.chat-header-suppressed {
+      display: none;
+    }
+
+    .chat-message > .chat-header-suppressed .chat-sender::before {
       content: none;
     }
 
@@ -377,22 +385,39 @@
       display: none;
     }
 
-    .tool-active-status { margin-left: 0.5em; }
-    .tool-active-indicator {
-      display: inline-block;
-      width: 0.55em;
-      height: 0.55em;
-      border-radius: 50%;
-      margin-right: 0.35em;
-      background: currentColor;
-      animation: tool-active-pulse 1.2s ease-in-out infinite;
-    }
-    @keyframes tool-active-pulse {
-      50% { opacity: 0.3; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .tool-active-indicator { animation: none; }
-    }
+    .tool-active-status { margin-left: 0.5em; display: inline-flex; align-items: center; width: 14em; height: 1.25em; overflow: hidden; vertical-align: middle; }
+    .tool-group-activity-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tool-active-status[data-active="false"], .tool-invocation-status[data-active="false"] { visibility: hidden; }
+    .tool-invocation-status { display: inline-flex; align-items: center; width: 8em; height: 1.25em; line-height: 1.25em; margin-left: .35em; vertical-align: middle; overflow: hidden; }
+    .tool-invocation-dot { display: inline-block; width: .55em; height: .55em; flex: 0 0 .55em; border-radius: 50%; background: currentColor; margin-right: .35em; }
+    .tool-invocation-dot[data-active="false"] { visibility: hidden; }
+    :root[data-activity-frame="6"] .tool-invocation-dot,
+    :root[data-activity-frame="7"] .tool-invocation-dot,
+    :root[data-activity-frame="8"] .tool-invocation-dot,
+    :root[data-activity-frame="9"] .tool-invocation-dot,
+    :root[data-activity-frame="10"] .tool-invocation-dot,
+    :root[data-activity-frame="11"] .tool-invocation-dot { opacity: .3; }
+    .chat-activity-clock { display: inline-block; position: relative; width: 1.25em; height: 1.25em; line-height: 1.25em; vertical-align: middle; overflow: hidden; flex: 0 0 1.25em; }
+    .chat-activity-clock[data-active="false"] { visibility: hidden; }
+    .chat-activity-clock[data-active="static"] > span { opacity: 0 !important; }
+    .chat-activity-clock[data-active="static"] > [data-clock-frame="0"] { opacity: 1 !important; }
+    .chat-activity-clock > span { position: absolute; inset: 0; text-align: center; opacity: 0; }
+    :root[data-activity-frame="0"] .chat-activity-clock > [data-clock-frame="0"],
+    :root[data-activity-frame="1"] .chat-activity-clock > [data-clock-frame="1"],
+    :root[data-activity-frame="2"] .chat-activity-clock > [data-clock-frame="2"],
+    :root[data-activity-frame="3"] .chat-activity-clock > [data-clock-frame="3"],
+    :root[data-activity-frame="4"] .chat-activity-clock > [data-clock-frame="4"],
+    :root[data-activity-frame="5"] .chat-activity-clock > [data-clock-frame="5"],
+    :root[data-activity-frame="6"] .chat-activity-clock > [data-clock-frame="6"],
+    :root[data-activity-frame="7"] .chat-activity-clock > [data-clock-frame="7"],
+    :root[data-activity-frame="8"] .chat-activity-clock > [data-clock-frame="8"],
+    :root[data-activity-frame="9"] .chat-activity-clock > [data-clock-frame="9"],
+    :root[data-activity-frame="10"] .chat-activity-clock > [data-clock-frame="10"],
+    :root[data-activity-frame="11"] .chat-activity-clock > [data-clock-frame="11"] { opacity: 1; }
+    @media (prefers-reduced-motion: reduce) { .tool-invocation-dot { opacity: 1 !important; } }
+    body { padding-bottom: calc(2em + 8px); }
+    #chat-root-activity { position: fixed; bottom: 0; left: 0; right: 0; height: 2em; line-height: 2em; box-sizing: border-box; padding: 0 8px; display: flex; align-items: center; overflow: hidden; background: var(--chat-background, var(--background, Canvas)); z-index: 20; }
+    #chat-root-activity-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .chat-content-actions { display: inline-flex; gap: 0.25em; }
 
     .tool-expand-toggle {
@@ -550,10 +575,22 @@
     .chat-ancestor-breadcrumb .chat-jump-link:hover {
       opacity: 0.8;
     }
+    #history-navigation:not(:has([data-history-generation])) { display: none; }
   </style>
 </head>
 <body>
+  <div id="history-loading-state" role="status"></div>
+  <nav id="history-navigation">
+    <span id="history-navigation-state"></span>
+    <button data-history-action="older">Older</button>
+    <button data-history-action="newer">Newer</button>
+    <button data-history-action="latest">Latest</button>
+    <label>Go to message <input type="number" min="1" data-history-jump></label>
+  </nav>
+  <div id="history-ancestor-links"></div>
+  <div id="history-before-spacer" aria-hidden="true" style="overflow-anchor:none"></div>
   <div id="chat-history-container"></div>
+  <div id="history-after-spacer" aria-hidden="true" style="overflow-anchor:none"></div>
   <div id="running-items-container"></div>
   <div id="parent-agent-panel-sentinel">
     <div id="parent-agent-panel-inner"></div>
@@ -561,6 +598,1185 @@
   <div id="subagent-panel-sentinel">
     <div id="subagent-panel-inner"></div>
   </div>
+  <div id="chat-root-activity" role="status" aria-live="polite">
+    <span class="chat-activity-clock" data-active="false" aria-hidden="true"></span>
+    <span id="chat-root-activity-label"></span>
+  </div>
+  <script>
+    window.ChatActivityClock = (function () {
+      "use strict";
+      var slots = new Set(), timer = null, detached = false, controlled = null;
+      var media = matchMedia("(prefers-reduced-motion: reduce)");
+      var counters = { callbacks: 0, rootWrites: 0, timerStarts: 0 };
+      function now() { return controlled === null ? performance.now() : controlled; }
+      function publishPhase(time) {
+        var phase = String(Math.floor(time / 333) % 12);
+        if (document.documentElement.dataset.activityFrame !== phase) {
+          document.documentElement.dataset.activityFrame = phase;
+          counters.rootWrites++;
+        }
+      }
+      function stop() { if (timer !== null) clearTimeout(timer); timer = null; }
+      function reconcile() {
+        if (detached || document.hidden || media.matches || !slots.size || controlled !== null) { stop(); return; }
+        publishPhase(now());
+        if (timer !== null) return;
+        counters.timerStarts++;
+        timer = setTimeout(function () {
+          timer = null; counters.callbacks++; publishPhase(now()); reconcile();
+        }, 333 - (now() % 333));
+      }
+      function activate(slot, active, staticVisible) {
+        if (!slot) return;
+        if ((active || staticVisible) && slot.classList.contains("chat-activity-clock") && !slot.firstChild) {
+          // Glyphs are constructed once, only for a semantically active mounted slot.
+          ["&#x1F550;", "&#x1F551;", "&#x1F552;", "&#x1F553;", "&#x1F554;", "&#x1F555;",
+            "&#x1F556;", "&#x1F557;", "&#x1F558;", "&#x1F559;", "&#x1F55A;", "&#x1F55B;"].forEach(function (glyph, frame) {
+            var child = document.createElement("span");
+            child.dataset.clockFrame = String(frame); child.innerHTML = glyph; slot.appendChild(child);
+          });
+        }
+        var state = active ? "true" : staticVisible ? "static" : "false";
+        if (slot.dataset.active !== state) slot.dataset.active = state;
+        if (active && slot.isConnected) slots.add(slot); else slots.delete(slot);
+        reconcile();
+      }
+      function detach() {
+        detached = true; stop(); slots.clear();
+        document.removeEventListener("visibilitychange", reconcile);
+        media.removeEventListener("change", reconcile);
+        window.removeEventListener("pagehide", detach);
+      }
+      function attach() {
+        detached = false;
+        document.addEventListener("visibilitychange", reconcile);
+        media.addEventListener("change", reconcile);
+        window.addEventListener("pagehide", detach);
+        publishPhase(now()); reconcile();
+      }
+      attach();
+      publishPhase(now());
+      return {
+        activate: activate,
+        detach: detach,
+        attach: attach,
+        clear: function () { stop(); slots.clear(); },
+        control: function (time) { controlled = time; stop(); publishPhase(now()); },
+        release: function () { controlled = null; reconcile(); },
+        motionQuery: media,
+        reconcile: reconcile,
+        diagnostics: function () { return Object.assign({ active: slots.size, timers: timer === null ? 0 : 1, detached: detached, reduced: media.matches, hidden: document.hidden }, counters); }
+      };
+    })();
+    window.ChatExecutionActivity = (function () {
+      "use strict";
+      var generation = null, epoch = null, rootRevision = -1n;
+      var states = new Map(), pending = new Map(), rows = new Map(), groups = new Map(), contributions = new Map(), waitingContributions = new Map();
+      var rowOwners = new WeakMap(), groupOwners = new WeakMap(), counters = { leafVisits: 0, ancestorVisits: 0 };
+      var batchDepth = 0, dirtyGroups = new Set();
+      function executing(state) { return state === "Working" || state === "Thinking"; }
+      function waiting(state) { return state === "Waiting" || state === "WaitingForApproval" || state === "WaitingForInput"; }
+      function groupId(group) { return group.dataset.toolSegmentId || group.id; }
+      function deactivateGroup(node) {
+        var marker = node?.querySelector(":scope > summary > [data-group-activity]");
+        if (!marker) return;
+        marker.dataset.active = "false";
+        window.ChatActivityClock.activate(marker.querySelector(".chat-activity-clock"), false);
+      }
+      function paintGroup(id) {
+        var group = groups.get(id);
+        if (!group?.head) return;
+        var node = group.head;
+          var marker = node.querySelector(":scope > summary > [data-group-activity]");
+          if (!marker) return;
+          var active = group.keys.size > 0;
+          var waits = group.waiting.size > 0;
+          marker.dataset.active = active || waits ? "true" : "false";
+          var label = marker.querySelector(".tool-group-activity-label");
+          var text = active ? "Running: " + group.keys.size + (group.keys.size === 1 ? " invocation" : " invocations") :
+            waits ? "Waiting: " + group.waiting.size : "";
+          if (label.textContent !== text) label.textContent = text;
+          window.ChatActivityClock.activate(marker.querySelector(".chat-activity-clock"), active, !active && waits);
+      }
+      function scheduleGroup(id) {
+        if (batchDepth) dirtyGroups.add(id); else paintGroup(id);
+      }
+      function removeGroupNode(id, node) {
+        var group = groups.get(id);
+        if (!group) return;
+        group.nodes.delete(node); deactivateGroup(node);
+        if (group.head === node) {
+          group.head = null;
+          group.nodes.forEach(function (candidate) {
+            if (!group.head || group.head.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_PRECEDING)
+              group.head = candidate;
+          });
+          scheduleGroup(id);
+        }
+        if (!group.nodes.size) groups.delete(id);
+      }
+      function ancestorsOf(row, result) {
+        for (var node = row.parentElement; node; node = node.parentElement) {
+          if (node.matches("details.chat-tool-group, details.chat-tool-group-wrapper")) {
+            counters.ancestorVisits++; result.add(groupId(node));
+          }
+        }
+      }
+      function paintRow(row, state) {
+        row.querySelectorAll(":scope > summary > .tool-invocation-status, :scope > .chat-tool-call > summary > .tool-invocation-status").forEach(function (marker) {
+          var label = waiting(state) ? "(Waiting)" : state === "Failed" ? "(Failed)" : state === "Cancelled" ? "(Cancelled)" : "(Running)";
+          if (marker.querySelector(".tool-invocation-label").textContent !== label)
+            marker.querySelector(".tool-invocation-label").textContent = label;
+          marker.dataset.active = executing(state) || waiting(state) || state === "Failed" || state === "Cancelled" ? "true" : "false";
+          window.ChatActivityClock.activate(marker.querySelector(".tool-invocation-dot"), executing(state));
+        });
+      }
+      function applyLeaf(key) {
+        counters.leafVisits++;
+        var state = states.get(key), next = new Set();
+        var ownRows = rows.get(key);
+        if (ownRows) ownRows.forEach(function (row) { paintRow(row, state?.state); });
+        if (state && (executing(state.state) || waiting(state.state))) {
+          [key].concat(state.ancestors).forEach(function (owner) {
+            rows.get(owner)?.forEach(function (row) { ancestorsOf(row, next); });
+          });
+        }
+        var owners = next, nextWaiting = state && waiting(state.state) ? owners : new Set();
+        next = state && executing(state.state) ? owners : new Set();
+        var previous = contributions.get(key) || new Set(), dirty = new Set();
+        previous.forEach(function (id) {
+          if (!next.has(id)) { groups.get(id)?.keys.delete(key); dirty.add(id); }
+        });
+        next.forEach(function (id) {
+          var group = groups.get(id);
+          if (group && !previous.has(id)) { group.keys.add(key); dirty.add(id); }
+        });
+        if (next.size) contributions.set(key, next);
+        else contributions.delete(key);
+        var previousWaiting = waitingContributions.get(key) || new Set();
+        previousWaiting.forEach(function (id) {
+          if (!nextWaiting.has(id)) { groups.get(id)?.waiting.delete(key); dirty.add(id); }
+        });
+        nextWaiting.forEach(function (id) {
+          var group = groups.get(id);
+          if (group && !previousWaiting.has(id)) { group.waiting.add(key); dirty.add(id); }
+        });
+        if (nextWaiting.size) waitingContributions.set(key, nextWaiting);
+        else waitingContributions.delete(key);
+        dirty.forEach(scheduleGroup);
+      }
+      var dependents = new Map();
+      function refreshOwner(key) {
+        applyLeaf(key);
+        dependents.get(key)?.forEach(applyLeaf);
+      }
+      function register(node) {
+        if (!(node instanceof Element)) return;
+        var candidates = [];
+        if (node.matches("[data-execution-key], details.chat-tool-group, details.chat-tool-group-wrapper")) candidates.push(node);
+        node.querySelectorAll("[data-execution-key], details.chat-tool-group, details.chat-tool-group-wrapper").forEach(function (child) { candidates.push(child); });
+        candidates.forEach(function (item) {
+          if (!item.matches("details.chat-tool-group, details.chat-tool-group-wrapper")) return;
+          var id = groupId(item), old = groupOwners.get(item);
+          if (old && old !== id) removeGroupNode(old, item);
+          if (!groups.has(id)) groups.set(id, { nodes: new Set(), keys: new Set(), waiting: new Set(), head: null });
+          var group = groups.get(id);
+          group.nodes.add(item);
+          var previousHead = group.head;
+          group.head = null;
+          group.nodes.forEach(function (candidate) {
+            if (!group.head || group.head.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_PRECEDING)
+              group.head = candidate;
+          });
+          if (previousHead !== group.head) deactivateGroup(previousHead);
+          groupOwners.set(item, id); scheduleGroup(id);
+        });
+        candidates.forEach(function (item) {
+          if (!item.hasAttribute("data-execution-key")) return;
+          var key = item.dataset.executionKey, old = rowOwners.get(item);
+          if (old && old !== key) rows.get(old)?.delete(item);
+          if (!rows.has(key)) rows.set(key, new Set());
+          rows.get(key).add(item); rowOwners.set(item, key); refreshOwner(key);
+        });
+      }
+      function unregister(node) {
+        if (!(node instanceof Element)) return;
+        var candidates = [node];
+        node.querySelectorAll("[data-execution-key], details.chat-tool-group, details.chat-tool-group-wrapper").forEach(function (child) { candidates.push(child); });
+        candidates.forEach(function (item) {
+          // A move retains its native node; recompute its actual ancestry, not a detached snapshot.
+          if (item.isConnected) { if (rowOwners.has(item)) refreshOwner(rowOwners.get(item)); return; }
+          var key = rowOwners.get(item);
+          if (key) {
+            rows.get(key)?.delete(item); rowOwners.delete(item);
+            item.querySelectorAll(".tool-invocation-dot").forEach(function (dot) { window.ChatActivityClock.activate(dot, false); });
+            refreshOwner(key);
+            if (!rows.get(key)?.size) {
+              rows.delete(key);
+              var state = states.get(key);
+              if (state && !executing(state.state) && !waiting(state.state)) states.delete(key);
+              if (!contributions.get(key)?.size) contributions.delete(key);
+              if (!waitingContributions.get(key)?.size) waitingContributions.delete(key);
+            }
+          }
+          var id = groupOwners.get(item);
+          if (id) {
+            removeGroupNode(id, item); groupOwners.delete(item);
+            item.querySelectorAll(":scope > summary .chat-activity-clock").forEach(function (clock) { window.ChatActivityClock.activate(clock, false); });
+          }
+          item.querySelectorAll(".tool-invocation-dot, .chat-activity-clock").forEach(function (slot) {
+            if (!slot.isConnected) window.ChatActivityClock.activate(slot, false);
+          });
+        });
+      }
+      var observer = new MutationObserver(function (mutations) {
+        mutations.forEach(function (mutation) {
+          mutation.removedNodes.forEach(unregister);
+          mutation.addedNodes.forEach(register);
+          if (mutation.type === "attributes") register(mutation.target);
+        });
+      });
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-execution-key", "data-tool-segment-id"] });
+      function clear() {
+        states.clear(); pending.clear(); dependents.clear(); contributions.clear(); waitingContributions.clear();
+        groups.forEach(function (group, id) { group.keys.clear(); group.waiting.clear(); scheduleGroup(id); });
+        rows.forEach(function (items) { items.forEach(function (row) { paintRow(row, null); }); });
+        window.ChatActivityClock.clear();
+      }
+      function root(state) {
+        var footer = document.getElementById("chat-root-activity");
+        var label = document.getElementById("chat-root-activity-label");
+        var text = state === "Thinking" ? "Thinking" : state === "Working" ? "Working" :
+          state === "WaitingForApproval" ? "Waiting for approval" : waiting(state) ? "Waiting for input" : state === "Failed" ? "Failed" :
+          state === "Cancelled" ? "Cancelled" : "";
+        if (label.textContent !== text) label.textContent = text;
+        window.ChatActivityClock.activate(footer.querySelector(".chat-activity-clock"), executing(state), waiting(state));
+      }
+      return {
+        beginBatch: function () { batchDepth++; },
+        endBatch: function () {
+          if (--batchDepth) return;
+          var pendingGroups = dirtyGroups; dirtyGroups = new Set();
+          pendingGroups.forEach(paintGroup);
+        },
+        begin: function (value) { generation = value; epoch = null; rootRevision = -1n; clear(); root(null); window.ChatActivityClock.attach(); },
+        detach: function (value) { if (value === generation) window.ChatActivityClock.detach(); },
+        apply: function (command) {
+          if (command.generation !== generation) return;
+          var revision = BigInt(command.revision);
+          if (command.type === "activity") {
+            if (command.reset) {
+              if (epoch === command.epoch && revision <= rootRevision) return;
+              clear(); epoch = command.epoch; rootRevision = -1n;
+            }
+            if (epoch !== command.epoch || revision <= rootRevision) return;
+            rootRevision = revision; root(command.root); return;
+          }
+          if (epoch !== command.epoch || revision < rootRevision) return;
+          var current = states.get(command.key);
+          if (current && revision <= current.revision) return;
+          if (command.type === "activity-leaf") pending.set(command.key, { state: command.state, ancestors: [], revision: revision });
+          else if (command.type === "activity-ancestors") {
+            var staged = pending.get(command.key);
+            if (staged?.revision === revision) staged.ancestors.push.apply(staged.ancestors, command.ancestors);
+          } else if (command.type === "activity-commit") {
+            var staged = pending.get(command.key);
+            if (staged?.revision !== revision) return;
+            current?.ancestors.forEach(function (owner) {
+              var children = dependents.get(owner);
+              children?.delete(command.key);
+              if (!children?.size) dependents.delete(owner);
+            });
+            if (executing(staged.state) || waiting(staged.state) || rows.get(command.key)?.size)
+              states.set(command.key, staged);
+            else states.delete(command.key);
+            pending.delete(command.key);
+            if (executing(staged.state) || waiting(staged.state)) staged.ancestors.forEach(function (owner) {
+              if (!dependents.has(owner)) dependents.set(owner, new Set());
+              dependents.get(owner).add(command.key);
+            });
+            applyLeaf(command.key);
+          }
+        },
+        reconcile: register,
+        refreshRow: function (row) { if (row?.dataset.executionKey) refreshOwner(row.dataset.executionKey); },
+        diagnostics: function () { return Object.assign({ states: states.size, rows: rows.size, groups: groups.size }, counters); }
+      };
+    })();
+  </script>
+  <script>
+    window.ChatDomStream = (function () {
+      "use strict";
+      var streams = new Map(), inspectors = new WeakMap(), activeGeneration = null, retiredGeneration = null;
+      var retiredGenerations = new Set();
+      var persistentRegions = Object.freeze(["history-loading-state", "history-navigation", "history-ancestor-links",
+        "chat-history-container", "running-items-container", "parent-agent-panel-sentinel", "subagent-panel-sentinel", "chat-root-activity"]);
+      function semanticAttribute(node, name, namespace) {
+        if (namespace === "http://www.w3.org/XML/1998/namespace") return ["xml:lang", "xml:space"].includes(name);
+        if (namespace === "http://www.w3.org/2000/xmlns/") return name === "xmlns" || name.startsWith("xmlns:");
+        if (namespace === "http://www.w3.org/1999/xlink")
+          return name === "xlink:href" && node.namespaceURI === "http://www.w3.org/2000/svg" && "href" in node;
+        if (namespace) return false;
+        if (["id", "class", "title", "lang", "dir", "style", "role", "slot", "part"].includes(name)) return true;
+        if (name.startsWith("aria-")) return ["activedescendant", "atomic", "autocomplete", "braillelabel",
+          "brailleroledescription", "busy", "checked", "colcount", "colindex", "colindextext", "colspan",
+          "controls", "current", "describedby", "description", "details", "disabled", "errormessage",
+          "expanded", "flowto", "haspopup", "hidden", "invalid", "keyshortcuts", "label", "labelledby",
+          "level", "live", "modal", "multiline", "multiselectable", "orientation", "owns", "placeholder",
+          "posinset", "pressed", "readonly", "relevant", "required", "roledescription", "rowcount",
+          "rowindex", "rowindextext", "rowspan", "selected", "setsize", "sort", "valuemax", "valuemin",
+          "valuenow", "valuetext"].includes(name.slice(5));
+        if (name.startsWith("data-") || name.startsWith("on") || name === "srcdoc") return false;
+        if (!name.startsWith("aria-") && !["href", "src", "srcset", "alt", "name", "value", "placeholder",
+          "download", "rel", "media", "type", "pattern", "action", "formaction", "poster", "cite", "headers",
+          "for", "usemap", "label", "summary", "datetime", "ping", "sandbox", "accept", "accept-charset",
+          "sizes", "autocomplete", "integrity", "nonce", "content"].includes(name)) return false;
+        if (name === "href" && node.namespaceURI === "http://www.w3.org/1998/Math/MathML") return true;
+        var property = ({for:"htmlFor", "accept-charset":"acceptCharset", usemap:"useMap", datetime:"dateTime",
+            formaction:"formAction", autocomplete:"autocomplete", srcset:"srcset"})[name] || name;
+        return property in node;
+      }
+      function resourceAttribute(node, name) {
+        return ["src", "srcset", "poster"].includes(name) || (name === "href" || name === "xlink:href") &&
+          ["link", "base", "image", "use", "feImage"].includes(node.localName);
+      }
+      function writeAttribute(node, name, value, namespace) {
+        if (namespace) node.setAttributeNS(namespace, name, value);
+        else node.setAttribute(name, value);
+      }
+      function abort(stream, generation) {
+        var state = streams.get(stream);
+        if (!state || state.generation !== generation) return;
+        if (state.patch?.target._chatPatchStream === stream) {
+          delete state.patch.target._chatPatchStream;
+          state.patch.target.removeAttribute("data-chat-streaming");
+        }
+        var root = !state.patch && state.stack[0];
+        if (root) {
+          root.inert = false;
+          root.removeAttribute("data-chat-streaming");
+          root._deferredToolActions = null;
+        }
+        streams.delete(stream);
+      }
+      function abortGeneration(generation) {
+        if (generation === activeGeneration) {
+          retiredGeneration = generation;
+          window.ChatExecutionActivity.detach(generation);
+        }
+        if (typeof generation === "string") retiredGenerations.add(generation);
+        for (var [stream, state] of streams) if (state.generation === generation) abort(stream, generation);
+      }
+      function read(element, name) {
+        if (!element) return null;
+        var saved = name === "data-details-target" && inspectors.get(element);
+        if (!saved) return element.getAttribute(name);
+        if (!saved.complete) throw new Error("The inspector owner is still rendering.");
+        return saved.parts.join("");
+      }
+      function stamp(node, generation, owned) {
+        if (node.nodeType !== 1) return;
+        if (persistentRegions.includes(node.id)) node.setAttribute("data-chat-occurrence", node.id);
+        owned = owned || node.hasAttribute("data-chat-owned-region");
+        if (owned && node.id && !node.hasAttribute("data-chat-occurrence"))
+          node.setAttribute("data-chat-occurrence", node.id);
+        if (node.hasAttribute("data-chat-occurrence")) node.setAttribute("data-chat-generation", generation);
+        for (var child = node.firstElementChild; child; child = child.nextElementSibling) stamp(child, generation, owned);
+      }
+      async function retire(target, generation) {
+        generation = generation ?? activeGeneration;
+        function assertGeneration() {
+          if (generation !== activeGeneration ||
+              generation !== null && (generation === retiredGeneration || retiredGenerations.has(generation)))
+            throw new Error("The retiring generation changed.");
+        }
+        assertGeneration();
+        // Quarantine before yielding: connected gutter observers can otherwise
+        // reattach descendants that the postorder traversal has already removed.
+        target.remove();
+        var stack = [{node:target, next:target.firstChild}];
+        while (stack.length) {
+          for (var count = 0; count < 32 && stack.length; count++) {
+            assertGeneration();
+            var frame = stack[stack.length - 1], child = frame.next;
+            if (child) {
+              frame.next = child.nextSibling;
+              stack.push({node:child, next:child.firstChild});
+            } else {
+              frame.node.remove();
+              stack.pop();
+            }
+          }
+          if (stack.length) await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+      }
+      async function apply(command, patches) {
+        if (command.generation !== activeGeneration || command.generation === retiredGeneration)
+          throw new Error("The structural generation is no longer current.");
+        var operation = command.operation, kind = operation[0], state = streams.get(command.stream);
+        if (kind === "patch-begin") {
+          if (state || command.sequence !== 0) throw new Error("Duplicate structural tool publication.");
+          var patch = await patches.prepare(operation[1]);
+          if (command.generation !== activeGeneration || command.generation === retiredGeneration)
+            throw new Error("The structural patch owner retired during preparation.");
+          state = {patch:patch, skip:!patch, parent:patch && patch.target.parentNode,
+            before:null, stack:[], pending:null, generation:command.generation, next:0};
+          if (patch) {
+            if (patch.target._chatPatchStream) throw new Error("Overlapping retained tool publications.");
+            patch.target._disclosedLiveCapture = null;
+            patch.target._chatPatchStream = command.stream;
+            patch.target.setAttribute("data-chat-streaming", "");
+          }
+          streams.set(command.stream, state);
+        } else if (kind === "begin") {
+          if (state || command.sequence !== 0) throw new Error("Duplicate structural publication.");
+          var target = document.getElementById(operation[1]), location = operation[2];
+          if (!target || target.closest("[data-chat-generation]")?.dataset.chatGeneration !== command.generation)
+            throw new Error("The structural publication owner is no longer current.");
+          var inside = location === "append" || location === "prepend";
+          var parent = inside ? target : target.parentNode;
+          var before = location === "prepend" ? target.firstChild :
+            location === "before" || location === "replace" ? target : location === "after" ? target.nextSibling : null;
+          if (!["append", "prepend", "before", "after", "replace"].includes(location))
+            throw new Error("Invalid structural insertion location.");
+          state = {parent:parent, before:before, stack:[], pending:null, generation:command.generation, next:0};
+          streams.set(command.stream, state);
+          if (location === "replace") {
+            state.before = target.nextSibling;
+            await retire(target, command.generation);
+          }
+          if (command.generation !== activeGeneration || streams.get(command.stream) !== state ||
+              command.generation === retiredGeneration)
+            throw new Error("The structural owner changed during retirement.");
+        }
+        if (!state || state.generation !== command.generation || command.sequence !== state.next++)
+          throw new Error("A structural publication lost its sequence or generation.");
+        if (state.skip) {
+          if (kind === "end") streams.delete(command.stream);
+          return;
+        }
+        if (state.finished && kind !== "end") throw new Error("The retained tool publication already completed.");
+        if (state.patch && !state.finished && state.patch.target._chatPatchStream !== command.stream)
+          throw new Error("The retained tool publication lost its owner.");
+        if (state.skipRegion && ["open", "attribute", "attribute-start", "attribute-part", "attribute-end",
+          "inspector-start", "inspector-part", "inspector-end", "attach", "html", "text", "comment", "close"].includes(kind)) return;
+        if (!state.parent.isConnected) throw new Error("A structural publication lost its parent.");
+        if (state.attribute && !["attribute-part", "attribute-end"].includes(kind))
+          throw new Error("An indivisible semantic attribute is incomplete.");
+        if (state.inspector && !["inspector-part", "inspector-end"].includes(kind))
+          throw new Error("An owned inspector is incomplete.");
+        var parent = state.stack.length ? state.stack[state.stack.length - 1] : state.parent;
+        function append(node) {
+          if (state.stack.length) parent.appendChild(node);
+          else state.parent.insertBefore(node, state.before);
+        }
+        switch (kind) {
+          case "begin":
+          case "patch-begin": break;
+          case "region": {
+            if (!state.patch || state.stack.length || state.pending) throw new Error("Invalid retained structural region.");
+            var region = operation[1] === "summary" ? state.patch.summary :
+              operation[1] === "pair" ? state.patch.pairSummary :
+              operation[1] === "body" ? state.patch.body :
+              operation[1] === "failure" ? state.patch.deferred : null;
+            if (!region || !region.isConnected) throw new Error("The retained structural region was retired.");
+            state.skipRegion = operation[1] !== "failure" &&
+              (region.dataset.chatFragmentHash === operation[2] ||
+                !region.hasAttribute("data-chat-streamed") && operation[3] != null && region.innerHTML === operation[3]);
+            state.region = region;
+            if (state.skipRegion) break;
+            region.setAttribute("data-chat-streamed", "");
+            state.before = null;
+            if (operation[1] === "failure") {
+              state.parent = region.parentNode;
+              state.before = region.nextSibling;
+              await retire(region, command.generation);
+            } else {
+              state.parent = region;
+              patches.detachActivity(region, state.patch);
+              while (region.firstChild) await retire(region.firstChild, command.generation);
+            }
+            break;
+          }
+          case "region-end":
+            if (!state.patch || state.stack.length || state.pending || !state.region)
+              throw new Error("Incomplete retained structural region.");
+            state.region.dataset.chatFragmentHash = operation[1];
+            state.skipRegion = false;
+            state.region = null;
+            break;
+          case "open":
+            if (state.pending || operation[2] === "script") throw new Error("Invalid structural element.");
+            state.pending = document.createElementNS(operation[1], operation[2]);
+            state.resources = [];
+            break;
+          case "attribute": {
+            if (!state.pending || operation[2].length > 2048) throw new Error("Invalid structural attribute.");
+            if (resourceAttribute(state.pending, operation[1])) state.resources.push(operation.slice(1));
+            else writeAttribute(state.pending, operation[1], operation[2], operation[3]);
+            break;
+          }
+          case "attribute-start":
+            if (!state.pending || state.pending.isConnected ||
+                !semanticAttribute(state.pending, operation[1], operation[2]))
+              throw new Error("An atomic attribute requires its detached native semantic owner.");
+            state.attribute = {owner:state.pending, name:operation[1], namespace:operation[2], parts:[]};
+            break;
+          case "attribute-part":
+            if (!state.attribute || state.attribute.owner !== state.pending ||
+                typeof operation[1] !== "string" || operation[1].length > 2048)
+              throw new Error("Invalid owned semantic attribute part.");
+            state.attribute.parts.push(operation[1]);
+            break;
+          case "attribute-end": {
+            var attribute = state.attribute;
+            if (!attribute || attribute.owner !== state.pending) throw new Error("Missing semantic attribute owner.");
+            // The only unbounded scalar write: complete native semantic attributes,
+            // never HTML/text or application metadata. Resources wait for all attributes.
+            var value = attribute.parts.join("");
+            state.attribute = null;
+            if (resourceAttribute(attribute.owner, attribute.name))
+              state.resources.push([attribute.name, value, attribute.namespace]);
+            else {
+              writeAttribute(attribute.owner, attribute.name, value, attribute.namespace);
+              await new Promise(resolve => requestAnimationFrame(resolve));
+              if (command.generation !== activeGeneration || streams.get(command.stream) !== state)
+                throw new Error("The semantic attribute generation retired.");
+            }
+            break;
+          }
+          case "inspector-start": {
+            var owner = state.pending || state.patch?.target;
+            if (!owner) throw new Error("An inspector requires its structural owner.");
+            state.inspector = {owner:owner, parts:[], complete:false};
+            break;
+          }
+          case "inspector-part": {
+            var owner = state.pending || state.patch?.target;
+            var inspector = state.inspector;
+            if (!inspector || inspector.owner !== owner || operation[1].length > 2048)
+              throw new Error("Invalid inspector part.");
+            inspector.parts.push(operation[1]);
+            break;
+          }
+          case "inspector-end": {
+            var owner = state.pending || state.patch?.target;
+            var inspector = state.inspector;
+            if (!inspector || inspector.owner !== owner) throw new Error("Missing inspector owner.");
+            inspector.complete = true;
+            inspectors.set(owner, inspector);
+            owner.setAttribute("data-details-target", "");
+            state.inspector = null;
+            break;
+          }
+          case "inspector-clear":
+            if (!state.patch) throw new Error("A cleared inspector requires its retained owner.");
+            inspectors.delete(state.patch.target);
+            state.patch.target.removeAttribute("data-details-target");
+            break;
+          case "inspector":
+            if (!state.patch || operation[1].length > 2048) throw new Error("Invalid retained inspector scalar.");
+            inspectors.delete(state.patch.target);
+            state.patch.target.setAttribute("data-details-target", operation[1]);
+            break;
+          case "attach": {
+            var node = state.pending;
+            if (!node) throw new Error("Missing prepared structural element.");
+            var resources = state.resources;
+            state.resources = null;
+            for (var resource of resources) writeAttribute(node, resource[0], resource[1], resource[2]);
+            if (resources.some(resource => resource[1].length > 2048)) {
+              await new Promise(resolve => requestAnimationFrame(resolve));
+              if (command.generation !== activeGeneration || streams.get(command.stream) !== state ||
+                  !state.parent.isConnected) throw new Error("The resource attribute owner retired.");
+            }
+            stamp(node, command.generation, !!parent.closest("[data-chat-owned-region]"));
+            node.setAttribute("data-chat-streamed", "");
+            if (!state.stack.length && !state.patch) { node.inert = true; node.setAttribute("data-chat-streaming", ""); }
+            append(node);
+            state.stack.push(node);
+            state.pending = null;
+            break;
+          }
+          case "html": {
+            if (operation[1].length > 2048) throw new Error("Oversized parsed structural fragment.");
+            var htmlContext = parent.namespaceURI === "http://www.w3.org/1999/xhtml";
+            var context = htmlContext ? document.createElement("template") :
+              document.createElementNS(parent.namespaceURI, parent.localName);
+            if (parent.namespaceURI === "http://www.w3.org/1998/Math/MathML" && parent.localName === "annotation-xml") {
+              var encoding = parent.getAttribute("encoding");
+              if (encoding !== null) context.setAttribute("encoding", encoding);
+            }
+            context.innerHTML = operation[1];
+            var fragment = htmlContext ? context.content : context;
+            for (var node of Array.from(fragment.childNodes)) {
+              stamp(node, command.generation, !!parent.closest("[data-chat-owned-region]"));
+              append(node);
+            }
+            break;
+          }
+          case "text":
+          case "comment":
+            if (operation[1].length > 2048) throw new Error("Oversized structural text.");
+            append(kind === "text" ? document.createTextNode(operation[1]) : document.createComment(operation[1]));
+            break;
+          case "close": {
+            var closed = state.stack.pop();
+            if (!closed || state.pending) throw new Error("Unbalanced structural publication.");
+            if (!state.stack.length && !state.patch) { closed.inert = false; closed.removeAttribute("data-chat-streaming"); }
+            break;
+          }
+          case "patch-end":
+            if (!state.patch || state.stack.length || state.pending) throw new Error("Incomplete retained tool publication.");
+            state.patch.target.removeAttribute("data-chat-streaming");
+            delete state.patch.target._chatPatchStream;
+            state.finished = true;
+            if (!operation[1]) patches.finish(state.patch);
+            break;
+          case "end":
+            if (state.stack.length || state.pending) throw new Error("Incomplete structural publication.");
+            streams.delete(command.stream);
+            break;
+          default: throw new Error("Unknown structural operation.");
+        }
+      }
+      document.addEventListener("click", function (event) {
+        var button = event.target.closest("button.copy-gutter-btn, button.inspect-gutter-btn");
+        var owner = button && button.closest("[data-chat-streaming]");
+        if (!owner) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (!owner._deferredToolActions) owner._deferredToolActions = new Set();
+        owner._deferredToolActions.add(button);
+      }, true);
+      async function replace(target, html, generation) {
+        if (html.length > 2048) throw new Error("An oversized replacement requires structural preparation.");
+        var parent = target.parentNode, following = target.nextSibling;
+        var range = document.createRange();
+        range.selectNode(target);
+        var fragment = range.createContextualFragment(html);
+        await retire(target, generation || activeGeneration);
+        parent.insertBefore(fragment, following);
+      }
+      return {apply:apply, abort:abort, abortGeneration:abortGeneration, read:read, replace:replace, retire:retire,
+        persistentRegions:persistentRegions,
+        isRetiredGeneration:function (generation) { return retiredGenerations.has(generation); },
+        pendingCount:function () { return streams.size; },
+        clearInspector:function (element) { inspectors.delete(element); },
+        reset:function (generation) {
+          for (var [stream, state] of streams) abort(stream, state.generation);
+          activeGeneration = generation;
+          retiredGeneration = null;
+        }};
+    })();
+  </script>
+  <script>
+    (function () {
+      var navigation = document.getElementById("history-navigation");
+      function send(type, value) {
+        var state = document.getElementById("history-navigation-state");
+        var generation = state.getAttribute("data-history-generation");
+        if (!generation) { return; }
+        if (navigation.hasAttribute("data-history-pending")) { return; }
+        navigation.setAttribute("data-history-pending", "");
+        var message = { type: type, generation: generation };
+        message.index = value;
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage(JSON.stringify(message));
+        }
+      }
+      navigation.addEventListener("click", function (event) {
+        var action = event.target.getAttribute("data-history-action");
+        if (!action) { return; }
+        var state = document.getElementById("history-navigation-state");
+        var start = Number(state.getAttribute("data-history-start"));
+        var end = Number(state.getAttribute("data-history-end"));
+        var count = Number(state.getAttribute("data-history-count"));
+        send("historyPage", action === "older" ? Number(state.getAttribute("data-history-older")) :
+          action === "newer" ? Number(state.getAttribute("data-history-newer")) : count - 1);
+      });
+      var previousNavigationState = navigation.querySelector("#history-navigation-state");
+      new MutationObserver(function () {
+        var navigationState = navigation.querySelector("#history-navigation-state");
+        if (navigationState === previousNavigationState) { return; }
+        previousNavigationState = navigationState;
+        navigation.removeAttribute("data-history-pending");
+        var marker = navigation.querySelector("[data-history-target]");
+        var target = marker && document.getElementById(marker.getAttribute("data-history-target"));
+        if (target) {
+          for (var ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
+            if (ancestor.matches("details")) { ancestor.open = true; }
+          }
+          target.querySelectorAll("details").forEach(function (details) { details.open = true; });
+          window.ChatHistoryViewport.navigate(target);
+          target.tabIndex = -1;
+          target.focus({ preventScroll: true });
+        }
+      }).observe(navigation, { childList: true, subtree: true });
+      navigation.addEventListener("keydown", function (event) {
+        if (event.key !== "Enter") { return; }
+        if (event.target.hasAttribute("data-history-jump")) {
+          send("historyPage", Math.max(0, Number(event.target.value) - 1));
+        }
+      });
+    })();
+  </script>
+  <script>
+    window.ChatHistoryViewport = (function () {
+      "use strict";
+      var samples = new Map(), collapsed = new Map(), observed = new Set(), positioned = new Set();
+      var generation = null, state = null, pending = 0, sequence = 0, frame = 0, historyMutation = false;
+      var anchor = null, selectionAnchor = null, mutationSelection = null;
+      var patchStreams = new Set();
+      var average = 0, width = 0, logicalCount = 0, loadedStart = 0;
+      var offsets = [], corrections = [0], scale = 1, needsScroll = false, following = true;
+      var scrollIntent = false, dragging = false, ownedScroll = null;
+      var observedScroll = scrollY;
+      var layoutPending = false;
+      var requestedPosition = null;
+      var navigationTarget = null;
+      var navigationOwned = false;
+      var before = document.getElementById("history-before-spacer");
+      var after = document.getElementById("history-after-spacer");
+      var resize = new ResizeObserver(scheduleLayout);
+
+      function schedule() {
+        if (!frame) frame = requestAnimationFrame(update);
+      }
+      function scheduleLayout() {
+        layoutPending = true;
+        schedule();
+      }
+      function reconcileAnchorMotion() {
+        if (!anchor || anchor.scroll === scrollY) return;
+        var maximum = Math.max(0, document.scrollingElement.scrollHeight - innerHeight);
+        // A shortened range clamps layout, rather than moving the reader.
+        if (!(layoutPending && anchor.scroll > maximum && Math.abs(scrollY - maximum) < 1))
+          anchor.top += anchor.scroll - scrollY;
+        anchor.scroll = scrollY;
+      }
+      function rows() {
+        return [...document.querySelectorAll("#chat-history-container [data-history-offset]")];
+      }
+      function saveAnchor(selectedOnly) {
+        var selection = getSelection(), selected = selection && selection.anchorNode;
+        if (mutationSelection) {
+          if (selection.anchorNode === mutationSelection.start && selection.anchorOffset === mutationSelection.startOffset &&
+              selection.focusNode === mutationSelection.end && selection.focusOffset === mutationSelection.endOffset) return;
+          mutationSelection = null;
+        }
+        var element = selected && (selected.nodeType === 1 ? selected : selected.parentElement);
+        var selectedRow = element && (element.closest("#chat-history-container [data-history-index]") ||
+          element.closest("#chat-history-container > [data-chat-owned-region]"));
+        var selectedContent = selectedRow && (element.closest("pre") || element);
+        if (selectionAnchor && selectedContent === selectionAnchor.node && !selection.isCollapsed &&
+            selection.anchorNode === selectionAnchor.start && selection.anchorOffset === selectionAnchor.startOffset &&
+            selection.focusNode === selectionAnchor.end && selection.focusOffset === selectionAnchor.endOffset) {
+          anchor = selectionAnchor;
+          return;
+        }
+        selectionAnchor = null;
+        if (selectedOnly && (!selectedContent || selection.isCollapsed)) return;
+        var navigation = document.getElementById("history-navigation");
+        var top = Math.max(0, navigation.getBoundingClientRect().bottom);
+        function visible(node) {
+          var rect = node.getBoundingClientRect();
+          return rect.height > 0 && rect.bottom > top && rect.top < innerHeight;
+        }
+        if (selectedOnly && !visible(selectedContent)) return;
+        var row = selectedContent && !selection.isCollapsed && visible(selectedContent)
+          ? selectedContent : [...document.getElementById("chat-history-container").children].find(visible);
+        anchor = row ? anchor?.node === row && !scrollIntent && !dragging
+          ? anchor : { node: row, top: row.getBoundingClientRect().top, scroll:scrollY } : null;
+        if (row && row === selectedContent) {
+          following = false;
+          selectionAnchor = anchor;
+          selectionAnchor.start = selection.anchorNode; selectionAnchor.startOffset = selection.anchorOffset;
+          selectionAnchor.end = selection.focusNode; selectionAnchor.endOffset = selection.focusOffset;
+        }
+      }
+      function upperBound(values, value) {
+        var low = 0, high = values.length;
+        while (low < high) {
+          var middle = (low + high) >>> 1;
+          if (values[middle] < value) low = middle + 1; else high = middle;
+        }
+        return low;
+      }
+      function rawPrefix(rank) {
+        var index = upperBound(offsets, rank - state.origin);
+        return rank * average + corrections[index];
+      }
+      function prefix(rank) {
+        var result = rawPrefix(rank);
+        collapsed.forEach(function (range) {
+          var first = range.first + state.origin, end = range.end + state.origin;
+          var through = Math.min(rank, end);
+          if (through > first) {
+            result -= rawPrefix(through) - rawPrefix(first);
+            result += range.height * (through - first) / (end - first);
+          }
+        });
+        return Math.max(0, result);
+      }
+      function rankAt(height) {
+        var low = 0, high = state.count;
+        while (low < high) {
+          var middle = (low + high) >>> 1;
+          if (prefix(middle + 1) <= height) low = middle + 1; else high = middle;
+        }
+        return Math.min(state.count - 1, low);
+      }
+      function boundedSet(map, key, value, limit) {
+        map.delete(key); map.set(key, value);
+        while (map.size > limit) map.delete(map.keys().next().value);
+      }
+      function outerHeight(node) {
+        var height = node.getBoundingClientRect().height;
+        if (!height) return 0;
+        var style = getComputedStyle(node);
+        return height + parseFloat(style.marginTop) + parseFloat(style.marginBottom);
+      }
+      function scrollTo(top) {
+        var previous = scrollY;
+        window.scrollTo(0, top);
+        if (Math.abs(scrollY - previous) >= 0.5) ownedScroll = scrollY;
+      }
+      function retainAddresses() {
+        var selection = getSelection(), addresses = [];
+        [selection.anchorNode, selection.focusNode, document.activeElement].forEach(function (node) {
+          var element = node && (node.nodeType === 1 ? node : node.parentElement);
+          var row = element && (element.closest("#chat-history-container .chat-tool-call") ||
+            element.closest("#chat-history-container [data-history-index]"));
+          if (row && row.id && !addresses.includes(row.id)) addresses.push(row.id);
+        });
+        return addresses.slice(0, 3);
+      }
+      function requestViewport() {
+        if (!state || pending || !needsScroll || state.count <= state.end - state.start) return;
+        needsScroll = false;
+        var history = document.getElementById("chat-history-container").getBoundingClientRect();
+        var target = innerHeight * 0.45, rank, fraction = 0, estimated;
+        if (target < history.top) estimated = Math.max(0,
+          (target - before.getBoundingClientRect().top) / scale);
+        else if (target > history.bottom) estimated = prefix(state.end) + (target - history.bottom) / scale;
+        else {
+          var row = rows().find(function (node) {
+            var rect = node.getBoundingClientRect();
+            return !node.hasAttribute("data-history-pinned") && rect.height > 0 && rect.bottom >= target;
+          });
+          rank = row ? Number(row.dataset.historyOffset) + state.origin : state.start;
+          if (row) {
+            var rect = row.getBoundingClientRect();
+            fraction = Math.max(0, Math.min(1, (target - rect.top) / Math.max(1, rect.height)));
+          }
+        }
+        if (estimated !== undefined) {
+          rank = rankAt(estimated);
+          fraction = Math.max(0, Math.min(1,
+            (estimated - prefix(rank)) / Math.max(1, prefix(rank + 1) - prefix(rank))));
+        }
+        if ((rank >= state.start + 40 || state.start === 0) &&
+            (rank < state.end - 40 || state.end === state.count)) return;
+        pending = ++sequence;
+        requestedPosition = {
+          request:pending, offset:rank - state.origin, fraction:fraction, target:target / innerHeight
+        };
+        window.chrome.webview.postMessage(JSON.stringify({
+          type:"historyViewport", generation:generation, index:rank,
+          catalogue:state.catalogue, request:pending, retained:retainAddresses()
+        }));
+      }
+      function update() {
+        frame = 0;
+        if ((scrollIntent || dragging) && Math.abs(scrollY - observedScroll) >= 0.5) {
+          saveAnchor(); needsScroll = !following; scrollIntent = false;
+        }
+        if (historyMutation) return;
+        // Native selection is current before its queued selectionchange event.
+        // Admit it before an older row anchor can move the selected body offscreen.
+        if (!scrollIntent && !dragging) saveAnchor(true);
+        var marker = document.getElementById("history-navigation-state");
+        var nextGeneration = marker.getAttribute("data-history-generation");
+        if (!nextGeneration || !marker.hasAttribute("data-history-visible-count")) return;
+        if (generation !== nextGeneration) {
+          generation = nextGeneration; samples.clear(); collapsed.clear();
+          navigationOwned = !!(navigationTarget && navigationTarget.generation === nextGeneration);
+          pending = 0; requestedPosition = null; anchor = null; selectionAnchor = null; mutationSelection = null;
+          patchStreams.clear(); average = 0;
+          layoutPending = true;
+        }
+        if (navigationTarget && navigationTarget.generation !== generation) navigationTarget = null;
+        var next = {
+          count:Number(marker.dataset.historyVisibleCount),
+          start:Number(marker.dataset.historyVisibleStart), end:Number(marker.dataset.historyVisibleEnd),
+          origin:Number(marker.dataset.historyOrdinalOrigin), catalogue:marker.dataset.historyCatalogue
+        };
+        var history = document.getElementById("chat-history-container");
+        var nextWidth = history.getBoundingClientRect().width;
+        var nextLogicalCount = Number(marker.dataset.historyCount);
+        var nextLoadedStart = Number(marker.dataset.historyLoadedStart);
+        if (nextWidth !== width || nextLogicalCount !== logicalCount ||
+            state && next.count !== state.count && nextLoadedStart === loadedStart) {
+          samples.clear(); collapsed.clear();
+          layoutPending = true;
+        }
+        if (!state || next.start !== state.start || next.end !== state.end ||
+            next.origin !== state.origin) layoutPending = true;
+        state = next; width = nextWidth; logicalCount = nextLogicalCount; loadedStart = nextLoadedStart;
+        // The measured viewport is the sole anchor owner while offscreen spacers are active.
+        document.documentElement.style.overflowAnchor = next.count > next.end - next.start ? "none" : "";
+        if (pending && Number(marker.dataset.historyViewportRequest) >= pending) {
+          if (Number(marker.dataset.historyViewportRejected) === pending) {
+            requestedPosition = null;
+            needsScroll = true;
+          }
+          pending = 0;
+        }
+        var current = rows(), connected = new Set(current), positive = 0, positiveCount = 0;
+        observed.forEach(function (node) {
+          if (!connected.has(node)) { resize.unobserve(node); observed.delete(node); }
+        });
+        var groups = new Map();
+        current.forEach(function (row) {
+          if (!observed.has(row)) { observed.add(row); resize.observe(row); }
+          var height = outerHeight(row), span = 1;
+          var group = row.closest("details.chat-tool-group") || row.querySelector("details.chat-tool-group");
+          if (group) {
+            var geometry = groups.get(group);
+            if (!geometry) {
+              var root = group.closest("#chat-history-container > [data-chat-owned-region]") || group;
+              var members = current.filter(function (candidate) { return root.contains(candidate); });
+              geometry = {
+                root:root, first:members[0], height:outerHeight(root),
+                aggregate:!group.querySelector("[data-history-offset]"),
+                pinned:members.every(function (member) { return member.hasAttribute("data-history-pinned"); })
+              };
+              geometry.header = Math.max(0, geometry.height -
+                members.reduce(function (sum, member) { return sum + outerHeight(member); }, 0));
+              groups.set(group, geometry);
+            }
+            var first = Number(geometry.first.dataset.historyGroupStart), end = Number(geometry.first.dataset.historyGroupEnd);
+            if (!group.open || geometry.aggregate) {
+              collapsed.forEach(function (range, id) {
+                if (id !== group.id && first < range.end && end > range.first) collapsed.delete(id);
+              });
+              boundedSet(collapsed, group.id, { first:first, end:end, height:geometry.height }, 256);
+              if (geometry.aggregate) span = Math.max(1, end - first);
+            } else {
+              collapsed.delete(group.id);
+              if (row === geometry.first) height += geometry.header;
+            }
+          }
+          boundedSet(samples, row.id, { offset:Number(row.dataset.historyOffset), height:height, span:span }, 2048);
+        });
+        samples.forEach(function (sample) {
+          if (sample.height > 0) { positive += sample.height; positiveCount += sample.span; }
+        });
+        if (positiveCount) average = positive / positiveCount;
+        else collapsed.forEach(function (range) { if (range.height > 0) average = range.height; });
+        if (!(average > 0) || !state.count) return;
+        var measured = [...samples.values()].sort(function (a, b) { return a.offset - b.offset; });
+        offsets = []; corrections = [0];
+        measured.forEach(function (sample) {
+          offsets.push(sample.offset);
+          corrections.push(corrections[corrections.length - 1] + sample.height - average);
+        });
+        var first = state.start, end = state.end;
+        collapsed.forEach(function (range) {
+          var startRank = range.first + state.origin, endRank = range.end + state.origin;
+          if (startRank <= first && first < endRank) first = startRank;
+          if (startRank < end && end <= endRank) end = endRank;
+        });
+        var older = prefix(first), newer = Math.max(0, prefix(state.count) - prefix(end));
+        // Compress only offscreen estimates, never actual row content, below native scroll-range limits.
+        scale = Math.min(1, Math.max(1, 8 * 1024 * 1024 - history.getBoundingClientRect().height) /
+          Math.max(1, older + newer));
+        history.style.position = "relative";
+        reconcileAnchorMotion();
+        var geometryChanged = false;
+        var nextPositioned = new Set();
+        current.forEach(function (row) {
+          if (row.hasAttribute("data-history-pinned")) {
+            var group = row.closest("details.chat-tool-group") || row.querySelector("details.chat-tool-group");
+            var geometry = group && groups.get(group);
+            var target = geometry && geometry.pinned ? geometry.root : row;
+            var position = ((prefix(Number(row.dataset.historyOffset) + state.origin) - older) * scale) + "px";
+            if (target.style.position !== "absolute" || target.style.top !== position) geometryChanged = true;
+            target.style.position = "absolute";
+            target.style.top = position;
+            target.style.left = "0"; target.style.right = "0";
+            nextPositioned.add(target);
+          }
+        });
+        positioned.forEach(function (node) {
+          if (!nextPositioned.has(node)) {
+            geometryChanged = true;
+            node.style.removeProperty("position"); node.style.removeProperty("top");
+            node.style.removeProperty("left"); node.style.removeProperty("right");
+          }
+        });
+        positioned = nextPositioned;
+        var olderHeight = (older * scale) + "px", newerHeight = (newer * scale) + "px";
+        if (before.style.height !== olderHeight) { geometryChanged = true; before.style.height = olderHeight; }
+        if (after.style.height !== newerHeight) { geometryChanged = true; after.style.height = newerHeight; }
+        var restoredSelection = false;
+        if (navigationTarget && navigationTarget.node.isConnected) {
+          navigationTarget.node.scrollIntoView({block:"center"});
+          ownedScroll = scrollY;
+          // Selection endpoints survive navigation, but their saved geometry must
+          // be recaptured at the explicit destination, not restored over it.
+          selectionAnchor = null;
+          anchor = {node:navigationTarget.node, top:navigationTarget.node.getBoundingClientRect().top, scroll:scrollY};
+          navigationTarget = null;
+        } else if (following) scrollTo(document.scrollingElement.scrollHeight);
+        else if (anchor && anchor.node.isConnected &&
+            (geometryChanged || layoutPending && state.count > state.end - state.start)) {
+          // Only managed layout transactions restore geometry. With all rows
+          // rendered, native anchoring (or the selected-reader bridge) owns it.
+          var displacement = anchor.node.getBoundingClientRect().top - anchor.top;
+          if (Math.abs(displacement) >= 0.5) scrollTo(scrollY + displacement);
+          restoredSelection = anchor === selectionAnchor;
+        } else if (requestedPosition &&
+            Number(marker.dataset.historyViewportRequest) >= requestedPosition.request) {
+          var requestedRow = current.find(function (row) {
+            return Number(row.dataset.historyOffset) === requestedPosition.offset;
+          });
+          if (requestedRow) {
+            var requestedRect = requestedRow.getBoundingClientRect();
+            scrollTo(scrollY + requestedRect.top + requestedRect.height * requestedPosition.fraction -
+              innerHeight * requestedPosition.target);
+          }
+        }
+        if (requestedPosition && Number(marker.dataset.historyViewportRequest) >= requestedPosition.request)
+          requestedPosition = null;
+        mutationSelection = null;
+        layoutPending = false;
+        if (anchor && anchor.node.isConnected) {
+          // Keep the reader's selected position across successive spacer updates.
+          // Rebasing on each rounded scroll offset accumulates subpixel drift.
+          if (!restoredSelection) anchor.top = anchor.node.getBoundingClientRect().top;
+          anchor.scroll = scrollY;
+        }
+        saveAnchor();
+        observedScroll = scrollY;
+        requestViewport();
+      }
+      window.addEventListener("scroll", function () {
+        if (ownedScroll !== null && Math.abs(scrollY - ownedScroll) < 1) {
+          ownedScroll = null;
+        } else if ((scrollIntent || dragging) && Math.abs(scrollY - observedScroll) >= 0.5) {
+          saveAnchor(); needsScroll = !following; scrollIntent = false;
+        } else if (!layoutPending && !historyMutation && scrollY !== observedScroll) {
+          needsScroll = !following;
+        }
+        observedScroll = scrollY;
+        schedule();
+      }, {passive:true});
+      ["wheel", "touchstart", "touchmove", "keydown", "mousedown"].forEach(function (name) {
+        window.addEventListener(name, function (event) {
+          following = false;
+          navigationTarget = null;
+          navigationOwned = false;
+          anchor = null; selectionAnchor = null; mutationSelection = null; requestedPosition = null; ownedScroll = null;
+          layoutPending = false;
+          if (name === "mousedown") dragging = true;
+          scrollIntent = !(event.target.closest && event.target.closest("#history-navigation"));
+        }, {passive:true, capture:true});
+      });
+      window.addEventListener("mouseup", function () { dragging = false; }, {passive:true});
+      document.addEventListener("selectionchange", function () {
+        if (!getSelection().isCollapsed) {
+          saveAnchor(); observedScroll = scrollY;
+        } else if (!scrollIntent && !dragging) saveAnchor();
+      });
+      window.addEventListener("resize", scheduleLayout, {passive:true});
+      new MutationObserver(scheduleLayout).observe(document.getElementById("history-navigation"),
+        {childList:true, subtree:true});
+      document.addEventListener("toggle", scheduleLayout, true);
+      return {
+        navigate:function (target) {
+          navigationTarget = {node:target,
+            generation:document.getElementById("history-navigation-state").dataset.historyGeneration};
+          navigationOwned = true;
+          following = false; anchor = null; selectionAnchor = null; mutationSelection = null;
+          pending = 0; requestedPosition = null; needsScroll = false; scrollIntent = false;
+          schedule();
+        },
+        beforeMutation:function (preserve, command) {
+          reconcileAnchorMotion();
+          if (!historyMutation && !scrollIntent && !dragging) saveAnchor(true);
+          // Metadata publication must not turn an explicit destination back
+          // into tail following while its spacer geometry is settling.
+          following = !navigationOwned && !preserve && !selectionAnchor;
+          if (following) anchor = null;
+          else if (!anchor && !historyMutation) saveAnchor();
+          var target = document.getElementById(command.path);
+          if ((command.type === "update" || command.type === "remove" || command.type === "move" || command.type === "dom") &&
+              target && target.closest("#chat-history-container")) {
+            if (command.type === "dom" && command.operation[0] === "patch-begin")
+              patchStreams.add(command.stream);
+            if (!historyMutation && !selectionAnchor) {
+              var selection = getSelection();
+              if (!selection.isCollapsed) {
+                // A host write must not promote an unchanged offscreen selection
+                // over the visible reader anchor while the window is being rebuilt.
+                mutationSelection = {start:selection.anchorNode, startOffset:selection.anchorOffset,
+                  end:selection.focusNode, endOffset:selection.focusOffset};
+              }
+            }
+            historyMutation = true;
+            layoutPending = true;
+          }
+        },
+        afterMutation:function (command) {
+          // A batch may shorten and then extend the range before its frame.
+          // Record the clamp while the shortened range is still observable.
+          if (anchor) {
+            var maximum = Math.max(0, document.scrollingElement.scrollHeight - innerHeight);
+            if (anchor.scroll > maximum && Math.abs(scrollY - maximum) < 1)
+              anchor.scroll = scrollY;
+          }
+          if (command.path === "history-navigation-state" || command.type === "patch-tool")
+            layoutPending = true;
+          if (command.path === "history-navigation-state" || command.type === "patch-tool" ||
+              command.type === "dom" && command.operation[0] === "end" && patchStreams.delete(command.stream))
+            historyMutation = false;
+          if (!historyMutation) schedule();
+        },
+        ownsAnchor:function (node) {
+          var marker = document.getElementById("history-navigation-state");
+          return !!(Number(marker.dataset.historyVisibleCount) >
+            Number(marker.dataset.historyVisibleEnd) - Number(marker.dataset.historyVisibleStart) && node &&
+            node.closest("#chat-history-container"));
+        },
+        adoptSelectedAnchor:function (saved) {
+          var marker = document.getElementById("history-navigation-state");
+          if (marker.dataset.historyGeneration !== generation ||
+              !(Number(marker.dataset.historyVisibleCount) >
+                Number(marker.dataset.historyVisibleEnd) - Number(marker.dataset.historyVisibleStart)) ||
+              !saved.owner.closest("#chat-history-container")) return false;
+          var selection = getSelection();
+          var start = selection.anchorNode;
+          var element = start.nodeType === 1 ? start : start.parentElement;
+          var content = element.closest("pre") || element;
+          anchor = selectionAnchor = {
+            node:content, scroll:scrollY,
+            top:saved.top + content.getBoundingClientRect().top - saved.owner.getBoundingClientRect().top,
+            start:start, startOffset:selection.anchorOffset,
+            end:selection.focusNode, endOffset:selection.focusOffset
+          };
+          following = false;
+          document.documentElement.style.overflowAnchor = "none";
+          return true;
+        },
+        ownsNavigation:function () { return navigationOwned; },
+        follow:function (value, explicit) {
+          if (explicit) navigationOwned = false;
+          following = value && !navigationOwned && !selectionAnchor;
+        }
+      };
+    })();
+  </script>
   <script>
     /* copy-gutter.js — reusable in-flow copy-to-clipboard component.
      * Call CopyGutter.init(root) to wire up all [data-copy-target] elements inside root.
@@ -640,6 +1856,14 @@
       }
 
       function extractText(el) {
+        if (el.matches(".chat-tool-result") && el.hasAttribute("data-details-target")) {
+          var payload = JSON.parse(window.ChatDomStream.read(el, "data-details-target"));
+          var resultKey = Object.prototype.hasOwnProperty.call(payload, "Result") ? "Result" : "result";
+          if (Object.prototype.hasOwnProperty.call(payload, resultKey)) {
+            var result = payload[resultKey];
+            if (typeof result === "string") { return result; }
+          }
+        }
         var selector = el.getAttribute("data-copy-target");
         if (selector) {
           var target = el.querySelector(selector);
@@ -655,71 +1879,175 @@
     })();
   </script>
   <script>
-    /* A run's tool-only segments share one visible summary and collapse state. */
-    (function () {
+    /* Disclosure and actions belong to the canonical contiguous segment, not its assistant run. */
+    var ToolRunIndex = (function () {
       var expandedRuns = new Map();
-      function reconcileRun(id) {
-        var groups = Array.from(document.querySelectorAll("details.chat-tool-group[data-assistant-run-id]"))
-          .filter(function (group) { return group.getAttribute("data-assistant-run-id") === id; });
-        if (!groups.length) { return; }
-        var names = [];
-        var count = 0;
-        groups.forEach(function (group, index) {
-          var summary = group.querySelector(":scope > summary");
-          if (!summary) { return; }
-          summary.hidden = index !== 0;
-          group.classList.toggle("chat-tool-group-secondary", index !== 0);
-          count += Number(summary.getAttribute("data-segment-call-count")) || 0;
-          try {
-            JSON.parse(summary.getAttribute("data-segment-tool-names") || "[]").forEach(function (name) {
-              if (!names.includes(name)) { names.push(name); }
-            });
-          } catch (_) { /* A malformed attribute must not break collapsing tools. */ }
+      var runs = new Map();
+      var memberOwners = new WeakMap();
+      var counters = window.__chatPerformanceCounters = {
+        runGroupVisits: 0, runSummaryParses: 0, runGutterVisits: 0,
+        stickyGeometryReads: 0, stickyWrites: 0, stickyIndexedNodes: 0
+      };
+      var historyGeneration = null;
+      function eachMember(id, action) {
+        var run = runs.get(id);
+        if (run) { run.groups.forEach(function (_, group) { action(group); }); }
+      }
+      function adjust(run, metadata, direction) {
+        run.count += direction * metadata.count;
+        metadata.names.forEach(function (name) {
+          var count = (run.names.get(name) || 0) + direction;
+          if (count) { run.names.set(name, count); } else { run.names.delete(name); }
         });
-        var leader = groups[0].querySelector(":scope > summary");
+      }
+      function refresh(group) {
+        var id = group.getAttribute("data-tool-segment-id"), run = runs.get(id);
+        if (!run) { return; }
+        var metadata = run.groups.get(group);
+        if (!metadata) { return; }
+        counters.runGroupVisits++;
+        var summary = group.querySelector(":scope > summary");
+        if (!summary) { return; }
+        var namesJson = summary.getAttribute("data-segment-tool-names") || "[]";
+        var count = Number(summary.getAttribute("data-segment-call-count")) || 0;
+        if (summary !== metadata.summary || namesJson !== metadata.namesJson || count !== metadata.count) {
+          adjust(run, metadata, -1);
+          counters.runSummaryParses++;
+          metadata.names = JSON.parse(namesJson);
+          metadata.namesJson = namesJson;
+          metadata.count = count;
+          metadata.summary = summary;
+          adjust(run, metadata, 1);
+        }
+        summary.hidden = metadata !== run.head;
+        group.classList.toggle("chat-tool-group-secondary", metadata !== run.head);
+        var message = group.closest(".chat-message");
+        if (message && typeof InlineToolSegmentGutter !== "undefined") {
+          counters.runGutterVisits++;
+          InlineToolSegmentGutter.reconcile(message, "data-inspect-target",
+            "inspect-gutter-btn", "Open in inspector", "\u24d8");
+          InlineToolSegmentGutter.reconcile(message, "data-usage-inspect-target",
+            "usage-gutter-btn", "Open token usage details", "#");
+        }
+      }
+      function add(group) {
+        var id = group.getAttribute("data-tool-segment-id");
+        if (!runs.has(id)) { runs.set(id, { groups: new Map(), names: new Map(), count: 0, head: null, tail: null }); }
+        var run = runs.get(id);
+        if (run.groups.has(group)) { return; }
+        var metadata = { group: group, names: [], count: 0, summary: null, previous: null, next: null };
+        // Tail growth is constant work. Explicit middle insertion walks only to its insertion point.
+        var previous = run.tail;
+        while (previous && (previous.group.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_PRECEDING)) {
+          previous = previous.previous;
+        }
+        metadata.previous = previous;
+        metadata.next = previous ? previous.next : run.head;
+        if (metadata.next) { metadata.next.previous = metadata; } else { run.tail = metadata; }
+        if (previous) { previous.next = metadata; } else {
+          if (run.head?.summary) { run.head.summary.hidden = true; run.head.group.classList.add("chat-tool-group-secondary"); }
+          run.head = metadata;
+        }
+        run.groups.set(group, metadata);
+        memberOwners.set(group, id);
+        // Only the canonical head owns disclosure. A newly mounted secondary must
+        // inherit it before its asynchronous native toggle can publish a default.
+        var open = expandedRuns.has(id) ? expandedRuns.get(id) : run.head.group.open;
+        if (group.open !== open) { group.open = open; }
+      }
+      function remove(group) {
+        var id = memberOwners.get(group);
+        var run = runs.get(id);
+        if (run) {
+          var metadata = run.groups.get(group);
+          if (!metadata) { return; }
+          adjust(run, metadata, -1);
+          if (metadata.previous) { metadata.previous.next = metadata.next; } else { run.head = metadata.next; }
+          if (metadata.next) { metadata.next.previous = metadata.previous; } else { run.tail = metadata.previous; }
+          run.groups.delete(group);
+          memberOwners.delete(group);
+          run.removed = true;
+          if (!run.groups.size) { runs.delete(id); }
+        }
+      }
+      function reconcileRun(id) {
+        var run = runs.get(id);
+        if (!run?.head) { return; }
+        var names = [], knownNames = new Set();
+        for (var member = run.head; member && names.length < 32; member = member.next) {
+          for (var name of member.names) {
+            if (!knownNames.has(name)) { knownNames.add(name); names.push(name); }
+            if (names.length === 32) { break; }
+          }
+        }
+        if (run.names.size > names.length) { names.push("+" + (run.names.size - names.length) + " more (inspect calls)"); }
+        var leader = run.head.group.querySelector(":scope > summary");
         if (!leader) { return; }
+        leader.hidden = false;
+        run.head.group.classList.remove("chat-tool-group-secondary");
         var title = names.length ? "tools (" + names.join(", ") + ")" : "tools";
         var label = leader.querySelector(".tool-group-label");
         if (label && label.textContent !== title) { label.textContent = title; }
         var badge = leader.querySelector(".tool-count-badge");
-        if (badge && badge.textContent !== count + " calls") { badge.textContent = count + " calls"; }
-        groups.forEach(function (group) {
-          var message = group.closest(".chat-message");
-          if (message && typeof InlineToolSegmentGutter !== "undefined") {
-            InlineToolSegmentGutter.reconcile(message, "data-inspect-target",
-              "inspect-gutter-btn", "Open in inspector", "\u24d8");
-            InlineToolSegmentGutter.reconcile(message, "data-usage-inspect-target",
-              "usage-gutter-btn", "Open token usage details", "#");
-          }
-        });
-        var leaderHost = groups[0].previousElementSibling;
-        if (leaderHost && leaderHost.matches(".chat-tool-group-actions")) {
-          leaderHost.querySelectorAll("[data-segment-origin-id]").forEach(function (button) {
-            if (!document.getElementById(button.getAttribute("data-segment-origin-id"))) { button.remove(); }
-          });
+        if (badge && badge.textContent !== run.count + " calls") { badge.textContent = run.count + " calls"; }
+        if (run.gutterLeader !== run.head.group && typeof InlineToolSegmentGutter !== "undefined") {
+          run.gutterLeader = run.head.group;
+          InlineToolSegmentGutter.leaderChanged(id);
         }
+        run.removed = false;
       }
       document.addEventListener("toggle", function (event) {
         var group = event.target;
+        if (!group.isConnected) { return; }
         if (group.matches && group.matches("details.chat-tool-group[data-assistant-run-id]")) {
-          var id = group.getAttribute("data-assistant-run-id");
+          var id = group.getAttribute("data-tool-segment-id");
+          var run = runs.get(id);
+          if (!run || run.head.group !== group) {
+            if (run && group.open !== run.head.group.open) { group.open = run.head.group.open; }
+            return;
+          }
+          if (expandedRuns.has(id) && expandedRuns.get(id) === group.open) { return; }
           expandedRuns.set(id, group.open);
-          document.querySelectorAll("details.chat-tool-group[data-assistant-run-id]").forEach(function (other) {
-            if (other !== group && other.getAttribute("data-assistant-run-id") === id) {
+          if (expandedRuns.size > 256) { expandedRuns.delete(expandedRuns.keys().next().value); }
+          eachMember(id, function (other) {
+            if (other !== group && other.open !== group.open) {
               other.open = group.open;
             }
           });
         }
       }, true);
       new MutationObserver(function (mutations) {
+        var state = document.getElementById("history-navigation-state");
+        var generation = state && state.getAttribute("data-history-generation") + ":" +
+          state.getAttribute("data-history-baseline");
+        if (generation !== historyGeneration) { expandedRuns.clear(); historyGeneration = generation; }
         var changed = new Set();
+        var changedGroups = new Set();
         mutations.forEach(function (mutation) {
+          if (mutation.type === "attributes") {
+            var group = mutation.target, oldId = memberOwners.get(group);
+            if (!group.matches("details.chat-tool-group[data-assistant-run-id]")) { return; }
+            if (oldId === group.getAttribute("data-tool-segment-id")) { return; }
+            remove(group);
+            add(group);
+            var id = group.getAttribute("data-tool-segment-id");
+            var open = expandedRuns.has(id) ? expandedRuns.get(id) : runs.get(id).head.group.open;
+            if (group.open !== open) { group.open = open; }
+            changed.add(oldId);
+            changed.add(group.getAttribute("data-tool-segment-id"));
+            changedGroups.add(group);
+            return;
+          }
+          var owningGroup = mutation.target.nodeType === 1 &&
+            mutation.target.closest("details.chat-tool-group[data-assistant-run-id]");
+          if (owningGroup) { changedGroups.add(owningGroup); }
           mutation.removedNodes.forEach(function (node) {
             if (node.nodeType !== 1) { return; }
             var groups = node.matches("details.chat-tool-group[data-assistant-run-id]")
               ? [node] : node.querySelectorAll("details.chat-tool-group[data-assistant-run-id]");
             groups.forEach(function (group) {
-              changed.add(group.getAttribute("data-assistant-run-id"));
+              remove(group);
+              changed.add(group.getAttribute("data-tool-segment-id"));
             });
           });
           mutation.addedNodes.forEach(function (node) {
@@ -727,99 +2055,403 @@
             var groups = node.matches("details.chat-tool-group[data-assistant-run-id]")
               ? [node] : node.querySelectorAll("details.chat-tool-group[data-assistant-run-id]");
             groups.forEach(function (group) {
-              var id = group.getAttribute("data-assistant-run-id");
-              if (expandedRuns.has(id)) { group.open = expandedRuns.get(id); }
+              var id = group.getAttribute("data-tool-segment-id");
+              add(group);
+              if (expandedRuns.has(id) && group.open !== expandedRuns.get(id)) { group.open = expandedRuns.get(id); }
               changed.add(id);
+              changedGroups.add(group);
             });
             var owningGroup = node.closest("details.chat-tool-group[data-assistant-run-id]");
-            if (owningGroup) { changed.add(owningGroup.getAttribute("data-assistant-run-id")); }
+            if (owningGroup) { changedGroups.add(owningGroup); }
           });
         });
+        changedGroups.forEach(function (group) {
+          if (group.isConnected) { refresh(group); changed.add(group.getAttribute("data-tool-segment-id")); }
+        });
         changed.forEach(reconcileRun);
-      }).observe(document.body, { childList: true, subtree: true });
+      }).observe(document.body, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ["data-tool-segment-id"] });
+      return {
+        leader: function (id) {
+          return runs.get(id)?.head?.group || null;
+        }
+      };
     })();
   </script>
   <script>
     var InlineToolSegmentGutter = (function () {
       "use strict";
+      var counters = window.__chatPerformanceCounters;
+      counters.gutterIndexedNodes = counters.gutterTargetVisits = counters.gutterButtonVisits = 0;
+      counters.gutterObserverCalls = counters.gutterObserverNodeVisits = 0;
+      var markers = ["data-inspect-target", "data-usage-inspect-target"];
+      var classes = ["inspect-gutter-btn", "usage-gutter-btn"];
+      var labels = ["Open in inspector", "Open token usage details"];
+      var glyphs = ["\u24d8", "#"];
+      var origins = new WeakMap(), originIds = new Map(), messages = new WeakMap();
+      var targetOwners = new WeakMap(), groupOwners = new WeakMap(), hostOwners = new WeakMap();
+      var childOrigins = new WeakMap(), runs = new Map();
+      var genericButtons = new WeakMap(), messageParts = new WeakMap(), dirtyMessages = new Set();
 
-      function reconcile(message, marker, buttonClass, label, glyph) {
-        var segments = Array.from(message.querySelectorAll(":scope > .chat-contents > .chat-tool-segment"));
-        var contents = message.querySelector(":scope > .chat-contents");
-        if (contents && contents.querySelector(":scope > details.chat-tool-group[data-assistant-run-id]")) {
-          segments.push(contents);
+      function directChild(parent, className) {
+        if (!parent) { return null; }
+        for (var child = parent.firstElementChild; child; child = child.nextElementSibling) {
+          counters.gutterObserverNodeVisits++;
+          if (child.classList.contains(className)) { return child; }
         }
-        if (!segments.length) { return false; }
-        message.querySelectorAll(":scope > .chat-header ." + buttonClass +
-          ", :scope > .chat-contents > ." + buttonClass).forEach(function (button) { button.remove(); });
-
-        segments.forEach(function (segment) {
-          var group = segment.querySelector(":scope > details.chat-tool-group[data-assistant-run-id]");
-          var runId = group && group.getAttribute("data-assistant-run-id");
-          var leader = runId && Array.from(document.querySelectorAll("details.chat-tool-group[data-assistant-run-id]"))
-            .find(function (candidate) { return candidate.getAttribute("data-assistant-run-id") === runId; });
-          var host = leader && leader.previousElementSibling;
-          if (!host || !host.matches(".chat-tool-group-actions")) {
-            host = segment.querySelector(":scope > .chat-tool-group-actions");
-          }
-          if (!host) { return; }
-          var originId = segment.id;
-          document.querySelectorAll("." + buttonClass +
-            "[data-segment-origin-id=\"" + CSS.escape(originId) + "\"]").forEach(function (button) {
-            if (button.parentElement !== host) { button.remove(); }
-          });
-          segment.querySelectorAll(":scope > .chat-tool-group-actions > ." + buttonClass).forEach(function (button) {
-            if (!button.hasAttribute("data-segment-origin-id") || button.parentElement !== host) { button.remove(); }
-          });
-          var targets = Array.from(segment.querySelectorAll("[" + marker + "][id]"));
-          if (segment.matches(".chat-tool-segment")) {
-            for (var sibling = segment.nextElementSibling;
-                 sibling && !sibling.matches(".chat-tool-segment"); sibling = sibling.nextElementSibling) {
-              if (marker === "data-usage-inspect-target" ||
-                  sibling.matches(".chat-tool[data-inspect-target]")) {
-                if (sibling.matches("[" + marker + "][id]")) { targets.push(sibling); }
-                sibling.querySelectorAll("[" + marker + "][id]").forEach(function (target) { targets.push(target); });
-              }
-            }
-          }
-
-          var ids = new Set(targets.map(function (target) { return target.id; }));
-          host.querySelectorAll(":scope > ." + buttonClass +
-            "[data-segment-origin-id=\"" + CSS.escape(originId) + "\"]").forEach(function (button) {
-            if (!ids.has(button.getAttribute("data-segment-target-id"))) { button.remove(); }
-          });
-          targets.forEach(function (target) {
-            if (Array.from(host.querySelectorAll(":scope > ." + buttonClass +
-              "[data-segment-origin-id=\"" + CSS.escape(originId) + "\"]"))
-              .some(function (button) { return button.getAttribute("data-segment-target-id") === target.id; })) {
-              return;
-            }
-            var button = document.createElement("button");
-            button.type = "button";
-            button.className = "chat-affordance-btn " + buttonClass;
-            button.setAttribute("aria-label", label + " (" + target.id + ")");
-            button.setAttribute("data-segment-target-id", target.id);
-            button.setAttribute("data-segment-origin-id", originId);
-            button.textContent = glyph;
-            button.addEventListener("click", function (event) {
-              event.stopPropagation();
-              var current = document.getElementById(button.getAttribute("data-segment-target-id"));
-              var origin = document.getElementById(button.getAttribute("data-segment-origin-id"));
-              if (!current || !origin || !origin.closest(".chat-message").contains(current)) { return; }
-              if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                window.chrome.webview.postMessage(JSON.stringify({
-                  type: "inspect", contentId: current.id,
-                  contentJson: current.getAttribute("data-details-target") || ""
-                }));
-              }
-            });
-            host.appendChild(button);
-          });
-        });
-        return true;
+        return null;
+      }
+      function parts(message) {
+        var cached = messageParts.get(message);
+        if (!cached || cached.header?.parentElement !== message || cached.contents?.parentElement !== message ||
+            cached.meta?.parentElement !== cached.header) {
+          var header = directChild(message, "chat-header"), contents = directChild(message, "chat-contents");
+          cached = { header: header, contents: contents, meta: directChild(header, "chat-meta") };
+          messageParts.set(message, cached);
+        }
+        return cached;
       }
 
-      return { reconcile: reconcile };
+      function messageState(message) {
+        var state = messages.get(message);
+        if (!state) { state = { message: message, dirty: new Set(), active: 0 }; messages.set(message, state); }
+        return state;
+      }
+      function dirty(state, marker, id) {
+        if (marker) state.genericTargets?.delete(marker);
+        else state.genericTargets?.clear();
+        if (marker) {
+          state.dirty.add(marker);
+          state.changedTargets.get(marker).add(id);
+        } else {
+          state.dirty = new Set(markers);
+          state.full = new Set(markers);
+        }
+        state.message.dirty.add(state);
+        dirtyMessages.add(state.message);
+      }
+      function register(origin) {
+        var state = origins.get(origin), message = origin.closest(".chat-message");
+        if (!message || !origin.id) { return null; }
+        if (!state) {
+          state = { origin: origin, id: origin.id, message: messageState(message), enabled: origin.matches(".chat-tool-segment"),
+            targets: new Map(markers.map(function (marker) { return [marker, new Map()]; })),
+            buttons: new Map(markers.map(function (marker) { return [marker, new Map()]; })),
+            changedTargets: new Map(markers.map(function (marker) { return [marker, new Set()]; })),
+            dirty: new Set(), full: new Set(), hosts: new Map(), run: null };
+          origins.set(origin, state); originIds.set(origin.id, state);
+          if (state.enabled) { state.message.active++; }
+        } else if (state.message.message !== message) {
+          if (state.enabled) { state.message.active--; }
+          state.message.dirty.delete(state);
+          state.message = messageState(message);
+          if (state.enabled) { state.message.active++; }
+        }
+        if (state.id !== origin.id) {
+          if (originIds.get(state.id) === state) { originIds.delete(state.id); }
+          state.id = origin.id; originIds.set(state.id, state);
+          state.buttons.forEach(function (buttons) {
+            buttons.forEach(function (button) {
+              counters.gutterButtonVisits++; button.setAttribute("data-segment-origin-id", state.id);
+            });
+          });
+          dirty(state);
+        }
+        return state;
+      }
+      function setGroup(state, group) {
+        if (!state) { return; }
+        if (state.group && groupOwners.get(state.group) === state) { groupOwners.delete(state.group); }
+        if (state.run) {
+          var old = runs.get(state.run);
+          if (old) { old.delete(state); if (!old.size) { runs.delete(state.run); } }
+        }
+        var enabled = !!group || state.origin.matches(".chat-tool-segment");
+        if (enabled !== state.enabled) { state.message.active += enabled ? 1 : -1; state.enabled = enabled; }
+        state.group = group;
+        if (group) { groupOwners.set(group, state); }
+        state.run = group && group.getAttribute("data-tool-segment-id");
+        if (state.run) {
+          if (!runs.has(state.run)) { runs.set(state.run, new Set()); }
+          runs.get(state.run).add(state);
+        }
+        dirty(state);
+      }
+      // Cache the preceding segment for each top-level content child. Tail discovery is
+      // amortized linear; explicit sibling edits invalidate only the affected following interval.
+      function originFor(target, marker) {
+        var segment = target.closest(".chat-tool-segment");
+        if (segment) { return register(segment); }
+        var contents = target.closest(".chat-contents");
+        if (!contents) { return null; }
+        var child = target;
+        while (child.parentElement && child.parentElement !== contents) { child = child.parentElement; }
+        var unknown = [], cursor = child, origin = contents;
+        while (cursor) {
+          if (cursor.matches(".chat-tool-segment")) { origin = cursor; break; }
+          if (childOrigins.has(cursor)) { origin = childOrigins.get(cursor); break; }
+          unknown.push(cursor); cursor = cursor.previousElementSibling;
+        }
+        unknown.forEach(function (node) { childOrigins.set(node, origin); });
+        if (origin !== contents && marker === markers[0] &&
+            !child.matches(".chat-tool[data-inspect-target]")) { origin = contents; }
+        return register(origin);
+      }
+      function forgetTarget(target) {
+        var owners = targetOwners.get(target);
+        if (!owners) { return; }
+        owners.forEach(function (entry, marker) {
+          if (entry.state.targets.get(marker).get(entry.id) === target) {
+            entry.state.targets.get(marker).delete(entry.id); dirty(entry.state, marker, entry.id);
+          }
+        });
+        targetOwners.delete(target);
+      }
+      function indexTarget(target) {
+        forgetTarget(target);
+        if (!target.id) { return; }
+        var owners = new Map();
+        markers.forEach(function (marker) {
+          if (!target.hasAttribute(marker)) { return; }
+          var state = originFor(target, marker);
+          if (!state) { return; }
+          state.targets.get(marker).set(target.id, target);
+          owners.set(marker, { state: state, id: target.id });
+          dirty(state, marker, target.id);
+        });
+        if (owners.size) { targetOwners.set(target, owners); }
+      }
+      function unregister(state) {
+        setGroup(state, null);
+        // A detached inline segment has no active ownership, regardless of its old class.
+        if (state.enabled) { state.message.active--; state.enabled = false; }
+        state.buttons.forEach(function (buttons) {
+          buttons.forEach(function (button) { counters.gutterButtonVisits++; button.remove(); }); buttons.clear();
+        });
+        state.targets.forEach(function (targets) { targets.clear(); });
+        state.message.dirty.delete(state);
+        origins.delete(state.origin);
+        if (originIds.get(state.id) === state) { originIds.delete(state.id); }
+      }
+      function walk(node, action, counter) {
+        var walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT), current = node;
+        do {
+          if (current.nodeType === 1) { counters[counter]++; action(current); }
+          current = walker.nextNode();
+        } while (current);
+      }
+      function generic(button, added) {
+        var message = button.closest(".chat-message");
+        if (!message || button.hasAttribute("data-segment-origin-id")) { return; }
+        var buttons = genericButtons.get(message);
+        if (!buttons) { buttons = new Map(); genericButtons.set(message, buttons); }
+        classes.forEach(function (name) {
+          if (!button.classList.contains(name)) { return; }
+          if (added) { buttons.set(name, button); }
+          else if (buttons.get(name) === button) { buttons.delete(name); }
+        });
+      }
+      function index(node, added) {
+        walk(node, function (element) {
+          if (element.matches(".chat-contents, .chat-tool-segment")) {
+            var state = origins.get(element);
+            if (added) { register(element); }
+            else if (state && !element.isConnected) { unregister(state); }
+          }
+          if (element.matches(".chat-tool-group-actions")) {
+            var hostState = added ? origins.get(element.parentElement) : hostOwners.get(element);
+            if (hostState) {
+              hostState.localHost = added ? element : null;
+              if (added) { hostOwners.set(element, hostState); } else { hostOwners.delete(element); }
+              dirty(hostState);
+              if (hostState.run && hostState.group === ToolRunIndex.leader(hostState.run)) {
+                runs.get(hostState.run)?.forEach(function (state) { dirty(state); });
+              }
+            }
+          }
+          if (element.matches("details.chat-tool-group[data-assistant-run-id]")) {
+            var groupState = added ? origins.get(element.parentElement) : groupOwners.get(element);
+            if (added) { setGroup(groupState, element); }
+            else if (groupState?.group === element) { setGroup(groupState, null); }
+          }
+          if (element.hasAttribute(markers[0]) || element.hasAttribute(markers[1]) || targetOwners.has(element)) {
+            if (added) { indexTarget(element); } else { forgetTarget(element); }
+          }
+          if (element.matches(".chat-affordance-btn")) { generic(element, added); }
+        }, "gutterIndexedNodes");
+      }
+      function affordance(node) {
+        var element = node.nodeType === 1 ? node : node.parentElement;
+        return element && element.closest(".chat-affordance-btn, .tool-group-label, .tool-count-badge");
+      }
+      function buttonChanged(element) {
+        if (!element?.matches(".chat-affordance-btn[data-segment-origin-id]")) { return; }
+        var state = originIds.get(element.getAttribute("data-segment-origin-id"));
+        if (!state) { return; }
+        markers.forEach(function (marker, i) {
+          if (!element.classList.contains(classes[i])) { return; }
+          counters.gutterButtonVisits++;
+          var owned = state.buttons.get(marker).get(element.getAttribute("data-segment-target-id"));
+          if (owned === element && element.parentElement !== state.hosts.get(marker)) {
+            dirty(state, marker, element.getAttribute("data-segment-target-id"));
+          }
+          else if (owned && owned !== element && element.isConnected) { element.remove(); }
+        });
+      }
+      function process(mutations) {
+        mutations.forEach(function (mutation) {
+          if (mutation.type === "attributes") {
+            if (mutation.attributeName === "data-tool-segment-id") {
+              setGroup(groupOwners.get(mutation.target), mutation.target);
+              return;
+            }
+            if (origins.has(mutation.target)) { register(mutation.target); }
+            if (mutation.target.hasAttribute(markers[0]) || mutation.target.hasAttribute(markers[1]) ||
+                targetOwners.has(mutation.target)) { indexTarget(mutation.target); }
+            return;
+          }
+          mutation.removedNodes.forEach(function (node) {
+            var button = affordance(node);
+            if (button) { buttonChanged(button); } else { index(node, false); }
+          });
+          mutation.addedNodes.forEach(function (node) {
+            var button = affordance(node);
+            if (button) { buttonChanged(button); if (node.nodeType === 1) { generic(node, true); } }
+            else { index(node, true); }
+          });
+          if (mutation.target.nodeType === 1 && mutation.target.matches(".chat-contents")) {
+            var next = mutation.previousSibling;
+            next = next ? next.nextSibling : mutation.target.firstChild;
+            for (; next; next = next.nextSibling) {
+              if (next.nodeType !== 1) { continue; }
+              childOrigins.delete(next);
+              if (next.matches(".chat-tool-segment")) { break; }
+              walk(next, function (element) {
+                if (element.hasAttribute(markers[0]) || element.hasAttribute(markers[1])) { indexTarget(element); }
+              }, "gutterIndexedNodes");
+            }
+          }
+        });
+      }
+      function hostFor(state) {
+        var leader = state.run && ToolRunIndex.leader(state.run);
+        var host = leader && leader.previousElementSibling;
+        return host?.matches(".chat-tool-group-actions") ? host : state.localHost;
+      }
+      function reconcileState(state, marker, buttonClass, label, glyph) {
+        var host = state.enabled && hostFor(state), targets = state.targets.get(marker), buttons = state.buttons.get(marker);
+        var changed = state.full.has(marker) || state.hosts.get(marker) !== host
+          ? new Set([...buttons.keys(), ...targets.keys()]) : state.changedTargets.get(marker);
+        state.hosts.set(marker, host);
+        var legacy = genericButtons.get(state.message.message)?.get(buttonClass);
+        if (host?.isConnected && legacy) { legacy.remove(); genericButtons.get(state.message.message).delete(buttonClass); }
+        changed.forEach(function (id) {
+          var button = buttons.get(id), target = targets.get(id);
+          if (button) {
+            counters.gutterButtonVisits++;
+            if (!host?.isConnected || !target) { buttons.delete(id); button.remove(); button = null; }
+            else if (button.parentElement !== host) { host.appendChild(button); }
+          }
+          if (!host?.isConnected || !target) { return; }
+          counters.gutterTargetVisits++;
+          if (button) { return; }
+          counters.gutterButtonVisits++;
+          button = document.createElement("button");
+          button.type = "button"; button.className = "chat-affordance-btn " + buttonClass;
+          button.setAttribute("aria-label", label + " (" + id + ")");
+          button.setAttribute("data-segment-target-id", id);
+          button.setAttribute("data-segment-origin-id", state.origin.id); button.textContent = glyph;
+          button.addEventListener("click", function (event) {
+            event.stopPropagation();
+            var current = document.getElementById(button.getAttribute("data-segment-target-id"));
+            var origin = document.getElementById(button.getAttribute("data-segment-origin-id"));
+            var message = origin?.closest(".chat-message");
+            if (!current || !message?.contains(current)) { return; }
+            window.chrome?.webview?.postMessage(JSON.stringify({ type: "inspect", contentId: current.id,
+              contentJson: window.ChatDomStream.read(current, "data-details-target") || "" }));
+          });
+          buttons.set(id, button); host.appendChild(button);
+        });
+        state.full.delete(marker);
+        state.changedTargets.get(marker).clear();
+      }
+      function reconcile(message, marker, buttonClass, label, glyph) {
+        process(observer.takeRecords());
+        var record = messages.get(message);
+        if (!record) { return false; }
+        record.dirty.forEach(function (state) {
+          if (!state.dirty?.has(marker)) { return; }
+          reconcileState(state, marker, buttonClass, label, glyph);
+          state.dirty.delete(marker);
+          if (!state.dirty.size) { record.dirty.delete(state); }
+        });
+        if (!record.dirty.size) { dirtyMessages.delete(record); }
+        return record.active > 0;
+      }
+      function flush() {
+        Array.from(dirtyMessages).forEach(function (record) {
+          if (!record.message.isConnected) { dirtyMessages.delete(record); return; }
+          markers.forEach(function (marker, i) { reconcile(record.message, marker, classes[i], labels[i], glyphs[i]); });
+        });
+      }
+      var observer = new MutationObserver(function (mutations) { process(mutations); flush(); });
+      index(document.body, true);
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ["id", "data-inspect-target", "data-usage-inspect-target", "data-tool-segment-id"] });
+      function collectMessages(mutations) {
+        var changed = new Set();
+        mutations.forEach(function (mutation) {
+          if (affordance(mutation.target) || mutation.target.nodeType === 1 &&
+              mutation.target.matches(".chat-tool-group-actions")) { return; }
+          var message = mutation.target.nodeType === 1 && mutation.target.closest(".chat-message");
+          if (message) { changed.add(message); }
+          mutation.addedNodes.forEach(function (node) {
+            if (affordance(node)) { return; }
+            walk(node, function (element) {
+              var owner = element.closest(".chat-message");
+              if (owner) { changed.add(owner); }
+            }, "gutterObserverNodeVisits");
+          });
+        });
+        return changed;
+      }
+      function genericTarget(message, marker) {
+        process(observer.takeRecords());
+        var state = origins.get(parts(message).contents);
+        if (!state) return null;
+        if (!state.genericTargets) state.genericTargets = new Map();
+        if (!state.genericTargets.has(marker)) {
+          var first = null;
+          state.targets.get(marker).forEach(function (target) {
+            if (target.isConnected && (!first || first.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_PRECEDING))
+              first = target;
+          });
+          state.genericTargets.set(marker, first);
+        }
+        return state.genericTargets.get(marker);
+      }
+      return { reconcile: reconcile, collectMessages: collectMessages,
+        genericTarget:genericTarget,
+        parts: parts,
+        defaultHost: function (message) {
+          var value = parts(message);
+          return value.header?.hidden ? origins.get(value.contents)?.localHost || value.contents : value.meta;
+        },
+        genericButton: function (message, name) { return genericButtons.get(message)?.get(name) || null; },
+        forgetButton: function (message, name, button) {
+          var buttons = genericButtons.get(message);
+          if (buttons?.get(name) === button) { buttons.delete(name); }
+        },
+        rememberButton: function (message, name, button) {
+          var buttons = genericButtons.get(message);
+          if (!buttons) { buttons = new Map(); genericButtons.set(message, buttons); }
+          buttons.set(name, button);
+        },
+        get cacheCounts() { return { origins: originIds.size, runs: runs.size }; },
+        leaderChanged: function (id) {
+          process(observer.takeRecords());
+          runs.get(id)?.forEach(function (state) { dirty(state); }); flush();
+        } };
     })();
   </script>
   <script>
@@ -841,30 +2473,19 @@
       function init(root) {
         root.querySelectorAll(".chat-message").forEach(reconcile);
         var observer = new MutationObserver(function (mutations) {
-          mutations.forEach(function (mutation) {
-            var mutationMessage = mutation.target.nodeType === 1
-              ? mutation.target.closest(".chat-message")
-              : null;
-            if (mutationMessage) { reconcile(mutationMessage); }
-            mutation.addedNodes.forEach(function (node) {
-              if (node.nodeType !== 1) { return; }
-              if (node.matches(".chat-message")) { reconcile(node); }
-              var message = node.closest(".chat-message");
-              if (message) { reconcile(message); }
-              node.querySelectorAll(".chat-message").forEach(reconcile);
-            });
-          });
+          InlineToolSegmentGutter.collectMessages(mutations).forEach(reconcile);
         });
         observer.observe(root, { childList: true, subtree: true });
       }
 
       function reconcile(message) {
+        window.__chatPerformanceCounters.gutterObserverCalls++;
         if (InlineToolSegmentGutter.reconcile(message, "data-inspect-target",
           "inspect-gutter-btn", "Open in inspector", "\u24d8")) { return; }
         var targetId = message.getAttribute("data-message-inspect-target");
         var target = targetId ? document.getElementById(targetId) : null;
         if (!target || !message.contains(target) || !target.hasAttribute("data-inspect-target")) {
-          target = message.querySelector("[data-inspect-target]");
+          target = InlineToolSegmentGutter.genericTarget(message, "data-inspect-target");
           if (target && target.id) {
             message.setAttribute("data-message-inspect-target", target.id);
           } else {
@@ -872,18 +2493,14 @@
           }
         }
 
-        var header = message.querySelector(":scope > .chat-header");
-        var meta = header && header.querySelector(":scope > .chat-meta");
+        var parts = InlineToolSegmentGutter.parts(message);
+        var header = parts.header, meta = parts.meta;
         if (!meta) { return; }
-        var host = header.hidden
-          ? message.querySelector(":scope > .chat-contents > .chat-tool-group-actions")
-            || message.querySelector(":scope > .chat-contents > .chat-tool-segment > .chat-tool-group-actions")
-            || message.querySelector(":scope > .chat-contents")
-          : meta;
+        var host = InlineToolSegmentGutter.defaultHost(message);
         if (!host) { return; }
-        var existing = message.querySelector(":scope > .chat-header .inspect-gutter-btn, :scope > .chat-contents > .inspect-gutter-btn, :scope > .chat-contents > .chat-tool-group-actions > .inspect-gutter-btn, :scope > .chat-contents > .chat-tool-segment > .chat-tool-group-actions > .inspect-gutter-btn");
+        var existing = InlineToolSegmentGutter.genericButton(message, "inspect-gutter-btn");
         if (!target) {
-          if (existing) { existing.remove(); }
+          if (existing) { existing.remove(); InlineToolSegmentGutter.forgetButton(message, "inspect-gutter-btn", existing); }
           return;
         }
         if (existing && existing.parentElement === host) { return; }
@@ -900,11 +2517,13 @@
           postToHost({
             type: "inspect",
             contentId: current.id,
-            contentJson: current.getAttribute("data-details-target") || ""
+            contentJson: window.ChatDomStream.read(current, "data-details-target") || ""
           });
         });
 
-        host.insertBefore(btn, host === meta ? meta.querySelector(".usage-gutter-btn") : host.firstChild);
+        InlineToolSegmentGutter.rememberButton(message, "inspect-gutter-btn", btn);
+        var usage = InlineToolSegmentGutter.genericButton(message, "usage-gutter-btn");
+        host.insertBefore(btn, host === meta ? usage?.parentElement === meta ? usage : null : host.firstChild);
       }
 
       return { init: init };
@@ -924,30 +2543,19 @@
       function init(root) {
         root.querySelectorAll(".chat-message").forEach(reconcile);
         var observer = new MutationObserver(function (mutations) {
-          mutations.forEach(function (mutation) {
-            var mutationMessage = mutation.target.nodeType === 1
-              ? mutation.target.closest(".chat-message")
-              : null;
-            if (mutationMessage) { reconcile(mutationMessage); }
-            mutation.addedNodes.forEach(function (node) {
-              if (node.nodeType !== 1) { return; }
-              if (node.matches(".chat-message")) { reconcile(node); }
-              var message = node.closest(".chat-message");
-              if (message) { reconcile(message); }
-              node.querySelectorAll(".chat-message").forEach(reconcile);
-            });
-          });
+          InlineToolSegmentGutter.collectMessages(mutations).forEach(reconcile);
         });
         observer.observe(root, { childList: true, subtree: true });
       }
 
       function reconcile(message) {
+        window.__chatPerformanceCounters.gutterObserverCalls++;
         if (InlineToolSegmentGutter.reconcile(message, "data-usage-inspect-target",
           "usage-gutter-btn", "Open token usage details", "#")) { return; }
         var targetId = message.getAttribute("data-message-usage-target");
         var marker = targetId ? document.getElementById(targetId) : null;
         if (!marker || !message.contains(marker) || !marker.hasAttribute("data-usage-inspect-target")) {
-          marker = message.querySelector("[data-usage-inspect-target]");
+          marker = InlineToolSegmentGutter.genericTarget(message, "data-usage-inspect-target");
           if (marker && marker.id) {
             message.setAttribute("data-message-usage-target", marker.id);
           } else {
@@ -955,23 +2563,21 @@
           }
         }
 
-        var header = message.querySelector(":scope > .chat-header");
-        var meta = header && header.querySelector(":scope > .chat-meta");
+        var parts = InlineToolSegmentGutter.parts(message);
+        var header = parts.header, meta = parts.meta;
         if (!meta) { return; }
-        var host = header.hidden
-          ? message.querySelector(":scope > .chat-contents > .chat-tool-group-actions")
-            || message.querySelector(":scope > .chat-contents > .chat-tool-segment > .chat-tool-group-actions")
-            || message.querySelector(":scope > .chat-contents")
-          : meta;
+        var host = InlineToolSegmentGutter.defaultHost(message);
         if (!host) { return; }
-        var existing = message.querySelector(":scope > .chat-header .usage-gutter-btn, :scope > .chat-contents > .usage-gutter-btn, :scope > .chat-contents > .chat-tool-group-actions > .usage-gutter-btn, :scope > .chat-contents > .chat-tool-segment > .chat-tool-group-actions > .usage-gutter-btn");
+        var existing = InlineToolSegmentGutter.genericButton(message, "usage-gutter-btn");
         if (!marker) {
-          if (existing) { existing.remove(); }
+          if (existing) { existing.remove(); InlineToolSegmentGutter.forgetButton(message, "usage-gutter-btn", existing); }
           return;
         }
         if (existing && existing.parentElement === host) { return; }
         if (existing) { existing.remove(); }
-        host.appendChild(makeButton(message));
+        var button = makeButton(message);
+        InlineToolSegmentGutter.rememberButton(message, "usage-gutter-btn", button);
+        host.appendChild(button);
       }
 
       function makeButton(message) {
@@ -987,7 +2593,7 @@
           postToHost({
             type: "inspect",
             contentId: marker.id,
-            contentJson: marker.getAttribute("data-details-target") || ""
+            contentJson: window.ChatDomStream.read(marker, "data-details-target") || ""
           });
         });
 
@@ -1124,17 +2730,58 @@
       // when preceded by one of these input events; otherwise the scroll listener treats the
       // transient as programmatic and re-sticks the viewport instead of latching auto-scroll off.
       var userInteractedSinceStuck = false;
+      var userInteractionVersion = 0;
+      var handledInteractionVersion = 0;
+      var interactionScrollY = 0;
+      var interactionScrollHeight = 0;
+      var interactionViewportHeight = 0;
       var wasAtBottom = true;
+      var selectedReadingState = null;
+      var selectedRestoreFrame = 0;
+      var selectedLayoutObserver = new MutationObserver(function (mutations) {
+        var saved = selectedReadingState;
+        if (!saved || !saved.restorePending) { selectedLayoutObserver.disconnect(); return; }
+        try {
+          if (!saved.owner.isConnected) { clearSelectedReadingPosition(); return; }
+          accountPendingViewportMovement(saved, mutations.length !== 0);
+        } catch (error) {
+          postToHost({ type: "error", message: String(error) });
+          throw error;
+        }
+      });
       ["wheel", "touchstart", "keydown", "mousedown"].forEach(function (evt) {
-        window.addEventListener(evt, function () { userInteractedSinceStuck = true; }, { passive: true, capture: true });
+        window.addEventListener(evt, function () {
+          userInteractedSinceStuck = true;
+          userInteractionVersion++;
+          interactionScrollY = window.scrollY;
+          interactionScrollHeight = document.scrollingElement.scrollHeight;
+          interactionViewportHeight = window.innerHeight;
+          clearSelectedReadingPosition();
+        }, { passive: true, capture: true });
       });
 
       // Issue #1259: a STRUCTURAL programmatic-mutation gate. Every host-driven DOM mutation is
       // wrapped in beginProgrammatic/endProgrammatic; while the depth is > 0 the scroll listener
-      // treats any atBottom=false transient as programmatic and never latches auto-scroll off,
-      // independently of the (idle-stale) userInteractedSinceStuck heuristic.
+      // treats atBottom=false transients as programmatic unless a new user gesture arrived
+      // during that mutation. An idle-stale gesture must not disable later automatic following.
       var programmaticMutationDepth = 0;
-      function beginProgrammatic() { programmaticMutationDepth++; }
+      var mutationInteractionVersion = 0;
+      function beginProgrammatic() {
+        // A user scroll can already be applied while its asynchronous scroll event
+        // is still queued. A later host mutation must not relabel it as its own.
+        if ((programmaticMutationDepth === 0 || mutationInteractionVersion !== userInteractionVersion) &&
+            handledInteractionVersion !== userInteractionVersion &&
+            window.scrollY !== interactionScrollY &&
+            document.scrollingElement.scrollHeight === interactionScrollHeight &&
+            window.innerHeight === interactionViewportHeight) {
+          wasAtBottom = isNearBottom();
+          handledInteractionVersion = userInteractionVersion;
+          if (wasAtBottom) { userInteractedSinceStuck = false; }
+          postToHost({ type: "scrollState", atBottom: wasAtBottom });
+        }
+        if (programmaticMutationDepth === 0) { mutationInteractionVersion = userInteractionVersion; }
+        programmaticMutationDepth++;
+      }
       function endProgrammatic() {
         // Defer the decrement to the next task so the scroll event fired by the mutation (dispatched
         // asynchronously after layout) still observes depth > 0.
@@ -1143,13 +2790,492 @@
         }, 0);
       }
 
-      function applyCommand(command) {
+      function selectedHistoryAnchor() {
+        var selection = window.getSelection();
+        if (!selection || selection.isCollapsed || selection.rangeCount !== 1) { return null; }
+        var node = selection.anchorNode;
+        var element = node && (node.nodeType === 1 ? node : node.parentElement);
+        var owner = element && element.closest(".chat-message");
+        if (!owner || !owner.isConnected || !owner.contains(selection.focusNode)) { return null; }
+        var active = document.activeElement;
+        return active === document.body || owner.contains(active) ? owner : null;
+      }
+
+      function selectedReadingPosition() {
+        var owner = selectedHistoryAnchor();
+        var selection = window.getSelection();
+        if (!owner) { clearSelectedReadingPosition(); return null; }
+        if (window.ChatHistoryViewport.ownsAnchor(owner)) {
+          clearSelectedReadingPosition();
+          return null;
+        }
+        var saved = selectedReadingState;
+        if (!saved || saved.owner !== owner ||
+            saved.anchor !== selection.anchorNode || saved.anchorOffset !== selection.anchorOffset ||
+            saved.focus !== selection.focusNode || saved.focusOffset !== selection.focusOffset ||
+            !saved.restorePending && window.scrollY !== saved.scroll &&
+              Math.abs(owner.getBoundingClientRect().top - saved.top) >= 1) {
+          // Keep the original reading position across a batch, not each rounded
+          // intermediate position (native scroll offsets may use device pixels).
+          clearSelectedReadingPosition();
+          selectedReadingState = {
+            owner: owner, top: owner.getBoundingClientRect().top, scroll: window.scrollY,
+            anchor: selection.anchorNode, anchorOffset: selection.anchorOffset,
+            focus: selection.focusNode, focusOffset: selection.focusOffset
+          };
+        }
+        return selectedReadingState;
+      }
+
+      function clearSelectedReadingPosition() {
+        releaseSelectedScrollOwnership(selectedReadingState);
+        selectedReadingState = null;
+        selectedLayoutObserver.disconnect();
+      }
+
+      function releaseSelectedScrollOwnership(saved) {
+        if (saved && saved.nativeAnchorGuard) {
+          saved.nativeAnchorGuard.remove();
+          saved.nativeAnchorGuard = null;
+        }
+      }
+
+      function recordSelectedPresentation(saved) {
+        // Settle the accepted host write before taking sole ownership of the pending
+        // restoration. Native anchoring and a deferred owner restoration must not
+        // both write the same viewport during subsequent observer normalization.
+        saved.owner.getBoundingClientRect();
+        saved.scroll = window.scrollY;
+        if (!saved.nativeAnchorGuard) {
+          saved.nativeAnchorGuard = document.createElement("style");
+          saved.nativeAnchorGuard.textContent = ":root { overflow-anchor: none !important; }";
+          document.head.appendChild(saved.nativeAnchorGuard);
+        }
+      }
+
+      function accountPendingViewportMovement(saved, observedMutation) {
+        var mutated = selectedLayoutObserver.takeRecords().length !== 0 || observedMutation;
+        var maximumScroll = Math.max(0, document.scrollingElement.scrollHeight - window.innerHeight);
+        var scroll = window.scrollY;
+        // With native anchoring scoped out, scroll changes belong to the reader,
+        // including motion before event delivery. Actual layout-induced clamping
+        // to a newly shortened scroll range is not a reader gesture.
+        if (!(mutated && saved.scroll > maximumScroll && Math.abs(scroll - maximumScroll) < 1)) {
+          saved.top += saved.scroll - scroll;
+        }
+        saved.scroll = scroll;
+      }
+
+      function restoreSelectedScroll(saved) {
+        var displacement = saved.owner.getBoundingClientRect().top - saved.top;
+        if (displacement) { window.scrollBy(0, displacement); }
+        saved.scroll = window.scrollY;
+      }
+
+      function restoreSelectedReadingPosition() {
+        selectedRestoreFrame = 0;
+        var saved = selectedReadingState;
+        if (!saved || !saved.restorePending) { selectedLayoutObserver.disconnect(); return; }
+        var selection = window.getSelection();
+        if (!saved.owner.isConnected || selectedHistoryAnchor() !== saved.owner ||
+            saved.anchor !== selection.anchorNode || saved.anchorOffset !== selection.anchorOffset ||
+            saved.focus !== selection.focusNode || saved.focusOffset !== selection.focusOffset) {
+          clearSelectedReadingPosition();
+          return;
+        }
+        try {
+          accountPendingViewportMovement(saved);
+          saved.restorePending = false;
+          selectedLayoutObserver.disconnect();
+          restoreSelectedScroll(saved);
+        } finally {
+          releaseSelectedScrollOwnership(saved);
+        }
+      }
+
+      function retainedCommandFailed(command) {
+        postToHost({ type: "commandFailed", path: command.path, generation: command.generation });
+      }
+
+      function retainedOwnerMatches(element, occurrence, generation) {
+        return element && element.getAttribute("data-chat-occurrence") === occurrence &&
+          element.getAttribute("data-chat-generation") === generation;
+      }
+
+      function stampInsertedOwners(parent, previous, following, generation) {
+        if (typeof generation !== "string") { return; }
+        function stamp(element) { element.setAttribute("data-chat-generation", generation); }
+        for (var node = previous ? previous.nextSibling : parent.firstChild;
+             node && node !== following; node = node.nextSibling) {
+          if (node.nodeType !== 1) { continue; }
+          if (window.ChatDomStream.persistentRegions.includes(node.id))
+            node.setAttribute("data-chat-occurrence", node.id);
+          if (node.hasAttribute("data-chat-owned-region")) {
+            if (node.id) { node.setAttribute("data-chat-occurrence", node.id); }
+            node.querySelectorAll("[id]").forEach(function (element) {
+              if (!element.hasAttribute("data-chat-occurrence")) {
+                element.setAttribute("data-chat-occurrence", element.id);
+              }
+            });
+          }
+          if (node.hasAttribute("data-chat-occurrence")) { stamp(node); }
+          node.querySelectorAll("[data-chat-occurrence]").forEach(stamp);
+        }
+      }
+
+      function patchGroupSummary(target, command) {
+        if (typeof command.generation === "string" &&
+            !retainedOwnerMatches(target, target.id, command.generation)) {
+          retainedCommandFailed(command);
+          return false;
+        }
+        var template = document.createElement("template");
+        template.innerHTML = command.content;
+        var next = template.content.firstElementChild;
+        if (!next || !next.matches("summary[data-segment-call-count]") || next.id !== target.id) {
+          throw new Error("A group summary requires its prepared retained owner.");
+        }
+        Array.from(target.attributes).forEach(function (attribute) {
+          if (attribute.name !== "hidden" &&
+              attribute.name !== "data-chat-occurrence" && attribute.name !== "data-chat-generation" &&
+              !next.hasAttribute(attribute.name)) { target.removeAttribute(attribute.name); }
+        });
+        Array.from(next.attributes).forEach(function (attribute) {
+          if (target.getAttribute(attribute.name) !== attribute.value) {
+            target.setAttribute(attribute.name, attribute.value);
+          }
+        });
+        [".tool-group-label", ".tool-count-badge", ".tool-active-status", ".tool-expand-toggle"].forEach(function (selector) {
+          var current = target.querySelector(":scope > " + selector);
+          var prepared = next.querySelector(":scope > " + selector);
+          if (selector === ".tool-active-status" && current?.hasAttribute("data-group-activity")) return;
+          if (!prepared) { if (current) { current.remove(); } return; }
+          if (!current) {
+            target.insertBefore(prepared, target.querySelector(":scope > .tool-expand-toggle"));
+          } else if (current.innerHTML !== prepared.innerHTML) {
+            current.innerHTML = prepared.innerHTML;
+          }
+        });
+        return true;
+      }
+
+      function deferredToolBody(owner) {
+        var placeholder = document.getElementById(owner.id + "-lazy");
+        return placeholder && placeholder.hasAttribute("data-display-tool-payload") &&
+          placeholder.closest("details[id]") === owner ? placeholder : null;
+      }
+
+      function requestDeferredToolBody(placeholder) {
+          var owner = placeholder.closest("details[id]");
+          if (!owner || placeholder._displayReadPending) { return; }
+          for (var details = owner; details; details = details.parentElement && details.parentElement.closest("details")) {
+            if (!details.open) { return; }
+          }
+          placeholder._displayReadPending = true;
+          var live = placeholder.hasAttribute("data-live-tool-payload");
+          if (!live) placeholder.textContent = "Loading complete tool content...";
+          postToHost({ type: live ? "formatLiveToolBody" : "toolBody", generation: owner.getAttribute("data-chat-generation"),
+            target: owner.id, payload: JSON.parse(placeholder.getAttribute("data-display-tool-payload")) });
+      }
+
+      function requestDeferredToolBodies(root) {
+        root.querySelectorAll("[data-display-tool-payload]").forEach(requestDeferredToolBody);
+      }
+
+      document.addEventListener("toggle", function (event) {
+        if (event.target instanceof HTMLDetailsElement && event.target.open) {
+          requestDeferredToolBodies(event.target);
+        }
+      }, true);
+
+      document.addEventListener("click", function (event) {
+        var button = event.target.closest("button");
+        if (button && button.hasAttribute("data-display-history-retry")) {
+          event.preventDefault();
+          button.disabled = true;
+          postToHost({ type: "historyRetry", generation: button.getAttribute("data-history-generation") });
+          return;
+        }
+        if (button && button.hasAttribute("data-display-tool-retry")) {
+          event.preventDefault();
+          requestDeferredToolBodies(button.closest("details[id]"));
+          return;
+        }
+        if (!button || !button.matches(".copy-gutter-btn,.inspect-gutter-btn")) { return; }
+        var owner = button.closest("details[id]");
+        if (!owner || !owner.querySelector("[data-display-tool-payload]")) { return; }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!owner._deferredToolActions) { owner._deferredToolActions = new Set(); }
+        owner._deferredToolActions.add(button);
+        requestDeferredToolBodies(owner);
+      }, true);
+
+      async function patchToolContent(command, prepareOnly) {
+        var target = document.getElementById(command.path);
+        var liveCapture = null;
+        if (command.expectedDisplayPayload != null) {
+          if (target && !retainedOwnerMatches(target, command.occurrence, command.generation)) { return false; }
+          if (typeof command.expectedDisplayPayload !== "string") {
+            throw new Error("A deferred tool patch requires its exact payload reference.");
+          }
+          var deferred = target && deferredToolBody(target);
+          if (!deferred || deferred.getAttribute("data-display-tool-payload") !== command.expectedDisplayPayload) { return false; }
+          if (prepareOnly && command.streamedFailure) return {target:target, deferred:deferred, command:command};
+          if (command.displayFailure != null) {
+            if (typeof command.displayFailure !== "string") { throw new Error("A deferred tool failure requires prepared HTML."); }
+            deferred.outerHTML = command.displayFailure;
+            return true;
+          }
+          if (deferred.hasAttribute("data-live-tool-payload")) liveCapture = command.expectedDisplayPayload;
+        }
+        if (!target) { retainedCommandFailed(command); return false; }
+        // A delayed action for a retired occurrence must not repair or mutate its successor.
+        if (!retainedOwnerMatches(target, command.occurrence, command.generation)) { return false; }
+        var revision = BigInt(command.revision);
+        if (revision < 0n) { throw new Error("A tool payload revision cannot be negative."); }
+        var previous = BigInt(target.getAttribute("data-chat-payload-revision") || "-1");
+        // The exact frozen reference authorizes a disclosure read; its body revision is not
+        // the native mutation clock (which may already include many metadata patches).
+        if (command.expectedDisplayPayload == null && revision <= previous) { return false; }
+        // A promotion can change read authority without changing the frozen body already in the DOM.
+        // A pending or undisclosed body still needs the new marker, not this fast path.
+        if (!target._chatPatchStream && command.previousLiveCapture != null && command.promotedLiveCapture != null &&
+            target._disclosedLiveCapture === command.previousLiveCapture) {
+          target._disclosedLiveCapture = command.promotedLiveCapture;
+          target.setAttribute("data-chat-payload-revision", command.revision);
+          return false;
+        }
+        var summary = target.querySelector(":scope > summary");
+        if (!target.matches("details.chat-tool-call, details.chat-tool-result, details.chat-tool[data-chat-owned-result]") || !summary) {
+          retainedCommandFailed(command); return false;
+        }
+        if (typeof command.summary !== "string" || typeof command.body !== "string" ||
+            command.inspector !== null && typeof command.inspector !== "string" ||
+            command.pairSummary != null && typeof command.pairSummary !== "string") {
+          throw new Error("A tool patch requires prepared summary and body HTML.");
+        }
+        var pairSummary = null;
+        if (command.pairSummary != null) {
+          var pair = target.closest("details.chat-tool-group-item");
+          pairSummary = pair && pair.querySelector(":scope > summary");
+          if (!target.matches("details.chat-tool-call") || !pairSummary) {
+            retainedCommandFailed(command); return false;
+          }
+        }
+        var body = target.querySelector(":scope > .chat-collapsible-body");
+        if (!body) {
+          body = document.createElement("pre");
+          body.className = "chat-collapsible-body tool-json-value chat-scroll-x";
+          target.appendChild(body);
+        }
+        var prepared = {target:target, summary:summary, pairSummary:pairSummary, body:body, command:command, liveCapture:liveCapture,
+          activity:summary.querySelector(":scope > .tool-invocation-status"),
+          pairActivity:pairSummary?.querySelector(":scope > .tool-invocation-status")};
+        if (prepareOnly) return prepared;
+        target._disclosedLiveCapture = null;
+        await replaceChildren(summary, command.summary, prepared);
+        if (pairSummary) await replaceChildren(pairSummary, command.pairSummary, prepared);
+        await replaceChildren(body, command.body);
+        window.ChatDomStream.clearInspector(target);
+        if (command.inspector === null) { target.removeAttribute("data-details-target"); }
+        else if (target.getAttribute("data-details-target") !== command.inspector) {
+          target.setAttribute("data-details-target", command.inspector);
+        }
+        finishToolPatch(prepared);
+        return true;
+      }
+
+      function detachRetainedActivity(region, patch) {
+        // Structural retirement destroys descendants; finishToolPatch reattaches this live subtree.
+        var activity = region === patch.summary ? patch.activity : region === patch.pairSummary ? patch.pairActivity : null;
+        if (activity?.parentElement === region) activity.remove();
+      }
+
+      async function replaceChildren(target, html, patch) {
+        if (!target.hasAttribute("data-chat-streamed")) {
+          if (target.innerHTML !== html) target.innerHTML = html;
+          return;
+        }
+        if (html.length > 2048) throw new Error("An oversized retained replacement requires structural preparation.");
+        if (patch) detachRetainedActivity(target, patch);
+        while (target.firstChild) await window.ChatDomStream.retire(target.firstChild,
+          target.closest("[data-chat-generation]").dataset.chatGeneration);
+        target.innerHTML = html;
+        target.removeAttribute("data-chat-fragment-hash");
+      }
+
+      function finishToolPatch(prepared) {
+        var target = prepared.target, command = prepared.command;
+        target._disclosedLiveCapture = prepared.liveCapture;
+        if (prepared.activity && !prepared.activity.isConnected) prepared.summary.appendChild(prepared.activity);
+        if (prepared.pairActivity && !prepared.pairActivity.isConnected) prepared.pairSummary.appendChild(prepared.pairActivity);
+        window.ChatExecutionActivity.refreshRow(target.closest("[data-execution-key]"));
+        if (command.expectedDisplayPayload == null) {
+          target.setAttribute("data-chat-payload-revision", command.revision);
+        }
+        for (var child = target.firstElementChild, next; child; child = next) {
+          next = child.nextElementSibling;
+          if (child.hasAttribute("data-display-tool-payload")) child.remove();
+        }
+        if (target._deferredToolActions) {
+          var actions = target._deferredToolActions;
+          target._deferredToolActions = null;
+          actions.forEach(function (button) { if (button.isConnected) { button.click(); } });
+        }
+        var deferred = deferredToolBody(target);
+        if (deferred) requestDeferredToolBody(deferred);
+      }
+
+      function moveRetainedContent(command) {
+        var target = document.getElementById(command.path);
+        if (!target) { retainedCommandFailed(command); return false; }
+        if (!retainedOwnerMatches(target, command.occurrence, command.generation)) { return false; }
+        var destination = document.getElementById(command.destination);
+        var before = command.before ? document.getElementById(command.before) : null;
+        if (!retainedOwnerMatches(destination, command.destinationOccurrence, command.generation) ||
+            target === destination || target.contains(destination) ||
+            command.before && (!retainedOwnerMatches(before, command.beforeOccurrence, command.generation) ||
+              before.parentNode !== destination)) {
+          retainedCommandFailed(command); return false;
+        }
+        if (target === before || target.parentNode === destination && target.nextSibling === before) { return false; }
+        var active = document.activeElement;
+        var inputSelection = active && typeof active.selectionStart === "number"
+          ? { start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection } : null;
+        var selection = window.getSelection();
+        var selectionDirection = selection && selection.rangeCount === 1
+          ? { anchor: selection.anchorNode, anchorOffset: selection.anchorOffset,
+              focus: selection.focusNode, focusOffset: selection.focusOffset } : null;
+        var ranges = [];
+        for (var index = 0; selection && index < selection.rangeCount; index++) {
+          var range = selection.getRangeAt(index);
+          ranges.push({
+            start: range.startContainer, startOffset: range.startOffset,
+            end: range.endContainer, endOffset: range.endOffset
+          });
+        }
+        var scrollX = window.scrollX;
+        var scrollY = window.scrollY;
+        var scrolled = [];
+        function saveScroll(element) {
+          if (element.scrollLeft || element.scrollTop) {
+            scrolled.push({ element: element, left: element.scrollLeft, top: element.scrollTop });
+          }
+        }
+        saveScroll(target);
+        target.querySelectorAll("*").forEach(saveScroll);
+        // Even state-preserving moves can normalize selection endpoints. Keep node/offset
+        // values, not live cloned ranges that collapse when an engine detaches the node.
+        if (destination.moveBefore) { destination.moveBefore(target, before); }
+        else { destination.insertBefore(target, before); }
+        if (active && active.isConnected && document.activeElement !== active) {
+          active.focus({ preventScroll: true });
+        }
+        if (inputSelection && active.isConnected &&
+            (active.selectionStart !== inputSelection.start || active.selectionEnd !== inputSelection.end ||
+              active.selectionDirection !== inputSelection.direction)) {
+          active.setSelectionRange(inputSelection.start, inputSelection.end, inputSelection.direction);
+        }
+        if (selection && ranges.every(function (saved) { return saved.start.isConnected && saved.end.isConnected; })) {
+          var selectionUnchanged = selection.rangeCount === ranges.length && ranges.every(function (saved, index) {
+            var current = selection.getRangeAt(index);
+            return current.startContainer === saved.start && current.startOffset === saved.startOffset &&
+              current.endContainer === saved.end && current.endOffset === saved.endOffset;
+          }) && (!selectionDirection ||
+            selection.anchorNode === selectionDirection.anchor && selection.anchorOffset === selectionDirection.anchorOffset &&
+            selection.focusNode === selectionDirection.focus && selection.focusOffset === selectionDirection.focusOffset);
+          if (!selectionUnchanged) {
+            selection.removeAllRanges();
+            if (selectionDirection && selection.setBaseAndExtent) {
+              selection.setBaseAndExtent(selectionDirection.anchor, selectionDirection.anchorOffset,
+                selectionDirection.focus, selectionDirection.focusOffset);
+            } else {
+              ranges.forEach(function (saved) {
+                var restored = document.createRange();
+                restored.setStart(saved.start, saved.startOffset);
+                restored.setEnd(saved.end, saved.endOffset);
+                selection.addRange(restored);
+              });
+            }
+          }
+        }
+        // Engines can reset descendant scrolling while retaining the node and selection.
+        scrolled.forEach(function (saved) {
+          if (!saved.element.isConnected) { return; }
+          if (saved.element.scrollLeft !== saved.left) { saved.element.scrollLeft = saved.left; }
+          if (saved.element.scrollTop !== saved.top) { saved.element.scrollTop = saved.top; }
+        });
+        if (!wasAtBottom) { window.scrollTo(scrollX, scrollY); }
+        return true;
+      }
+
+      async function applyCommand(command) {
+        if (window.ChatDomStream.isRetiredGeneration(command.generation))
+          throw new Error("The output document generation has retired.");
+        if (selectedReadingState && selectedReadingState.restorePending) {
+          accountPendingViewportMovement(selectedReadingState);
+        }
+        var mutationApplied = false;
         // Gate every host-driven mutation that can grow document.body.scrollHeight (issue #1259).
         var isProgrammaticMutation =
-          command.type === "update" || command.type === "remove" || command.type === "scroll";
+          command.type === "update" || command.type === "remove" || command.type === "scroll" ||
+          command.type === "patch-tool" || command.type === "move" || command.type === "dom";
+        var selectedPosition = isProgrammaticMutation && command.type !== "scroll"
+          ? selectedReadingPosition() : null;
+        var selectedWasPending = selectedPosition && selectedPosition.restorePending;
         if (isProgrammaticMutation) { beginProgrammatic(); }
+        if (isProgrammaticMutation && command.type !== "scroll")
+          window.ChatHistoryViewport.beforeMutation(!wasAtBottom || selectedHistoryAnchor() !== null, command);
         try {
+          if (selectedPosition) {
+            selectedPosition.restorePending = true;
+            recordSelectedPresentation(selectedPosition);
+            selectedLayoutObserver.observe(document.documentElement,
+              { childList: true, subtree: true, attributes: true, characterData: true });
+          }
           switch (command.type) {
+            case "generation":
+              if (typeof command.generation !== "string" || !command.generation.length) {
+                throw new Error("An output generation requires an explicit namespace.");
+              }
+              window.ChatDomStream.reset(command.generation);
+              window.ChatExecutionActivity.begin(command.generation);
+              clearSelectedReadingPosition();
+              window.ChatDomStream.persistentRegions.forEach(function (id) {
+                var container = document.getElementById(id);
+                if (!container) { throw new Error("An output generation requires its persistent containers."); }
+                container.setAttribute("data-chat-occurrence", id);
+                container.setAttribute("data-chat-generation", command.generation);
+              });
+              break;
+            case "activity-detach":
+              window.ChatExecutionActivity.detach(command.generation);
+              break;
+            case "activity":
+            case "activity-leaf":
+            case "activity-ancestors":
+            case "activity-commit":
+              window.ChatExecutionActivity.apply(command);
+              break;
+            case "dom":
+              try {
+                await window.ChatDomStream.apply(command, {
+                  prepare:command => patchToolContent(command, true),
+                  detachActivity:detachRetainedActivity, finish:finishToolPatch
+                });
+              } catch (error) {
+                window.ChatDomStream.abort(command.stream, command.generation);
+                throw error;
+              }
+              mutationApplied = true;
+              break;
+            case "patch-tool":
+              mutationApplied = await patchToolContent(command);
+              break;
+            case "move":
+              mutationApplied = moveRetainedContent(command);
+              break;
             case "update": {
               var target = document.getElementById(command.path);
               if (!target) {
@@ -1160,36 +3286,122 @@
                 });
                 return;
               }
+              var inside = command.location === "append" || command.location === "prepend";
+              var parent = inside ? target : target.parentNode;
+              var previous = command.location === "append" ? target.lastChild :
+                command.location === "prepend" ? null :
+                command.location === "after" ? target : target.previousSibling;
+              var following = command.location === "prepend" ? target.firstChild :
+                command.location === "append" ? null :
+                command.location === "before" ? target : target.nextSibling;
               switch (command.location) {
-                case "replace":
-                  target.outerHTML = command.content;
+                case "replace": {
+                  if (target.matches("summary[data-segment-call-count][data-chat-occurrence]")) {
+                    mutationApplied = patchGroupSummary(target, command);
+                    break;
+                  }
+                  var openDetails = new Map();
+                  if (command.path.indexOf("virtual-") === 0 ||
+                      target.closest('[id^="virtual-"]') ||
+                      target.matches("details.chat-tool-result[id]") &&
+                      target.closest("#running-items-container") ||
+                      command.path === "chat-history-container" &&
+                      document.querySelector("#history-navigation-state[data-history-generation]")) {
+                    if (target.matches("details[id]")) {
+                      openDetails.set(target.id, target.open);
+                    }
+                    target.querySelectorAll("details[id]").forEach(function (details) {
+                      openDetails.set(details.id, details.open);
+                    });
+                  }
+                  if (target.hasAttribute("data-chat-streamed"))
+                    await window.ChatDomStream.replace(target, command.content, command.generation);
+                  else target.outerHTML = command.content;
+                  openDetails.forEach(function (open, id) {
+                    var details = document.getElementById(id);
+                    if (details && details.matches("details")) { details.open = open; }
+                  });
+                  mutationApplied = true;
                   break;
+                }
                 case "before":
                   target.insertAdjacentHTML("beforebegin", command.content);
+                  mutationApplied = true;
                   break;
                 case "after":
                   target.insertAdjacentHTML("afterend", command.content);
+                  mutationApplied = true;
                   break;
                 case "append":
                   target.insertAdjacentHTML("beforeend", command.content);
+                  mutationApplied = true;
                   break;
                 case "prepend":
                   target.insertAdjacentHTML("afterbegin", command.content);
+                  mutationApplied = true;
+                  break;
+                case "tool-segment-owner":
+                  if (typeof command.generation === "string" &&
+                      !retainedOwnerMatches(target, command.path, command.generation)) {
+                    retainedCommandFailed(command);
+                    break;
+                  }
+                  var segment = target.matches(".chat-tool-segment")
+                    ? target.querySelector(":scope > details.chat-tool-group")
+                    : target.querySelector(":scope > .chat-contents > details.chat-tool-group");
+                  if (!segment || typeof command.content !== "string" || !command.content.length) {
+                    throw new Error("A contiguous tool owner requires an admitted tool fragment and nonempty key.");
+                  }
+                  segment.setAttribute("data-tool-segment-id", command.content);
+                  mutationApplied = true;
+                  break;
+                case "history-position":
+                  if (!retainedOwnerMatches(target, command.path, command.generation)) { break; }
+                  var viewportPosition = command.content.startsWith("[") ? JSON.parse(command.content) : null;
+                  var historyPosition = viewportPosition ? viewportPosition[0] : Number(command.content);
+                  if (!Number.isSafeInteger(historyPosition) || historyPosition < 0) {
+                    throw new Error("A retained history position requires a nonnegative logical index.");
+                  }
+                  target.setAttribute("data-history-index", String(historyPosition));
+                  if (viewportPosition) {
+                    target.setAttribute("data-history-offset", String(viewportPosition[1]));
+                    target.setAttribute("data-history-group-start", String(
+                      viewportPosition.length === 5 ? viewportPosition[2] : viewportPosition[1]));
+                    target.setAttribute("data-history-group-end", String(
+                      viewportPosition.length === 5 ? viewportPosition[3] : viewportPosition[1] + 1));
+                    target.toggleAttribute("data-history-pinned",
+                      viewportPosition.length === 5 ? viewportPosition[4] === 1 : viewportPosition[2] === 1);
+                  }
+                  mutationApplied = true;
                   break;
               }
+              if (mutationApplied) { stampInsertedOwners(parent, previous, following, command.generation); }
               break;
             }
             case "remove": {
               var element = document.getElementById(command.path);
               if (element) {
-                element.remove();
+                var retiring = window.ChatDomStream.retire(element,
+                  command.generation || element.closest("[data-chat-generation]")?.dataset.chatGeneration);
+                if (selectedPosition && selectedReadingState === selectedPosition &&
+                    selectedPosition.owner.isConnected && selectedHistoryAnchor() === selectedPosition.owner)
+                  restoreSelectedScroll(selectedPosition);
+                await retiring;
+                mutationApplied = true;
               }
               break;
             }
             case "scroll":
+              // Renderer follow requests are queued independently of native user input.
+              // Only an explicit request may leave an active reading position.
+              if (command.automatic === true &&
+                  (!wasAtBottom || selectedHistoryAnchor() || window.ChatHistoryViewport.ownsNavigation())) { break; }
+              clearSelectedReadingPosition();
+              window.ChatHistoryViewport.follow(true, true);
               // Issue #1259 secondary hardening: an explicit host scroll re-establishes the
               // "user has not interacted since last stuck" invariant the #1202 guard depends on.
               userInteractedSinceStuck = false;
+              wasAtBottom = true;
               scrollToBottom();
               break;
             case "theme": {
@@ -1207,27 +3419,107 @@
             }
           }
         } finally {
+          // Transfer the original reading target, not the scroll offset applied by
+          // the flat owner, when this receipt first introduces offscreen spacers.
+          if (mutationApplied && command.path === "history-navigation-state" &&
+              selectedPosition && selectedReadingState === selectedPosition &&
+              selectedHistoryAnchor() === selectedPosition.owner &&
+              window.ChatHistoryViewport.adoptSelectedAnchor(selectedPosition))
+            clearSelectedReadingPosition();
+          if (selectedPosition && selectedReadingState === selectedPosition) {
+            if (selectedPosition.owner.isConnected && selectedHistoryAnchor() === selectedPosition.owner) {
+              if (mutationApplied) {
+                selectedPosition.restorePending = true;
+                recordSelectedPresentation(selectedPosition);
+                selectedLayoutObserver.observe(document.documentElement,
+                  { childList: true, subtree: true, attributes: true, characterData: true });
+                if (!selectedRestoreFrame) {
+                  // Toolbar/timestamp observers normalize freshly inserted HTML.
+                  // Restore the settled presentation, not an intermediate height.
+                  selectedRestoreFrame = requestAnimationFrame(function () {
+                    try { restoreSelectedReadingPosition(); }
+                    catch (error) {
+                      postToHost({ type: "error", message: String(error) });
+                      throw error;
+                    }
+                  });
+                }
+              } else if (!selectedWasPending) {
+                selectedPosition.restorePending = false;
+                releaseSelectedScrollOwnership(selectedPosition);
+              }
+              selectedPosition.scroll = window.scrollY;
+            } else { clearSelectedReadingPosition(); }
+          }
           if (isProgrammaticMutation) { endProgrammatic(); }
+          if (mutationApplied) window.ChatHistoryViewport.afterMutation(command);
         }
       }
 
       window.hostBridge = {
-        receiveMessage: function (payload) {
+        retireGeneration: function (generation) { window.ChatDomStream.abortGeneration(generation); },
+        publicationFailed: function (payloads) {
+          var generations = new Set(payloads.map(payload => JSON.parse(payload).generation));
+          for (var generation of generations) window.ChatDomStream.abortGeneration(generation);
+        },
+        receiveMessages: async function (payloads) {
+          var pending = [];
+          window.ChatExecutionActivity.beginBatch();
           try {
-            applyCommand(JSON.parse(payload));
+            for (var payload of payloads) {
+              var command = JSON.parse(payload);
+              var leaf = command.type === "dom" &&
+                ["open", "attribute", "attribute-start", "attribute-part", "html", "text", "comment", "close",
+                  "inspector", "inspector-start", "inspector-part", "inspector-end", "inspector-clear"].includes(command.operation[0]);
+              if (!leaf) {
+                await Promise.all(pending);
+                pending = [];
+                await applyCommand(command);
+              } else pending.push(applyCommand(command));
+            }
+            await Promise.all(pending);
           } catch (error) {
+            window.ChatDomStream.abortGeneration(command?.generation);
             postToHost({ type: "error", message: String(error) });
+            throw error;
+          } finally {
+            window.ChatExecutionActivity.endBatch();
+          }
+        },
+        receiveMessage: async function (payload) {
+          var command;
+          try {
+            command = JSON.parse(payload);
+            await applyCommand(command);
+          } catch (error) {
+            window.ChatDomStream.abortGeneration(command?.generation);
+            postToHost({ type: "error", message: String(error) });
+            throw error;
           }
         }
       };
 
       window.addEventListener("scroll", function () {
+        if (selectedReadingState && selectedReadingState.restorePending) {
+          accountPendingViewportMovement(selectedReadingState);
+        }
+      }, { passive: true, capture: true });
+
+      window.addEventListener("scroll", function () {
+        if (window.scrollY !== interactionScrollY) { handledInteractionVersion = userInteractionVersion; }
+        if (selectedReadingState && !selectedReadingState.restorePending &&
+            window.scrollY !== selectedReadingState.scroll &&
+            Math.abs(selectedReadingState.owner.getBoundingClientRect().top - selectedReadingState.top) >= 1) {
+          clearSelectedReadingPosition();
+        }
         var atBottom = isNearBottom();
+        var retainsSelection = selectedHistoryAnchor() !== null;
+        var retainsNavigation = window.ChatHistoryViewport.ownsNavigation();
         // Issue #1259: while a host-driven mutation is in flight, the scrollHeight grew because the
         // host appended content — never a user gesture. Re-stick if we were at the bottom and do NOT
         // post scrollState, so AutoScrollEnabled is preserved across the idle -> dequeue -> append path.
-        if (programmaticMutationDepth > 0) {
-          if (wasAtBottom && !atBottom) {
+        if (programmaticMutationDepth > 0 && mutationInteractionVersion === userInteractionVersion) {
+          if (wasAtBottom && !atBottom && !retainsSelection && !retainsNavigation) {
             scrollToBottom();
           }
           return;
@@ -1236,11 +3528,12 @@
         // the sub-agent panel) grows document.body.scrollHeight before the browser rescrolls, so
         // the transient scroll event reports atBottom=false even though the user never scrolled.
         // Retained as a secondary safety net behind the structural gate above.
-        if (!userInteractedSinceStuck && wasAtBottom && !atBottom) {
+        if (!userInteractedSinceStuck && wasAtBottom && !atBottom && !retainsSelection && !retainsNavigation) {
           scrollToBottom();
           return;
         }
         wasAtBottom = atBottom;
+        window.ChatHistoryViewport.follow(atBottom && !retainsSelection);
         if (atBottom) {
           userInteractedSinceStuck = false;
         }
@@ -1254,7 +3547,8 @@
         var href = anchor.getAttribute("href");
         if (!href || href.startsWith("#")) { return; }
         e.preventDefault();
-        postToHost({ type: "openUrl", url: anchor.href });
+        var owner = anchor.closest("[data-document-run-id], [data-assistant-run-id]");
+        postToHost({ type: "openUrl", url: href, assistantRunId: owner ? (owner.getAttribute("data-document-run-id") || owner.getAttribute("data-assistant-run-id")) : null });
       }, true);
 
       // Intercept sub-agent jump-link clicks and post navigateToAgent to host.
@@ -1282,108 +3576,182 @@
       function StickyScrollEngine(scrollRoot) {
         this._scrollRoot = scrollRoot;
         this._update = this.update.bind(this);
+        this._items = new Map();
+        this._levels = new Map();
+        this._pins = new Map();
+        this._sequence = 0;
+        this._layoutVersion = 0;
+        this._geometry = null;
+        this._frame = 0;
+        this._indexNode(scrollRoot, true);
 
-        scrollRoot.addEventListener("scroll", this._update, { passive: true });
+        var engine = this;
+        this._schedule = function () {
+          if (!engine._frame) engine._frame = requestAnimationFrame(engine._update);
+        };
+        scrollRoot.addEventListener("scroll", this._schedule, { passive: true });
 
-        this._resizeObserver = new ResizeObserver(this._update);
+        this._resizeObserver = new ResizeObserver(function () {
+          engine._layoutVersion++;
+          engine._schedule();
+        });
         this._resizeObserver.observe(scrollRoot);
 
-        this._mutationObserver = new MutationObserver(this._update);
-        this._mutationObserver.observe(scrollRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ["open"] });
+        this._mutationObserver = new MutationObserver(function (mutations) {
+          engine._acceptMutations(mutations);
+          engine._schedule();
+        });
+        this._acceptMutations = function (mutations) {
+          if (mutations.length) engine._layoutVersion++;
+          mutations.forEach(function (mutation) {
+            if (mutation.type === "attributes") { engine._indexNode(mutation.target, true); return; }
+            mutation.removedNodes.forEach(function (node) { engine._indexNode(node, false); });
+            mutation.addedNodes.forEach(function (node) { engine._indexNode(node, true); });
+          });
+        };
+        this._mutationObserver.observe(scrollRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ["open", "hidden"] });
       }
 
+      // A DOM-ordered treap keeps insertion/removal local and viewport lookup logarithmic.
+      // Priorities are a deterministic integer permutation, independent of document order.
+      function priority(sequence) {
+        var value = Math.imul(sequence, 0x9e3779b9);
+        value ^= value >>> 16;
+        value = Math.imul(value, 0x85ebca6b);
+        value ^= value >>> 13;
+        return value >>> 0;
+      }
+      function link(parent, side, child) {
+        parent[side] = child;
+        if (child) { child.parent = parent; }
+      }
+      function rotate(root, side) {
+        var opposite = side === "left" ? "right" : "left", child = root[side];
+        child.parent = root.parent;
+        link(root, side, child[opposite]);
+        link(child, opposite, root);
+        return child;
+      }
+      function insert(root, node) {
+        if (!root) { return node; }
+        var side = root.el.compareDocumentPosition(node.el) & Node.DOCUMENT_POSITION_FOLLOWING ? "right" : "left";
+        link(root, side, insert(root[side], node));
+        return root[side].priority < root.priority ? rotate(root, side) : root;
+      }
+      function merge(left, right) {
+        if (!left) { return right; }
+        if (!right) { return left; }
+        if (left.priority < right.priority) { link(left, "right", merge(left.right, right)); return left; }
+        link(right, "left", merge(left, right.left));
+        return right;
+      }
+      function successor(node) {
+        if (node.right) {
+          node = node.right;
+          while (node.left) { node = node.left; }
+          return node;
+        }
+        while (node.parent && node === node.parent.right) { node = node.parent; }
+        return node.parent;
+      }
+      StickyScrollEngine.prototype._remove = function (el) {
+        var node = this._items.get(el);
+        if (!node) { return; }
+        var parent = node.parent, replacement = merge(node.left, node.right);
+        if (parent) { link(parent, parent.left === node ? "left" : "right", replacement); }
+        else {
+          this._levels.set(node.level, replacement);
+          if (replacement) { replacement.parent = null; } else { this._levels.delete(node.level); }
+        }
+        this._items.delete(el);
+        if (this._pins.delete(el)) {
+          el.style.top = ""; el.style.zIndex = ""; el.classList.remove("sticky-pinned");
+          window.__chatPerformanceCounters.stickyWrites++;
+        }
+      };
+
+      StickyScrollEngine.prototype._indexNode = function (node, added) {
+        if (node.nodeType !== 1) { return; }
+        var engine = this;
+        function index(el) {
+          engine._remove(el);
+          if (!added) { return; }
+          window.__chatPerformanceCounters.stickyIndexedNodes++;
+          window.__chatPerformanceCounters.stickyGeometryReads++;
+          if (!el.isConnected || !el.getClientRects().length) { return; }
+          var level = Number(el.getAttribute("data-sticky-level"));
+          for (var ancestor = el.parentElement; ancestor && ancestor !== engine._scrollRoot;
+               ancestor = ancestor.parentElement) {
+            level += Number(ancestor.getAttribute("data-sticky-base-level")) || 0;
+          }
+          var entry = { el: el, level: level, priority: priority(++engine._sequence),
+            parent: null, left: null, right: null };
+          var root = insert(engine._levels.get(level), entry);
+          root.parent = null;
+          engine._levels.set(level, root);
+          engine._items.set(el, entry);
+        }
+        if (node.matches("[data-sticky-level]")) { index(node); }
+        node.querySelectorAll("[data-sticky-level]").forEach(index);
+      };
+
       StickyScrollEngine.prototype.update = function () {
+        if (this._frame) { cancelAnimationFrame(this._frame); this._frame = 0; }
+        this._acceptMutations(this._mutationObserver.takeRecords());
         var scrollRoot = this._scrollRoot;
-        var rootRect = scrollRoot.getBoundingClientRect();
-        var scrollTop = scrollRoot.scrollTop;
-
-        var allItems = Array.prototype.slice.call(scrollRoot.querySelectorAll("[data-sticky-level]"));
-
-        // Compute effective level and natural top position for each item.
-        var items = allItems.map(function (el) {
-          var level = parseInt(el.getAttribute("data-sticky-level"), 10);
-          var ancestor = el.parentElement;
-          while (ancestor && ancestor !== scrollRoot) {
-            var base = ancestor.getAttribute("data-sticky-base-level");
-            if (base !== null) {
-              level += parseInt(base, 10);
-            }
-            ancestor = ancestor.parentElement;
-          }
-          var naturalTop = el.getBoundingClientRect().top - rootRect.top + scrollTop;
-          return { el: el, level: level, naturalTop: naturalTop };
-        });
-
-        // Sort ascending by effective level, then by natural top position.
-        items.sort(function (a, b) {
-          if (a.level !== b.level) { return a.level - b.level; }
-          return a.naturalTop - b.naturalTop;
-        });
-
-        // ComputeAxisPins: same algorithm as StickyLayoutSelector.ComputeAxisPins.
-        var pins = []; // { el, level, pinY }
+        var counters = window.__chatPerformanceCounters;
+        var rootTop = scrollRoot === document.documentElement ? 0 : scrollRoot.getBoundingClientRect().top;
+        var geometry = [this._layoutVersion, rootTop, scrollRoot.scrollTop, scrollRoot.scrollLeft,
+          scrollRoot.clientWidth, scrollRoot.clientHeight, scrollRoot.scrollWidth, scrollRoot.scrollHeight];
+        if (this._geometry && geometry.every((value, index) => value === this._geometry[index])) return;
+        this._geometry = geometry;
+        // Only previous pins need their sticky offset removed to recover natural geometry.
+        this._pins.forEach(function (_, el) { el.style.top = ""; counters.stickyWrites++; });
+        function rect(el) { counters.stickyGeometryReads++; return el.getBoundingClientRect(); }
+        var pins = new Map();
         var accumOffset = 0;
-
-        // Group by level ascending.
-        var levels = [];
-        items.forEach(function (item) {
-          var last = levels.length > 0 ? levels[levels.length - 1] : null;
-          if (!last || last.level !== item.level) {
-            levels.push({ level: item.level, items: [item] });
-          } else {
-            last.items.push(item);
-          }
-        });
-
-        levels.forEach(function (group) {
-          // Find the item at this level that has scrolled past the current accumulated offset.
+        var engine = this;
+        Array.from(this._levels.keys()).sort(function (a, b) { return a - b; }).forEach(function (level) {
+          var node = engine._levels.get(level);
           var pinned = null;
-          for (var i = 0; i < group.items.length; i++) {
-            var item = group.items[i];
-            if (item.naturalTop <= accumOffset) {
-              pinned = item;
-            } else {
-              break;
-            }
+          while (node) {
+            if (rect(node.el).top - rootTop <= accumOffset) { pinned = node; node = node.right; }
+            else { node = node.left; }
           }
           if (!pinned) { return; }
-
-          // Check if the next item at any level is approaching and would overlap.
-          var pinnedHeight = pinned.el.getBoundingClientRect().height;
+          var pinnedHeight = rect(pinned.el).height;
           var pushUpTo = accumOffset;
-          for (var j = i; j < group.items.length; j++) {
-            var nextItem = group.items[j];
-            var gap = nextItem.naturalTop - (accumOffset + pinnedHeight);
-            if (gap < 0) {
-              pushUpTo = Math.max(accumOffset + gap, 0);
-              break;
-            }
+          var next = successor(pinned);
+          if (next) {
+            var gap = rect(next.el).top - rootTop - (accumOffset + pinnedHeight);
+            if (gap < 0) { pushUpTo = Math.max(accumOffset + gap, 0); }
           }
-
-          pins.push({ el: pinned.el, level: group.level, pinY: pushUpTo });
+          pins.set(pinned.el, { level: level, pinY: pushUpTo });
           accumOffset += pinnedHeight;
         });
 
-        // Apply pins.
-        var pinnedSet = new Set(pins.map(function (p) { return p.el; }));
-        items.forEach(function (item) {
-          if (pinnedSet.has(item.el)) {
-            var pin = pins.find(function (p) { return p.el === item.el; });
-            item.el.style.top = pin.pinY + "px";
-            item.el.style.zIndex = String(2000 - pin.level);
-            item.el.classList.add("sticky-pinned");
-          } else {
-            item.el.style.top = "";
-            item.el.style.zIndex = "";
-            item.el.classList.remove("sticky-pinned");
+        this._pins.forEach(function (_, el) {
+          if (!pins.has(el)) {
+            el.style.zIndex = ""; el.classList.remove("sticky-pinned"); counters.stickyWrites++;
           }
         });
+        pins.forEach(function (pin, el) {
+          el.style.top = pin.pinY + "px";
+          el.style.zIndex = String(2000 - pin.level);
+          el.classList.add("sticky-pinned");
+          counters.stickyWrites++;
+        });
+        this._pins = pins;
       };
 
       StickyScrollEngine.prototype.destroy = function () {
-        this._scrollRoot.removeEventListener("scroll", this._update);
+        if (this._frame) { cancelAnimationFrame(this._frame); this._frame = 0; }
+        this._scrollRoot.removeEventListener("scroll", this._schedule);
         this._resizeObserver.disconnect();
         this._mutationObserver.disconnect();
+        this._items.clear();
+        this._levels.clear();
+        this._pins.clear();
       };
 
       window._stickyScrollEngine = new StickyScrollEngine(document.documentElement);

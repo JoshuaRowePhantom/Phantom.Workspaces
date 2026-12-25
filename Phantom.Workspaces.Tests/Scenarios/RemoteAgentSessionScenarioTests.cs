@@ -1,12 +1,15 @@
 using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using AgentSchema;
 using Avalonia.Headless.XUnit;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Time.Testing;
 using MongoDB.Bson;
+using Moq;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.Data.Offline;
 using Phantom.Workspaces.Agent.Gui;
@@ -23,8 +26,1215 @@ using Phantom.Workspaces.ViewModels;
 
 namespace Phantom.Workspaces.Tests.Scenarios;
 
-public sealed class RemoteAgentSessionScenarioTests
+public sealed class RemoteAgentSessionScenarioTests : MainGuiTest
 {
+    [AvaloniaFact(Timeout = 30000)]
+    public async Task ConcurrentRestartObservationAndAttach_DisposingObservationPreservesAttachmentAndFreshHistory()
+    {
+        const string sessionId = "concurrent-observation-and-attach";
+        const string note = "authoritative singleton Ω";
+        var cancellation = TestContext.Current.CancellationToken;
+        await using var fixture = await ScenarioFixture.CreateAsync(Session(sessionId, background: true));
+        await using var observationTransport = fixture.CreateTransport();
+        await using var attachmentTransport = fixture.CreateTransport();
+        await using var attachmentClient = new RemoteAgentSessionClient(attachmentTransport, fixture.Time);
+        var observationAllocated = new TaskCompletionSource<ObservableChannel>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var attachmentAllocated = new TaskCompletionSource<ObservableChannel>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseObservation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseAttachment = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AsyncWriteGate? observationWrite = null;
+        AsyncWriteGate? attachmentWrite = null;
+        IMessageChannel? observationChannel = null;
+        Task<RemoteAgentChat>? attaching = null;
+        RemoteAgentChat? attached = null;
+        var cleanupStarted = false;
+        var errors = new List<Exception>();
+        try
+        {
+            await using var started = await fixture.OpenProxyAsync(sessionId, AgentSessionOpenIntent.Start);
+            var runtime = await fixture.RuntimeAsync(sessionId, 0);
+            var owner = await fixture.OwnerChatAsync(sessionId, 0);
+            await owner.HistoryPopulated;
+            owner.EnqueueSystemNote(note);
+            await WaitForHistoryCountAsync(owner, 1);
+            await WaitForHistoryCountAsync(started.Chat, 1);
+            await runtime.DrainPublicationsAsync();
+            await WaitForCursorAsync(started.Client, runtime.Replay.HighWaterMark);
+            var originalCursor = started.Client.LastAppliedCursor!.Value;
+            var lastHealthyCursor = originalCursor;
+            var identity = Assert.IsType<AgentSessionRuntimeIdentity>(started.Client.RestartIdentity);
+            Assert.Equal(sessionId, identity.AgentSessionId);
+            Assert.Equal(ScenarioFixture.DefaultOwner, identity.OwningProfileEntityId);
+            Assert.Equal(0, identity.OwnershipGeneration);
+            Assert.Equal(runtime.Epoch, identity.RuntimeEpoch);
+            Assert.Equal(originalCursor.Epoch, identity.RuntimeEpoch);
+            await started.DisposeAsync();
+            await runtime.DrainPublicationsAsync();
+
+            var observationRequest = JsonSerializer.SerializeToElement(new
+            {
+                type = "observe-agent-session-restart", expectedRuntime = identity,
+            }, AgentSessionProtocolCodec.Options);
+            var open = fixture.OpenRequest(
+                sessionId, AgentSessionOpenIntent.Attach, ScenarioFixture.DefaultOwner, 0, Guid.NewGuid().ToString("N"));
+            var attachmentRequest = AgentSessionProtocolCodec.SerializeOpen(open);
+            fixture.Listener.AfterChannelAllocatedAsync = async (request, channel, token) =>
+            {
+                if (request.GetRawText() == observationRequest.GetRawText())
+                {
+                    var writeGate = channel.ArmNextAsyncWrite();
+                    observationWrite = writeGate;
+                    Assert.True(observationAllocated.TrySetResult(channel));
+                    await releaseObservation.Task.WaitAsync(token);
+                    if (Volatile.Read(ref cleanupStarted))
+                        writeGate.Release();
+                }
+                else if (request.GetRawText() == attachmentRequest.GetRawText())
+                {
+                    var writeGate = channel.ArmNextAsyncWrite();
+                    attachmentWrite = writeGate;
+                    Assert.True(attachmentAllocated.TrySetResult(channel));
+                    await releaseAttachment.Task.WaitAsync(token);
+                    if (Volatile.Read(ref cleanupStarted))
+                        writeGate.Release();
+                }
+            };
+
+            // A is paused after allocation, then B publishes a different diagnostic LastChannel.
+            observationChannel = await observationTransport.ConnectToMessageChannelAsync(observationRequest, cancellation);
+            var observationServer = await observationAllocated.Task.WaitAsync(cancellation);
+            var attachmentFrames = new ConcurrentQueue<AgentSessionServerFrame>();
+            attachmentClient.FrameReceived += (_, frame) => attachmentFrames.Enqueue(frame);
+            var expectedSnapshot = await runtime.CaptureSnapshotAsync();
+            attaching = RemoteAgentChat.AttachAsync(new RemoteAgentChatAttachOptions
+            {
+                Client = attachmentClient, OpenRequest = open, ForegroundScheduler = TaskScheduler.Default,
+            }, cancellation);
+            var attachmentServer = await attachmentAllocated.Task.WaitAsync(cancellation);
+            Assert.NotSame(observationServer, attachmentServer);
+            Assert.Same(attachmentServer, fixture.Listener.LastChannel);
+            Assert.NotNull(observationWrite);
+            Assert.NotNull(attachmentWrite);
+            var observationWriting = observationWrite.Started;
+            var attachmentWriting = attachmentWrite.Started;
+            releaseObservation.SetResult();
+
+            // Only A's writer may see the observation. Shared routing starts B's writer instead.
+            Assert.Same(observationWriting, await Task.WhenAny(observationWriting, attachmentWriting));
+            await observationWriting;
+            Assert.False(attachmentWriting.IsCompleted);
+            Assert.False(attaching.IsCompleted);
+            await observationChannel.DisposeAsync();
+            await observationTransport.DisposeAsync(); // Joins A's actual server session and observation lease.
+            await observationChannel.Reader.Completion.WaitAsync(cancellation);
+            await observationServer.Reader.Completion.WaitAsync(cancellation);
+            Assert.False(attachmentTransport.LastChannelCompletion.IsCompleted);
+            Assert.False(attachmentServer.Reader.Completion.IsCompleted);
+            Assert.Empty(attachmentFrames);
+
+            observationWrite.Release();
+            attachmentWrite.Release();
+            releaseAttachment.SetResult();
+            attached = await attaching;
+            await attachmentWriting;
+            await attachmentWrite.Completed;
+            await AssertHealthyAttachmentAsync(attachmentClient, attached, open, expectedSnapshot, attachmentFrames);
+            Assert.False(attachmentTransport.LastChannelCompletion.IsCompleted);
+            Assert.False(attachmentServer.Reader.Completion.IsCompleted);
+            await attached.DisposeAsync();
+            attached = null;
+            attaching = null;
+            await attachmentTransport.DisposeAsync();
+            fixture.Listener.AfterChannelAllocatedAsync = null;
+            await runtime.DrainPublicationsAsync();
+
+            // C is a new explicit attachment after A/B have drained, never a retained-cursor reconnect.
+            expectedSnapshot = await runtime.CaptureSnapshotAsync();
+            await using var freshTransport = fixture.CreateTransport();
+            await using var freshClient = new RemoteAgentSessionClient(freshTransport, fixture.Time);
+            var freshFrames = new ConcurrentQueue<AgentSessionServerFrame>();
+            freshClient.FrameReceived += (_, frame) => freshFrames.Enqueue(frame);
+            var freshOpen = fixture.OpenRequest(
+                sessionId, AgentSessionOpenIntent.Attach, ScenarioFixture.DefaultOwner, 0, Guid.NewGuid().ToString("N"));
+            Assert.NotEqual(open.AttachmentToken, freshOpen.AttachmentToken);
+            await using var freshChat = await RemoteAgentChat.AttachAsync(new RemoteAgentChatAttachOptions
+            {
+                Client = freshClient, OpenRequest = freshOpen, ForegroundScheduler = TaskScheduler.Default,
+            }, cancellation);
+            await AssertHealthyAttachmentAsync(freshClient, freshChat, freshOpen, expectedSnapshot, freshFrames);
+
+            async Task AssertHealthyAttachmentAsync(
+                RemoteAgentSessionClient client,
+                RemoteAgentChat chat,
+                AgentSessionOpenRequest request,
+                AgentSessionSnapshot snapshot,
+                ConcurrentQueue<AgentSessionServerFrame> frames)
+            {
+                await chat.HistoryPopulated;
+                Assert.Same(runtime, await fixture.RuntimeAsync(sessionId, 0));
+                Assert.Equal(AgentSessionOpenIntent.Attach, request.OpenIntent);
+                Assert.Equal(sessionId, request.AgentSessionId);
+                Assert.Equal(ScenarioFixture.DefaultOwner, request.ExpectedOwningProfileEntityId);
+                Assert.Equal(0, request.ExpectedOwnershipGeneration);
+                Assert.Null(request.ReplayCursor);
+                Assert.Equal(identity, Assert.IsType<AgentSessionRuntimeIdentity>(client.RestartIdentity));
+                Assert.True(chat.IsConnected);
+                Assert.Equal([note], TextHistory(chat));
+                Assert.Single(owner.History);
+                Assert.Single(chat.History);
+                Assert.Empty(chat.RunningItems);
+                Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(
+                    JsonSerializer.Serialize(owner.History.ToArray(), AIJsonUtilities.DefaultOptions),
+                    JsonSerializer.SerializeToElement(chat.History.ToArray(), AIJsonUtilities.DefaultOptions));
+                Assert.Equal(originalCursor.Epoch, client.LastAppliedCursor!.Value.Epoch);
+                Assert.True(client.LastAppliedCursor.Value.Sequence > lastHealthyCursor.Sequence);
+                var initial = Assert.Single(frames, frame => frame.Type == "session-snapshot");
+                Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(
+                    JsonSerializer.Serialize(snapshot with { ViewerCount = 1 }, AIJsonUtilities.DefaultOptions),
+                    JsonSerializer.SerializeToElement(
+                        Assert.IsType<SessionSnapshotEvent>(
+                            AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(initial)).Snapshot,
+                        AIJsonUtilities.DefaultOptions));
+
+                var before = client.LastAppliedCursor.Value;
+                var revision = chat.InputQueues.Snapshot.Revision;
+                var queueRequest = CreateQueue($"health-{revision}", revision);
+                var commandPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnCommandPublished(object? sender, AgentSessionServerFrame frame)
+                {
+                    if (ReferenceEquals(sender, client)
+                        && frame.RuntimeEpoch == before.Epoch
+                        && frame.Sequence > before.Sequence
+                        && frame.Type == "command-completed"
+                        && AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(frame)
+                            is CommandCompletedEvent completed
+                        && completed.CommandId == queueRequest.CommandId)
+                        commandPublished.TrySetResult();
+                }
+                client.FrameReceived += OnCommandPublished;
+                try
+                {
+                    var result = await chat.InputQueues.CreateQueueAsync(queueRequest, cancellation);
+                    Assert.Equal(AgentInputQueueCommandStatus.Applied, result.Status);
+                    // Command completion can precede public frame dispatch.
+                    await commandPublished.Task.WaitAsync(cancellation);
+                }
+                finally { client.FrameReceived -= OnCommandPublished; }
+                await WaitForQueueRevisionAsync(chat, revision + 1);
+                await runtime.DrainPublicationsAsync();
+                await WaitForCursorAsync(client, runtime.Replay.HighWaterMark);
+                Assert.True(client.LastAppliedCursor!.Value.Sequence > before.Sequence);
+                Assert.Equal(before.Epoch, client.LastAppliedCursor.Value.Epoch);
+                AssertQueueStateEqual(((IAgentChat)owner).InputQueues.Snapshot, chat.InputQueues.Snapshot);
+                Assert.Equal([note], TextHistory(chat));
+                Assert.Single(chat.History);
+                Assert.True(chat.IsConnected);
+                var received = frames.ToArray();
+                Assert.Equal(["session-snapshot", "queue-changed", "command-completed"],
+                    received.Select(frame => frame.Type));
+                Assert.True(IsStrictlyIncreasing(received.Select(frame => frame.Sequence)));
+                Assert.All(received, frame =>
+                {
+                    Assert.Equal(AgentSessionProtocol.Version, frame.ProtocolVersion);
+                    Assert.Equal(runtime.Epoch, frame.RuntimeEpoch);
+                    Assert.NotEqual(Guid.Empty, frame.CorrelationId);
+                    Assert.Null(frame.ReplayResetCursor);
+                });
+                lastHealthyCursor = client.LastAppliedCursor.Value;
+            }
+        }
+        catch (Exception error) { errors.Add(error); }
+        finally
+        {
+            Volatile.Write(ref cleanupStarted, true);
+            releaseObservation.TrySetResult();
+            releaseAttachment.TrySetResult();
+            observationWrite?.Release();
+            attachmentWrite?.Release();
+            fixture.Listener.AfterChannelAllocatedAsync = null;
+            if (observationChannel is not null)
+                await CleanupAsync(() => observationChannel.DisposeAsync().AsTask());
+            await CleanupAsync(() => observationTransport.DisposeAsync().AsTask());
+            if (attaching is not null && attached is null)
+                await CleanupAsync(async () => { attached = await attaching; });
+            if (attached is not null)
+                await CleanupAsync(() => attached.DisposeAsync().AsTask());
+            await CleanupAsync(() => attachmentClient.DisposeAsync().AsTask());
+            await CleanupAsync(() => attachmentTransport.DisposeAsync().AsTask());
+        }
+        if (errors.Count != 0)
+            throw new AggregateException(errors);
+
+        async Task CleanupAsync(Func<Task> cleanup)
+        {
+            try { await cleanup(); }
+            catch (Exception error) { errors.Add(error); }
+        }
+    }
+
+    [AvaloniaTheory(Timeout = 30000)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task HistoryPromotion_InterleavedIndependentNotes_KeepAuthoritativeOccurrenceFrontier(
+        bool complete, bool reverse)
+        => await AssertInterleavedPromotionAsync(complete, reverse, "nonempty");
+
+    [AvaloniaTheory(Timeout = 30000)]
+    [InlineData(false, false, "empty")]
+    [InlineData(true, false, "empty")]
+    [InlineData(false, true, "empty")]
+    [InlineData(true, true, "empty")]
+    [InlineData(false, false, "gap")]
+    [InlineData(true, false, "gap")]
+    [InlineData(false, true, "gap")]
+    [InlineData(true, true, "gap")]
+    [InlineData(false, false, "held-join")]
+    [InlineData(true, false, "held-join")]
+    [InlineData(false, true, "held-join")]
+    [InlineData(true, true, "held-join")]
+    public async Task HistoryPromotion_DistinctAdmissionRegimes_PreserveCompleteAuthoritativeState(
+        bool complete, bool reverse, string regime)
+        => await AssertInterleavedPromotionAsync(complete, reverse, regime);
+
+    [AvaloniaTheory(Timeout = 30000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HistoryPromotion_InterleavedBarrier_JoinsMatchingPublicReceipt(bool holdPublicDispatch)
+        => await AssertInterleavedPromotionAsync(true, true, "gap", holdPublicDispatch);
+
+    private static async Task AssertInterleavedPromotionAsync(
+        bool complete, bool reverse, string regime, bool? holdPublicDispatch = null)
+    {
+        const string sessionId = "interleaved-promotion";
+        await using var fixture = await ScenarioFixture.CreateAsync(Session(sessionId, background: true));
+        await using var viewer = await fixture.OpenProxyAsync(sessionId, AgentSessionOpenIntent.Start);
+        var owner = await fixture.OwnerChatAsync(sessionId, 0);
+        await owner.HistoryPopulated;
+        var runtime = await fixture.RuntimeAsync(sessionId, 0);
+        var first = new AgentChatHistoryItem
+        {
+            Role = ChatRole.Assistant, AssistantRunId = "first-run",
+            Timestamp = fixture.Time.GetUtcNow(), Contents = [new TextContent("promoted Ω")],
+        };
+        var equal = first with { };
+        var later = first with { AssistantRunId = "later-run", Contents = [new TextContent("later owner")] };
+        var a = owner.CreateRunningItem(first, equal);
+        a.AssistantRunId = "first-run";
+        var b = owner.CreateRunningItem(later);
+        b.AssistantRunId = "later-run";
+        var frames = new ConcurrentQueue<AgentSessionServerFrame>();
+        viewer.Client.FrameReceived += (_, frame) => frames.Enqueue(frame);
+        owner.History.Add(first);
+        owner.History.Add(new AgentChatHistoryItem
+        {
+            Role = AgentChatHistoryItem.HelpChatRole,
+            Timestamp = fixture.Time.GetUtcNow(), Contents = [new TextContent("independent help")],
+        });
+        owner.History.AddRange([first, equal, later]);
+        owner.History.Add(new AgentChatHistoryItem
+        {
+            Role = AgentChatHistoryItem.DiagnosticChatRole,
+            Timestamp = fixture.Time.GetUtcNow(), Contents = [new TextContent("independent diagnostic")],
+        });
+        await SynchronizeAsync();
+        Assert.Empty(viewer.Chat.History);
+        Assert.DoesNotContain(frames, frame => frame.Type == "history-appended");
+        Assert.Equal(6, owner.History.Count);
+        Assert.Same(first, owner.History[0]);
+        Assert.Same(first, owner.History[2]);
+        Assert.Same(equal, owner.History[3]);
+        Assert.Equal(first, equal);
+        Assert.NotSame(first, equal);
+        var cuts = new ConcurrentQueue<RemoteAgentSessionLease.SnapshotReplayCut>();
+        runtime.ReplayCutObserved = cut => cuts.Enqueue(cut);
+        if (regime == "held-join")
+        {
+            var expectedSnapshot = await runtime.CaptureSnapshotAsync();
+            await using var heldJoining = await fixture.OpenProxyAsync(sessionId, AgentSessionOpenIntent.Attach);
+            await runtime.DrainPublicationsAsync();
+            var cut = Assert.Single(cuts);
+            Assert.Null(cut.Cursor);
+            Assert.Equal(1, cut.Generation);
+            Assert.Equal(runtime.Epoch, cut.Epoch);
+            var snapshotFrame = Assert.Single(runtime.Replay.ReadAfter(new ReplayCursor
+            {
+                Epoch = cut.Epoch, Sequence = cut.HighWaterMark,
+            }).Frames, frame => frame.Type == "session-snapshot");
+            Assert.Equal(cut.HighWaterMark + 1, snapshotFrame.Sequence);
+            Assert.Null(snapshotFrame.ReplayResetCursor);
+            var snapshot = Assert.IsType<SessionSnapshotEvent>(
+                AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(snapshotFrame)).Snapshot;
+            AssertFullSnapshot(expectedSnapshot with { ViewerCount = 2 }, snapshot);
+            await SynchronizeAsync();
+            AssertHistoryPrefix(6);
+            Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(Expected(6),
+                JsonSerializer.SerializeToElement(heldJoining.Chat.History.ToArray(), AIJsonUtilities.DefaultOptions));
+            Assert.Equal(2, heldJoining.Chat.RunningItems.Count);
+            var coveredSequence = snapshotFrame.Sequence;
+            Release(reverse ? b : a);
+            await SynchronizeAsync();
+            AssertHistoryPrefix(6);
+            Release(reverse ? a : b);
+            await SynchronizeAsync();
+            AssertHistoryPrefix(6);
+            Assert.Empty(viewer.Chat.RunningItems);
+            Assert.DoesNotContain(frames, frame => frame.Sequence > coveredSequence &&
+                frame.Type == "history-appended");
+            Assert.All(frames.Where(frame => frame.Sequence > coveredSequence && frame.Type == "streaming-completed"),
+                frame => Assert.Empty(Assert.IsType<StreamingCompletedEvent>(
+                    AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(frame)).Items!));
+            owner.History.Add(first);
+            await SynchronizeAsync();
+            Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(
+                Expected(6)[..^1] + "," + Expected(1)[1..],
+                JsonSerializer.SerializeToElement(viewer.Chat.History.ToArray(), AIJsonUtilities.DefaultOptions));
+            Assert.Single(frames, frame => frame.Sequence > coveredSequence && frame.Type == "history-appended");
+            return;
+        }
+        Release(reverse ? b : a);
+        await SynchronizeAsync();
+        Assert.Equal(reverse ? 0 : 4, viewer.Chat.History.Count);
+        AssertHistoryPrefix(reverse ? 0 : 4);
+        Release(reverse ? a : b);
+        await SynchronizeAsync();
+        AssertHistoryPrefix(6);
+        Assert.Empty(viewer.Chat.RunningItems);
+        Assert.DoesNotContain(frames, frame => frame.Type == "session-snapshot");
+        var actual = frames.ToArray();
+        Assert.Equal(actual.Length, actual.Select(frame => frame.CorrelationId).Distinct().Count());
+        Assert.Equal(Enumerable.Range(0, actual.Length).Select(index => actual[0].Sequence + index),
+            actual.Select(frame => frame.Sequence));
+        Assert.All(actual, frame =>
+        {
+            Assert.Equal(AgentSessionProtocol.Version, frame.ProtocolVersion);
+            Assert.Equal(runtime.Epoch, frame.RuntimeEpoch);
+            Assert.NotEqual(Guid.Empty, frame.CorrelationId);
+            Assert.Null(frame.ReplayResetCursor);
+        });
+        var cursor = viewer.Client.LastAppliedCursor!.Value;
+        var disconnected = WaitForDisconnectAsync(viewer.Client);
+        await viewer.Transport.DropConnectionsAsync();
+        await disconnected;
+        await runtime.MarkTransportLostAsync(viewer.OpenRequest.AttachmentToken, 1);
+        var queues = ((IAgentChat)owner).InputQueues;
+        long seededRevision = queues.Snapshot.Revision;
+        if (regime == "nonempty")
+        {
+            var result = queues.CreateQueue(CreateQueue("offline-replay-seed", seededRevision));
+            Assert.Equal(AgentInputQueueCommandStatus.Applied, result.Status);
+            Assert.Equal(++seededRevision, result.Revision);
+        }
+        else if (regime == "gap")
+        {
+            for (var index = 0; index < 4097; index++)
+                await runtime.PublishAsync(new BusyChangedEvent { IsBusy = owner.IsBusy },
+                    ct: TestContext.Current.CancellationToken);
+        }
+        await runtime.DrainPublicationsAsync();
+        Assert.Equal(cursor, viewer.Client.LastAppliedCursor);
+        var highWater = runtime.Replay.HighWaterMark;
+        var replay = runtime.Replay.ReadAfter(cursor);
+        Assert.Equal(regime != "gap", replay.IsCovered);
+        if (regime == "nonempty") Assert.NotEmpty(replay.Frames);
+        else Assert.Empty(replay.Frames);
+        if (regime == "empty") Assert.Equal(cursor.Sequence, highWater);
+        if (regime == "gap") Assert.True(highWater > cursor.Sequence + 1);
+        var expectedReconnectSnapshot = await runtime.CaptureSnapshotAsync();
+        var beforeReconnect = frames.Count;
+        await viewer.Chat.ReconnectNowAsync(TestContext.Current.CancellationToken);
+        await WaitForQueueRevisionAsync(viewer.Chat, seededRevision);
+        await runtime.DrainPublicationsAsync();
+        var admission = Assert.Single(cuts);
+        Assert.Equal(cursor, admission.Cursor);
+        Assert.Equal(viewer.OpenRequest.AttachmentToken, admission.AttachmentToken);
+        Assert.Equal(2, admission.Generation);
+        Assert.Equal(runtime.Epoch, admission.Epoch);
+        Assert.Equal(highWater, admission.HighWaterMark);
+        Assert.Equal(replay.IsCovered, admission.IsCovered);
+        Assert.Equal(replay.Frames.Count, admission.ReplayCount);
+        var reconnectFrames = frames.Skip(beforeReconnect).ToArray();
+        Assert.NotEmpty(reconnectFrames);
+        if (regime == "nonempty")
+            Assert.DoesNotContain(frames, frame => frame.Type == "session-snapshot");
+        else
+        {
+            var replacement = Assert.Single(reconnectFrames, frame => frame.Type == "session-snapshot");
+            Assert.Equal(highWater + 1, replacement.Sequence);
+            Assert.Equal(regime == "gap" ? cursor : (ReplayCursor?)null, replacement.ReplayResetCursor);
+            AssertFullSnapshot(expectedReconnectSnapshot with { ViewerCount = 1 },
+                Assert.IsType<SessionSnapshotEvent>(
+                    AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(replacement)).Snapshot);
+        }
+        Assert.Equal(Enumerable.Range(0, reconnectFrames.Length)
+            .Select(index => (regime == "gap" ? highWater : cursor.Sequence) + 1 + index),
+            reconnectFrames.Select(frame => frame.Sequence));
+        Assert.All(reconnectFrames, frame =>
+        {
+            Assert.Equal(AgentSessionProtocol.Version, frame.ProtocolVersion);
+            Assert.Equal(runtime.Epoch, frame.RuntimeEpoch);
+            Assert.NotEqual(Guid.Empty, frame.CorrelationId);
+            if (regime != "gap" || frame.Type != "session-snapshot") Assert.Null(frame.ReplayResetCursor);
+        });
+        var reconnectCursor = viewer.Client.LastAppliedCursor!.Value;
+        await SynchronizeAsync(controlObservation: holdPublicDispatch is not null);
+        await runtime.DrainPublicationsAsync();
+        Assert.True(viewer.Client.LastAppliedCursor!.Value.Sequence > reconnectCursor.Sequence);
+        Assert.Equal(seededRevision + 1, viewer.Chat.InputQueues.Snapshot.Revision);
+        AssertQueueStateEqual(queues.Snapshot, viewer.Chat.InputQueues.Snapshot);
+        Assert.Equal(frames.Count, frames.Select(frame => frame.CorrelationId).Distinct().Count());
+        AssertHistoryPrefix(6);
+        Assert.Empty(viewer.Chat.RunningItems);
+        if (regime == "nonempty")
+            Assert.DoesNotContain(frames, frame => frame.Type == "session-snapshot");
+        runtime.ReplayCutObserved = null;
+        await using var joining = await fixture.OpenProxyAsync(sessionId, AgentSessionOpenIntent.Attach);
+        await runtime.DrainPublicationsAsync();
+        Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(
+            Expected(6), JsonSerializer.SerializeToElement(joining.Chat.History.ToArray(), AIJsonUtilities.DefaultOptions));
+
+        void Release(AgentChatRunningItem item)
+        {
+            if (!complete) owner.UpdateRunningItem(item, []);
+            owner.CompleteRunningItem(item);
+        }
+
+        void AssertHistoryPrefix(int count)
+        {
+            Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(Expected(count),
+                JsonSerializer.SerializeToElement(viewer.Chat.History.ToArray(), AIJsonUtilities.DefaultOptions));
+        }
+
+        static string Expected(int count)
+        {
+            string[] items = [
+                """{"role":"assistant","timestamp":"2026-09-14T00:00:00+00:00","assistantRunId":"first-run","contents":[{"$type":"text","text":"promoted Ω"}]}""",
+                """{"role":"help","timestamp":"2026-09-14T00:00:00+00:00","contents":[{"$type":"text","text":"independent help"}]}""",
+                """{"role":"assistant","timestamp":"2026-09-14T00:00:00+00:00","assistantRunId":"first-run","contents":[{"$type":"text","text":"promoted Ω"}]}""",
+                """{"role":"assistant","timestamp":"2026-09-14T00:00:00+00:00","assistantRunId":"first-run","contents":[{"$type":"text","text":"promoted Ω"}]}""",
+                """{"role":"assistant","timestamp":"2026-09-14T00:00:00+00:00","assistantRunId":"later-run","contents":[{"$type":"text","text":"later owner"}]}""",
+                """{"role":"diagnostic","timestamp":"2026-09-14T00:00:00+00:00","contents":[{"$type":"text","text":"independent diagnostic"}]}""",
+            ];
+            return "[" + string.Join(",", items.Take(count)) + "]";
+        }
+
+        async Task SynchronizeAsync(bool controlObservation = false)
+        {
+            var queues = ((IAgentChat)owner).InputQueues;
+            var revision = queues.Snapshot.Revision;
+            var request = CreateQueue($"frontier-{revision + 1}", revision);
+            var epoch = viewer.Client.LastAppliedCursor!.Value.Epoch;
+            var applied = WaitForQueueRevisionAsync(viewer.Chat, revision + 1);
+            var received = new TaskCompletionSource<AgentSessionServerFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var dispatchHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseDispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var projectionReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var applyProjection = viewer.Client.ApplyProjectionAsync;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            viewer.Client.FrameReceived += OnBarrierFrame;
+            if (controlObservation && holdPublicDispatch == true)
+                viewer.Client.ApplyProjectionAsync = HoldDispatchAsync;
+            try
+            {
+                var result = queues.CreateQueue(request);
+                Assert.Equal(AgentInputQueueCommandStatus.Applied, result.Status);
+                Assert.Equal(revision + 1, result.Revision);
+                var synchronized = Task.WhenAll(applied, received.Task);
+                if (controlObservation)
+                {
+                    if (holdPublicDispatch == true)
+                    {
+                        await Task.WhenAll(applied, dispatchHeld.Task).WaitAsync(timeout.Token);
+                        Assert.Equal(revision + 1, viewer.Chat.InputQueues.Snapshot.Revision);
+                        Assert.False(received.Task.IsCompleted);
+                        Assert.False(synchronized.IsCompleted);
+                        Assert.DoesNotContain(frames, IsBarrierFrame);
+                        releaseDispatch.TrySetResult();
+                    }
+                    else
+                    {
+                        await received.Task.WaitAsync(timeout.Token);
+                        Assert.True(received.Task.IsCompletedSuccessfully);
+                        Assert.Single(frames, IsBarrierFrame);
+                    }
+                }
+                await synchronized.WaitAsync(timeout.Token);
+                Assert.Contains(
+                    Assert.IsType<QueueChangedEvent>(
+                        AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(await received.Task)).Queues,
+                    queue => queue.QueueId == result.QueueId && queue.Name == request.Configuration.Name);
+                await runtime.DrainPublicationsAsync();
+                if (controlObservation)
+                    Assert.Single(frames, IsBarrierFrame);
+            }
+            finally
+            {
+                releaseDispatch.TrySetResult();
+                if (controlObservation && holdPublicDispatch == true)
+                    viewer.Client.ApplyProjectionAsync = applyProjection;
+                viewer.Client.FrameReceived -= OnBarrierFrame;
+                if (dispatchHeld.Task.IsCompletedSuccessfully)
+                    await projectionReleased.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                await applied;
+            }
+
+            bool IsBarrierFrame(AgentSessionServerFrame frame) =>
+                frame.RuntimeEpoch == epoch
+                && frame.Type == "queue-changed"
+                && AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(frame) is QueueChangedEvent changed
+                && changed.Revision == revision + 1
+                && changed.Queues.Any(queue => queue.Name == request.Configuration.Name
+                    && queue.Immediacy == request.Configuration.Immediacy
+                    && queue.Priority == request.Configuration.Priority);
+
+            void OnBarrierFrame(object? sender, AgentSessionServerFrame frame)
+            {
+                if (ReferenceEquals(sender, viewer.Client) && IsBarrierFrame(frame))
+                    received.TrySetResult(frame);
+            }
+
+            async ValueTask HoldDispatchAsync(AgentSessionServerFrame frame)
+            {
+                if (applyProjection is not null)
+                    await applyProjection(frame);
+                if (!IsBarrierFrame(frame)) return;
+                dispatchHeld.TrySetResult();
+                try { await releaseDispatch.Task.WaitAsync(timeout.Token); }
+                finally { projectionReleased.TrySetResult(); }
+            }
+        }
+    }
+
+    private static void AssertFullSnapshot(AgentSessionSnapshot expected, AgentSessionSnapshot actual)
+    {
+        var expectedJson = JsonSerializer.Serialize(expected, AIJsonUtilities.DefaultOptions);
+        Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(expectedJson,
+            JsonSerializer.SerializeToElement(actual, AIJsonUtilities.DefaultOptions));
+        var baseline = JsonNode.Parse(expectedJson)!.AsObject();
+        foreach (var property in baseline)
+        {
+            var missing = baseline.DeepClone().AsObject();
+            missing.Remove(property.Key);
+            AssertRejected(missing);
+            var changed = baseline.DeepClone().AsObject();
+            changed[property.Key] = JsonValue.Create("not the authoritative field");
+            AssertRejected(changed);
+        }
+        var historyProperty = baseline.Single(property =>
+            property.Key.Equals("history", StringComparison.OrdinalIgnoreCase)).Key;
+        var history = baseline[historyProperty]!.AsArray();
+        foreach (var indexes in new[]
+        {
+            new[] { 1, 0, 2, 3, 4, 5 },
+            new[] { 0, 1, 3, 4, 5 },
+            new[] { 0, 1, 2, 4, 5 },
+            new[] { 0, 1, 2, 3, 4, 5, 0 },
+        })
+        {
+            var changed = baseline.DeepClone().AsObject();
+            changed[historyProperty] = new JsonArray(indexes.Select(index => history[index]!.DeepClone()).ToArray());
+            AssertRejected(changed);
+        }
+        foreach (var property in history[0]!.AsObject())
+        {
+            var changed = baseline.DeepClone().AsObject();
+            changed[historyProperty]![0]![property.Key] = JsonValue.Create("changed role/run/timestamp/typed content");
+            AssertRejected(changed);
+        }
+
+        void AssertRejected(JsonNode changed)
+            => Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
+                Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(expectedJson,
+                    JsonSerializer.SerializeToElement(changed, AIJsonUtilities.DefaultOptions)));
+    }
+
+    [Theory]
+    [InlineData("""{}""")]
+    [InlineData("""{"role":"diagnostic","contents":[{"$type":"text","text":"tail"}],"extra":null}""")]
+    [InlineData("""{"role":"diagnostic","contents":"tail"}""")]
+    [InlineData("""{"role":"diagnostic","contents":[{"$type":"other","text":"tail"}]}""")]
+    [InlineData("""{"role":"assistant","contents":[{"$type":"text","text":"tail"}]}""")]
+    [InlineData("""{"role":"diagnostic","contents":[{"$type":"text","text":"other"}]}""")]
+    [InlineData("""{"role":"diagnostic","contents":[{"$type":"text","text":1}]}""")]
+    [InlineData("""{"role":"diagnostic","contents":[{"$type":"text","text":"tail"},{"$type":"text","text":"tail"}]}""")]
+    public void HistoryPromotion_CompleteJsonOracle_RejectsMeaningfulDifferences(string actual)
+    {
+        const string expected = """{"role":"diagnostic","contents":[{"$type":"text","text":"tail"}]}""";
+        using var document = JsonDocument.Parse(actual);
+        var error = Assert.ThrowsAny<Xunit.Sdk.XunitException>(
+            () => Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(expected, document.RootElement));
+        Assert.Contains(expected, error.Message);
+        Assert.Contains(actual, error.Message);
+    }
+
+    [Theory]
+    [InlineData("""[{"value":"a"},{"value":"b"},{"value":"a"}]""", true)]
+    [InlineData("""[{"value":"a"},{"value":"a"},{"value":"b"}]""", false)]
+    [InlineData("""[{"value":"a"},{"value":"b"}]""", false)]
+    [InlineData("""[{"value":"a"},{"value":"b"},{"value":"a"},{"value":"a"}]""", false)]
+    public void HistoryPromotion_CompleteJsonOracle_PreservesOrderedOccurrences(string actual, bool equal)
+    {
+        const string expected = """[{"value":"a"},{"value":"b"},{"value":"a"}]""";
+        using var document = JsonDocument.Parse(actual);
+        if (equal)
+            Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(expected, document.RootElement);
+        else
+            Assert.ThrowsAny<Xunit.Sdk.XunitException>(
+                () => Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(expected, document.RootElement));
+    }
+
+    [Fact]
+    public void HistoryPromotion_CompleteJsonOracle_AcceptsPresentationOnlyDifferences()
+    {
+        using var actual = JsonDocument.Parse("""
+            { "contents": [ { "text": "\u0074ail", "$type": "text" } ],
+              "role": "diagnostic" }
+            """);
+        Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(
+            """{"role":"diagnostic","contents":[{"$type":"text","text":"tail"}]}""",
+            actual.RootElement);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task HistoryPromotion_NonemptyCompletion_PublishesOnlyUnpublishedHistoryOccurrences(
+        bool partialPromotion,
+        bool reconnect,
+        bool diagnostic)
+    {
+        const string sessionId = "nonempty-promotion";
+        await using var fixture = await ScenarioFixture.CreateAsync(Session(sessionId, background: true));
+        await using var first = await fixture.OpenProxyAsync(sessionId, AgentSessionOpenIntent.Start);
+        var owner = await fixture.OwnerChatAsync(sessionId, 0);
+        await owner.HistoryPopulated;
+        var runtime = await fixture.RuntimeAsync(sessionId, 0);
+        var promoted = new AgentChatHistoryItem
+        {
+            Role = ChatRole.Assistant,
+            Timestamp = fixture.Time.GetUtcNow(),
+            AssistantRunId = "nonempty-run",
+            Contents = [new TextContent("promoted occurrence")],
+        };
+        var equal = promoted with { };
+        var tail = promoted with
+        {
+            Role = diagnostic ? AgentChatHistoryItem.DiagnosticChatRole : ChatRole.Assistant,
+            Contents = [new TextContent("completion tail")],
+        };
+        var running = owner.CreateRunningItem(promoted, equal, tail);
+        Assert.Null(running.AssistantRunId);
+        Assert.Equal("nonempty-run", promoted.AssistantRunId);
+        running.AssistantRunId = "nonempty-run";
+        Assert.Equal("nonempty-run", running.AssistantRunId);
+        Assert.Equal(promoted, equal);
+        Assert.NotSame(promoted, equal);
+        owner.History.AddRange(partialPromotion ? [promoted, promoted, equal] : [promoted, promoted, equal, tail]);
+        AgentChatHistoryItem[] expected = partialPromotion
+            ? [promoted, promoted, equal]
+            : [promoted, promoted, equal, tail];
+        await using var joining = await fixture.OpenProxyAsync(sessionId, AgentSessionOpenIntent.Attach);
+        await SynchronizeAsync();
+        AssertHistories();
+        var retired = Assert.Single(first.Chat.RunningItems);
+        if (reconnect)
+        {
+            var disconnected = WaitForDisconnectAsync(first.Client);
+            await first.Transport.DropConnectionsAsync();
+            await disconnected;
+            await runtime.MarkTransportLostAsync(first.OpenRequest.AttachmentToken, 1);
+            await first.Chat.ReconnectNowAsync(TestContext.Current.CancellationToken);
+            await SynchronizeAsync();
+            AssertHistories();
+        }
+        var frames = new ConcurrentQueue<AgentSessionServerFrame>();
+        first.Client.FrameReceived += (_, frame) => frames.Enqueue(frame);
+        owner.CompleteRunningItem(running);
+        expected = [promoted, promoted, equal, tail];
+        await SynchronizeAsync();
+        AssertHistories();
+        Assert.Equal(4, owner.History.Count);
+        Assert.Same(promoted, owner.History[0]);
+        Assert.Same(promoted, owner.History[1]);
+        Assert.Same(equal, owner.History[2]);
+        Assert.Same(tail, owner.History[3]);
+        Assert.Empty(first.Chat.RunningItems);
+        Assert.Empty(joining.Chat.RunningItems);
+        var completed = Assert.IsType<StreamingCompletedEvent>(
+            AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(
+                Assert.Single(frames, frame => frame.Type == "streaming-completed")));
+        Assert.Equal(partialPromotion ? 1 : 0, completed.Items!.Count);
+        if (partialPromotion)
+        {
+            var expectedTail = diagnostic
+                ? """{"role":"diagnostic","timestamp":"2026-09-14T00:00:00+00:00","assistantRunId":"nonempty-run","contents":[{"$type":"text","text":"completion tail"}]}"""
+                : """{"role":"assistant","timestamp":"2026-09-14T00:00:00+00:00","assistantRunId":"nonempty-run","contents":[{"$type":"text","text":"completion tail"}]}""";
+            TestContext.Current.TestOutputHelper!.WriteLine(
+                $"Expected complete completion item:\n{expectedTail}\nActual complete completion item:\n{completed.Items[0].GetRawText()}");
+            Phantom.Workspaces.Llm.Tests.JsonPayloadAssert.Equal(expectedTail, completed.Items[0]);
+        }
+        var ordered = frames.ToArray();
+        Assert.Equal(ordered.Select(frame => frame.Sequence).Order(), ordered.Select(frame => frame.Sequence));
+        Assert.DoesNotContain(frames, frame => frame.Type == "history-appended");
+
+        // A new occurrence is still publishable even when its exact reference was in the snapshot.
+        owner.History.Add(promoted);
+        expected = [promoted, promoted, equal, tail, promoted];
+        await SynchronizeAsync();
+        AssertHistories();
+        Assert.Equal(5, first.Chat.History.Count);
+        Assert.Single(frames, frame => frame.Type == "history-appended");
+        await joining.Chat.DisposeAsync();
+        retired.Items.Add(tail);
+        await SynchronizeAsync(includeJoining: false);
+        AssertHistories(includeJoining: false);
+        Assert.Empty(first.Chat.RunningItems);
+        Assert.Equal(5, joining.Chat.History.Count);
+        Assert.True(first.Chat.IsConnected);
+
+        void AssertHistories(bool includeJoining = true)
+        {
+            var payload = JsonSerializer.Serialize(expected, AIJsonUtilities.DefaultOptions);
+            Assert.Equal(payload, JsonSerializer.Serialize(owner.History.ToArray(), AIJsonUtilities.DefaultOptions));
+            Assert.Equal(payload, JsonSerializer.Serialize(first.Chat.History.ToArray(), AIJsonUtilities.DefaultOptions));
+            if (includeJoining)
+                Assert.Equal(payload, JsonSerializer.Serialize(joining.Chat.History.ToArray(), AIJsonUtilities.DefaultOptions));
+        }
+
+        async Task SynchronizeAsync(bool includeJoining = true)
+        {
+            var queues = ((IAgentChat)owner).InputQueues;
+            var revision = queues.Snapshot.Revision;
+            var firstApplied = WaitForQueueRevisionAsync(first.Chat, revision + 1);
+            var joiningApplied = includeJoining
+                ? WaitForQueueRevisionAsync(joining.Chat, revision + 1) : Task.CompletedTask;
+            var result = queues.CreateQueue(CreateQueue($"barrier-{revision + 1}", revision));
+            Assert.Equal(AgentInputQueueCommandStatus.Applied, result.Status);
+            Assert.Equal(revision + 1, result.Revision);
+            await Task.WhenAll(firstApplied, joiningApplied);
+        }
+    }
+
+    [Theory]
+    [InlineData("history", false, false)]
+    [InlineData("history", true, false)]
+    [InlineData("running", false, false)]
+    [InlineData("running", true, false)]
+    [InlineData("attach", false, false)]
+    [InlineData("attach", true, false)]
+    [InlineData("attach", true, true)]
+    public async Task HistoryPromotion_SnapshotThenRelease_PreservesOrderedOccurrencesAcrossViewers(
+        string snapshotSource,
+        bool reconnectBeforeRelease,
+        bool forceReplayGap)
+        => await AssertSnapshotPromotionAsync(snapshotSource, reconnectBeforeRelease, forceReplayGap);
+
+    [Theory]
+    [InlineData("history", false, false, false)]
+    [InlineData("history", true, false, false)]
+    [InlineData("running", false, false, false)]
+    [InlineData("running", true, false, false)]
+    [InlineData("attach", false, false, false)]
+    [InlineData("attach", true, false, false)]
+    [InlineData("attach", true, true, false)]
+    [InlineData("history", false, false, true)]
+    [InlineData("history", true, false, true)]
+    [InlineData("running", false, false, true)]
+    [InlineData("running", true, false, true)]
+    [InlineData("attach", false, false, true)]
+    [InlineData("attach", true, false, true)]
+    [InlineData("attach", true, true, true)]
+    public async Task HistoryPromotion_QueueFrameReceipt_OrdersProjectionAndPublicDispatch(
+        string snapshotSource,
+        bool reconnectBeforeRelease,
+        bool forceReplayGap,
+        bool holdPublicDispatch)
+        => await AssertSnapshotPromotionAsync(
+            snapshotSource, reconnectBeforeRelease, forceReplayGap, holdPublicDispatch);
+
+    private static async Task AssertSnapshotPromotionAsync(
+        string snapshotSource,
+        bool reconnectBeforeRelease,
+        bool forceReplayGap,
+        bool? holdPublicDispatch = null)
+    {
+        const string sessionId = "snapshot-promotion";
+        await using var fixture = await ScenarioFixture.CreateAsync(Session(sessionId, background: true));
+        await using var first = await fixture.OpenProxyAsync(sessionId, AgentSessionOpenIntent.Start);
+        var owner = await fixture.OwnerChatAsync(sessionId, 0);
+        await owner.HistoryPopulated;
+        var runtime = await fixture.RuntimeAsync(sessionId, 0);
+        var promoted = new AgentChatHistoryItem
+        {
+            Role = ChatRole.Assistant,
+            Timestamp = fixture.Time.GetUtcNow(),
+            AssistantRunId = "promoted-run",
+            Contents = [new TextContent("promoted")],
+        };
+        var equal = promoted with { };
+        var other = promoted with { AssistantRunId = "other-run", Contents = [new TextContent("other")] };
+        Assert.Equal(promoted, equal);
+        Assert.NotSame(promoted, equal);
+        var running = owner.CreateRunningItem(promoted, equal);
+        owner.History.AddRange([promoted, other, promoted, equal]);
+        if (snapshotSource == "history")
+            owner.History.ReplaceAll([promoted, other, promoted, equal]);
+        else if (snapshotSource == "running")
+            owner.RunningItems.ReplaceAll([running]);
+
+        await using var joining = await fixture.OpenProxyAsync(sessionId, AgentSessionOpenIntent.Attach);
+        await SynchronizeAsync();
+        AssertHistories();
+        Assert.Equal(4, owner.History.Count);
+        Assert.Same(promoted, owner.History[0]);
+        Assert.Same(other, owner.History[1]);
+        Assert.Same(promoted, owner.History[2]);
+        Assert.Same(equal, owner.History[3]);
+        Assert.Equal(2, Assert.Single(first.Chat.RunningItems).Items.Count);
+        Assert.Equal(2, Assert.Single(joining.Chat.RunningItems).Items.Count);
+        var retired = Assert.Single(first.Chat.RunningItems);
+        var appendEvents = new ConcurrentQueue<AgentSessionServerFrame>();
+        first.Client.FrameReceived += (_, frame) =>
+        {
+            if (frame.Type == "history-appended") appendEvents.Enqueue(frame);
+        };
+        if (reconnectBeforeRelease)
+        {
+            var disconnected = WaitForDisconnectAsync(first.Client);
+            await first.Transport.DropConnectionsAsync();
+            await disconnected;
+            await runtime.MarkTransportLostAsync(first.OpenRequest.AttachmentToken, generation: 1);
+            var cursor = first.Client.LastAppliedCursor!.Value;
+            if (forceReplayGap)
+            {
+                // Evict the actual client's cursor using the production retention bound.
+                for (var index = 0; index < 4097; index++)
+                    await runtime.PublishAsync(new BusyChangedEvent { IsBusy = owner.IsBusy },
+                        ct: TestContext.Current.CancellationToken);
+                Assert.False(runtime.Replay.ReadAfter(cursor).IsCovered);
+            }
+            else
+                Assert.True(runtime.Replay.ReadAfter(cursor).IsCovered);
+            var reconnectFrames = new ConcurrentQueue<AgentSessionServerFrame>();
+            void OnReconnectFrame(object? sender, AgentSessionServerFrame frame) => reconnectFrames.Enqueue(frame);
+            first.Client.FrameReceived += OnReconnectFrame;
+            var collectorRegistered = true;
+            try
+            {
+                await first.Chat.ReconnectNowAsync(TestContext.Current.CancellationToken);
+                await SynchronizeAsync(
+                    controlObservation: holdPublicDispatch.HasValue,
+                    assertCollectorRegistered: () => Assert.True(collectorRegistered),
+                    observedFrames: reconnectFrames);
+            }
+            finally
+            {
+                first.Client.FrameReceived -= OnReconnectFrame;
+                collectorRegistered = false;
+            }
+            AssertHistories();
+            if (forceReplayGap)
+            {
+                Assert.NotSame(retired, Assert.Single(first.Chat.RunningItems));
+                var snapshotFrame = Assert.Single(reconnectFrames, frame => frame.Type == "session-snapshot");
+                Assert.Equal(cursor, snapshotFrame.ReplayResetCursor);
+                Assert.Equal(2, Assert.IsType<SessionSnapshotEvent>(
+                    AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(snapshotFrame)).Snapshot.ViewerCount);
+            }
+            else
+            {
+                Assert.Same(retired, Assert.Single(first.Chat.RunningItems));
+                Assert.DoesNotContain(reconnectFrames, frame => frame.Type == "session-snapshot");
+                Assert.Contains(reconnectFrames, frame => frame.Type == "session-retention-changed"
+                    && Assert.IsType<SessionRetentionChangedEvent>(
+                        AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(frame)).ViewerCount == 2);
+            }
+            var frames = reconnectFrames.ToArray();
+            Assert.NotEmpty(frames);
+            Assert.Equal(Enumerable.Range(0, frames.Length).Select(offset => frames[0].Sequence + offset),
+                frames.Select(frame => frame.Sequence));
+            Assert.Contains(frames, frame => frame.Type == "queue-changed");
+            Assert.True(first.Chat.IsConnected);
+            Assert.Equal(2, first.Chat.ViewerCount);
+        }
+        else if (holdPublicDispatch.HasValue)
+        {
+            var frames = new ConcurrentQueue<AgentSessionServerFrame>();
+            void OnFrame(object? sender, AgentSessionServerFrame frame) => frames.Enqueue(frame);
+            first.Client.FrameReceived += OnFrame;
+            var collectorRegistered = true;
+            try
+            {
+                await SynchronizeAsync(
+                    controlObservation: true,
+                    assertCollectorRegistered: () => Assert.True(collectorRegistered),
+                    observedFrames: frames);
+            }
+            finally
+            {
+                first.Client.FrameReceived -= OnFrame;
+                collectorRegistered = false;
+            }
+            Assert.NotEmpty(frames);
+            Assert.Equal(Enumerable.Range(0, frames.Count).Select(offset => frames.First().Sequence + offset),
+                frames.Select(frame => frame.Sequence));
+            Assert.Contains(frames, frame => frame.Type == "queue-changed");
+            AssertHistories();
+        }
+
+        owner.UpdateRunningItem(running, []);
+        owner.CompleteRunningItem(running);
+        await SynchronizeAsync();
+        AssertHistories();
+        Assert.Equal(4, owner.History.Count);
+        Assert.Empty(first.Chat.RunningItems);
+        Assert.Empty(joining.Chat.RunningItems);
+        Assert.Empty(appendEvents);
+
+        // A later occurrence of exactly the same reference is not owned by the earlier snapshot.
+        var next = owner.CreateRunningItem(promoted, equal);
+        owner.History.AddRange([equal, promoted, promoted]);
+        owner.UpdateRunningItem(next, []);
+        owner.CompleteRunningItem(next);
+        await SynchronizeAsync();
+        AssertHistories();
+        Assert.Equal(7, owner.History.Count);
+        Assert.Same(equal, owner.History[4]);
+        Assert.Same(promoted, owner.History[5]);
+        Assert.Same(promoted, owner.History[6]);
+        Assert.Equal(3, appendEvents.Count);
+        Assert.All(appendEvents, frame => Assert.Equal("promoted-run",
+            Assert.IsType<HistoryAppendedEvent>(
+                AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(frame))
+                .Item.Deserialize<AgentChatHistoryItem>(AIJsonUtilities.DefaultOptions)!.AssistantRunId));
+
+        // A replacement generation reuses positions without inheriting their publication ownership.
+        owner.History.ReplaceAll([other]);
+        var final = owner.CreateRunningItem(promoted, equal);
+        owner.History.AddRange([promoted, equal, promoted]);
+        owner.UpdateRunningItem(final, []);
+        owner.CompleteRunningItem(final);
+        await SynchronizeAsync();
+        AssertHistories();
+        Assert.Equal(4, owner.History.Count);
+        Assert.Equal(6, appendEvents.Count);
+        Assert.Same(promoted, owner.History[1]);
+        Assert.Same(equal, owner.History[2]);
+        Assert.Same(promoted, owner.History[3]);
+
+        await joining.Chat.DisposeAsync();
+        retired.Items.Add(other);
+        owner.History.Add(other);
+        await SynchronizeAsync(includeJoining: false);
+        Assert.Equal(SerializeHistory(owner), SerializeHistory(first.Chat));
+        Assert.Equal(4, joining.Chat.History.Count);
+        Assert.Empty(first.Chat.RunningItems);
+        Assert.False(first.Chat.IsBusy);
+        Assert.True(first.Chat.IsConnected);
+        TestContext.Current.TestOutputHelper!.WriteLine(
+            $"REACHED snapshot-promotion/full-oracles source={snapshotSource} reconnect={reconnectBeforeRelease} gap={forceReplayGap} hold={holdPublicDispatch}");
+
+        void AssertHistories()
+        {
+            Assert.Equal(SerializeHistory(owner), SerializeHistory(first.Chat));
+            Assert.Equal(SerializeHistory(owner), SerializeHistory(joining.Chat));
+            Assert.Equal(owner.History.Count, first.Chat.History.Count);
+            Assert.Equal(owner.History.Count, joining.Chat.History.Count);
+        }
+
+        static string SerializeHistory(IAgentChat chat) =>
+            JsonSerializer.Serialize(chat.History.ToArray(), AIJsonUtilities.DefaultOptions);
+
+        async Task SynchronizeAsync(
+            bool includeJoining = true,
+            bool controlObservation = false,
+            Action? assertCollectorRegistered = null,
+            ConcurrentQueue<AgentSessionServerFrame>? observedFrames = null)
+        {
+            var queues = ((IAgentChat)owner).InputQueues;
+            var currentRevision = queues.Snapshot.Revision;
+            var revision = currentRevision + 1;
+            var request = CreateQueue($"barrier-{revision}", currentRevision);
+            var epoch = first.Client.LastAppliedCursor!.Value.Epoch;
+            var received = new TaskCompletionSource<AgentSessionServerFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var dispatchHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseDispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var projectionReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var applyProjection = first.Client.ApplyProjectionAsync;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            var firstApplied = WaitForQueueRevisionAsync(first.Chat, revision);
+            var joiningApplied = includeJoining ? WaitForQueueRevisionAsync(joining.Chat, revision) : Task.CompletedTask;
+            first.Client.FrameReceived += OnBarrierFrame;
+            if (controlObservation && holdPublicDispatch == true)
+                first.Client.ApplyProjectionAsync = HoldDispatchAsync;
+            try
+            {
+                var result = queues.CreateQueue(request);
+                Assert.Equal(AgentInputQueueCommandStatus.Applied, result.Status);
+                Assert.Equal(revision, result.Revision);
+                if (controlObservation)
+                {
+                    if (holdPublicDispatch == true)
+                    {
+                        var synchronized = Task.WhenAll(firstApplied, joiningApplied, received.Task);
+                        await Task.WhenAll(firstApplied, joiningApplied, dispatchHeld.Task).WaitAsync(timeout.Token);
+                        Assert.Equal(revision, first.Chat.InputQueues.Snapshot.Revision);
+                        Assert.Equal(revision, joining.Chat.InputQueues.Snapshot.Revision);
+                        Assert.False(received.Task.IsCompleted);
+                        Assert.False(synchronized.IsCompleted);
+                        assertCollectorRegistered!();
+                        Assert.DoesNotContain(observedFrames!, IsBarrierFrame);
+                        TestContext.Current.TestOutputHelper!.WriteLine(
+                            $"REACHED projection-before-public revision={revision} queue={result.QueueId} epoch={epoch} collector=registered receipt=pending");
+                        releaseDispatch.TrySetResult();
+                    }
+                    else
+                    {
+                        await received.Task.WaitAsync(timeout.Token);
+                        Assert.True(received.Task.IsCompletedSuccessfully);
+                        assertCollectorRegistered!();
+                        Assert.Single(observedFrames!, IsBarrierFrame);
+                        TestContext.Current.TestOutputHelper!.WriteLine(
+                            $"REACHED public-before-wait revision={revision} queue={result.QueueId} epoch={epoch} collector=registered receipt=completed");
+                    }
+                }
+                await Task.WhenAll(firstApplied, joiningApplied, received.Task).WaitAsync(timeout.Token);
+                Assert.Contains(
+                    Assert.IsType<QueueChangedEvent>(
+                        AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(await received.Task)).Queues,
+                    queue => queue.QueueId == result.QueueId && queue.Name == request.Configuration.Name);
+                if (controlObservation)
+                {
+                    Assert.Single(observedFrames!, IsBarrierFrame);
+                    TestContext.Current.TestOutputHelper!.WriteLine(
+                        $"REACHED matching-public-receipt revision={revision} queue={result.QueueId} sequence={(await received.Task).Sequence}");
+                }
+            }
+            finally
+            {
+                releaseDispatch.TrySetResult();
+                if (controlObservation && holdPublicDispatch == true)
+                    first.Client.ApplyProjectionAsync = applyProjection;
+                first.Client.FrameReceived -= OnBarrierFrame;
+                if (dispatchHeld.Task.IsCompletedSuccessfully)
+                    await projectionReleased.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                await Task.WhenAll(firstApplied, joiningApplied);
+            }
+
+            bool IsBarrierFrame(AgentSessionServerFrame frame) =>
+                frame.RuntimeEpoch == epoch
+                && frame.Type == "queue-changed"
+                && AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.Deserialize(frame) is QueueChangedEvent changed
+                && changed.Revision == revision
+                && changed.Queues.Any(queue => queue.Name == request.Configuration.Name
+                    && queue.Immediacy == request.Configuration.Immediacy
+                    && queue.Priority == request.Configuration.Priority);
+
+            void OnBarrierFrame(object? sender, AgentSessionServerFrame frame)
+            {
+                if (ReferenceEquals(sender, first.Client) && IsBarrierFrame(frame))
+                    received.TrySetResult(frame);
+            }
+
+            async ValueTask HoldDispatchAsync(AgentSessionServerFrame frame)
+            {
+                if (applyProjection is not null)
+                    await applyProjection(frame);
+                if (!IsBarrierFrame(frame))
+                    return;
+                dispatchHeld.TrySetResult();
+                try { await releaseDispatch.Task.WaitAsync(timeout.Token); }
+                finally { projectionReleased.TrySetResult(); }
+            }
+        }
+    }
+
+    private static async Task WaitForViewerCountAsync(RemoteAgentSessionLease runtime, int expected)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnCountChanged(int count)
+        {
+            if (count == expected) changed.TrySetResult();
+        }
+        runtime.ViewerCountChanged += OnCountChanged;
+        try
+        {
+            if (runtime.ViewerCount == expected) changed.TrySetResult();
+            await changed.Task.WaitAsync(timeout.Token);
+        }
+        finally { runtime.ViewerCountChanged -= OnCountChanged; }
+    }
+
+    [Fact]
+    public async Task OwnerRunningRow_RemoteAndLocalViewers_TracksAuthoritativeCountWithoutOwnerLease()
+    {
+        await using var fixture = await ScenarioFixture.CreateAsync(Session("viewer-count", background: true));
+        await using var first = await fixture.OpenProxyAsync("viewer-count", AgentSessionOpenIntent.Start);
+        var runtime = await fixture.RuntimeAsync("viewer-count", 0);
+        var row = Assert.Single(fixture.RunningChats.RunningSessions);
+        Assert.Equal(1, row.ViewerCount);
+        Assert.Same(runtime.Chat, fixture.RetainedChat("viewer-count"));
+        await using var second = await fixture.OpenProxyAsync("viewer-count", AgentSessionOpenIntent.Attach);
+        await using var local = await fixture.AcquireOwnerViewerAsync("viewer-count");
+        Assert.Equal(3, row.ViewerCount);
+        await local.DisposeAsync();
+        Assert.Equal(2, row.ViewerCount);
+        var oneRemaining = WaitForCountAsync(1);
+        await runtime.ReleaseAsync(second.OpenRequest.AttachmentToken, 1);
+        Assert.Equal(1, row.ViewerCount);
+        await second.DisposeAsync();
+        await oneRemaining;
+        await first.Chat.SetContinueInBackgroundAsync(false, TestContext.Current.CancellationToken);
+        Assert.False(row.ContinueInBackground);
+        Assert.Null(fixture.RetainedChat("viewer-count"));
+        await first.Chat.SetContinueInBackgroundAsync(true, TestContext.Current.CancellationToken);
+        Assert.True(row.ContinueInBackground);
+        Assert.Same(runtime.Chat, fixture.RetainedChat("viewer-count"));
+        var noViewers = WaitForCountAsync(0);
+        await first.Transport.DropConnectionsAsync();
+        await noViewers;
+        Assert.False(runtime.IsFenced);
+        Assert.Same(runtime.Chat, fixture.RetainedChat("viewer-count"));
+        await using var reconnected = await fixture.OpenProxyAsync(
+            "viewer-count", AgentSessionOpenIntent.Attach,
+            attachmentToken: first.OpenRequest.AttachmentToken,
+            cursor: new ReplayCursor { Epoch = runtime.Epoch, Sequence = runtime.Replay.HighWaterMark });
+        Assert.Equal(1, row.ViewerCount);
+        await runtime.ReleaseAsync(reconnected.OpenRequest.AttachmentToken, 2);
+        Assert.Equal(0, row.ViewerCount);
+
+        async Task WaitForCountAsync(int expected)
+        {
+            var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs arguments)
+            {
+                if (row.ViewerCount == expected)
+                    changed.TrySetResult();
+            }
+            row.PropertyChanged += OnChanged;
+            try
+            {
+                if (row.ViewerCount == expected)
+                    changed.TrySetResult();
+                await changed.Task.WaitAsync(TestContext.Current.CancellationToken);
+            }
+            finally { row.PropertyChanged -= OnChanged; }
+        }
+    }
+
     [Fact]
     public async Task TransportFrames_SnapshotAndConcurrentDeltas_ArriveInSequence()
     {
@@ -117,6 +1327,152 @@ public sealed class RemoteAgentSessionScenarioTests
     }
 
     [Fact]
+    public async Task PausableTaskScheduler_AfterLastTaskRuns_WaitsForNextAdmission()
+    {
+        var scheduler = new PausableTaskScheduler();
+        var releaseAdmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admissionHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receipts = new List<int>();
+        scheduler.Pause();
+        var first = Task.Factory.StartNew(
+            () => receipts.Add(1), CancellationToken.None, TaskCreationOptions.None, scheduler);
+        Task second = Task.CompletedTask;
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task availability = Task.CompletedTask;
+        try
+        {
+            await scheduler.WaitForQueuedTaskAsync(waiting.Token);
+            scheduler.RunNext();
+            await first;
+            Assert.Equal([1], receipts);
+
+            second = AdmitSecondAsync();
+            await admissionHeld.Task.WaitAsync(waiting.Token);
+            availability = scheduler.WaitForQueuedTaskAsync(waiting.Token);
+            Assert.False(availability.IsCompleted);
+            Assert.False(second.IsCompleted);
+
+            releaseAdmission.SetResult();
+            await admitted.Task.WaitAsync(waiting.Token);
+            await availability;
+            Assert.Equal([1], receipts);
+            scheduler.RunNext();
+            await second;
+            Assert.Equal([1, 2], receipts);
+        }
+        finally
+        {
+            releaseAdmission.TrySetResult();
+            waiting.Cancel();
+            scheduler.Resume();
+            await Task.WhenAll(first, second);
+            if (availability.IsCanceled)
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => availability);
+        }
+
+        async Task AdmitSecondAsync()
+        {
+            admissionHeld.SetResult();
+            await releaseAdmission.Task;
+            var execution = Task.Factory.StartNew(
+                () => receipts.Add(2), CancellationToken.None, TaskCreationOptions.None, scheduler);
+            admitted.SetResult();
+            await execution;
+        }
+    }
+
+    [Fact]
+    public async Task PausableTaskScheduler_RepeatedEmptyTransitions_ExecutesEachAdmittedTaskOnce()
+    {
+        var scheduler = new PausableTaskScheduler();
+        var receipts = new List<int>();
+        var executions = new List<Task>();
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task availability = Task.CompletedTask;
+        scheduler.Pause();
+        try
+        {
+            for (var cycle = 1; cycle <= 3; cycle++)
+            {
+                availability = scheduler.WaitForQueuedTaskAsync(waiting.Token);
+                Assert.False(availability.IsCompleted);
+                var identity = cycle;
+                var execution = Task.Factory.StartNew(
+                    () => receipts.Add(identity), CancellationToken.None, TaskCreationOptions.None, scheduler);
+                executions.Add(execution);
+                await availability;
+                Assert.Equal(Enumerable.Range(1, cycle - 1), receipts);
+                scheduler.RunNext();
+                await execution;
+                Assert.Equal(Enumerable.Range(1, cycle), receipts);
+            }
+
+            executions.Add(Task.Factory.StartNew(
+                () => receipts.Add(4), CancellationToken.None, TaskCreationOptions.None, scheduler));
+            executions.Add(Task.Factory.StartNew(
+                () => receipts.Add(5), CancellationToken.None, TaskCreationOptions.None, scheduler));
+            scheduler.RunNext();
+            await scheduler.WaitForQueuedTaskAsync(waiting.Token);
+            scheduler.RunNext();
+            await Task.WhenAll(executions);
+            Assert.Equal([1, 2, 3, 4, 5], receipts);
+            availability = scheduler.WaitForQueuedTaskAsync(waiting.Token);
+            Assert.False(availability.IsCompleted);
+        }
+        finally
+        {
+            waiting.Cancel();
+            scheduler.Resume();
+            await Task.WhenAll(executions);
+            if (availability.IsCanceled)
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => availability);
+        }
+    }
+
+    [Fact]
+    public async Task PausableTaskScheduler_EmptyQueueWaitCancellation_DoesNotConsumeFutureTask()
+    {
+        var scheduler = new PausableTaskScheduler();
+        var receipts = new List<int>();
+        using var cancelled = new CancellationTokenSource();
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task execution = Task.CompletedTask;
+        Task availability = Task.CompletedTask;
+        scheduler.Pause();
+        var cancelledWait = scheduler.WaitForQueuedTaskAsync(cancelled.Token);
+        try
+        {
+            Assert.False(cancelledWait.IsCompleted);
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledWait);
+            availability = scheduler.WaitForQueuedTaskAsync(waiting.Token);
+            Assert.False(availability.IsCompleted);
+            execution = Task.Factory.StartNew(
+                () => receipts.Add(1), CancellationToken.None, TaskCreationOptions.None, scheduler);
+            await availability;
+            Assert.Empty(receipts);
+            Assert.False(execution.IsCompleted);
+            scheduler.RunNext();
+            await execution;
+            Assert.Equal([1], receipts);
+            Assert.True(cancelledWait.IsCanceled);
+            availability = scheduler.WaitForQueuedTaskAsync(waiting.Token);
+            Assert.False(availability.IsCompleted);
+        }
+        finally
+        {
+            cancelled.Cancel();
+            waiting.Cancel();
+            scheduler.Resume();
+            await execution;
+            if (availability.IsCanceled)
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => availability);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledWait);
+        }
+    }
+
+    [Fact]
     public async Task Reconnect_RepeatedReplayGaps_CompleteAfterSameProxyProjectionConverges()
     {
         await using var fixture = await ScenarioFixture.CreateAsync(
@@ -149,9 +1505,10 @@ public sealed class RemoteAgentSessionScenarioTests
             }
 
             scheduler.Pause();
+            Task reconnecting = Task.CompletedTask;
             try
             {
-                var reconnecting = proxy.Chat.ReconnectNowAsync(TestContext.Current.CancellationToken);
+                reconnecting = proxy.Chat.ReconnectNowAsync(TestContext.Current.CancellationToken);
                 await scheduler.WaitForQueuedTaskAsync(TestContext.Current.CancellationToken);
 
                 Assert.False(reconnecting.IsCompleted, reconnecting.Exception?.ToString());
@@ -170,6 +1527,7 @@ public sealed class RemoteAgentSessionScenarioTests
             finally
             {
                 scheduler.Resume();
+                await reconnecting;
             }
 
             Assert.Equal(runtime.Replay.HighWaterMark, proxy.Client.LastAppliedCursor!.Value.Sequence);
@@ -282,7 +1640,9 @@ public sealed class RemoteAgentSessionScenarioTests
         await using var second = await fixture.OpenProxyAsync("detach-one", AgentSessionOpenIntent.Attach);
         var runtime = await fixture.RuntimeAsync("detach-one", 0);
 
+        var detached = WaitForViewerCountAsync(runtime, 1);
         await first.Chat.DetachAsync(TestContext.Current.CancellationToken);
+        await detached;
         var changed = WaitForQueueRevisionAsync(second.Chat, 1);
         var result = await second.Chat.InputQueues.CreateQueueAsync(
             CreateQueue("survivor", second.Chat.InputQueues.Snapshot.Revision),
@@ -320,7 +1680,9 @@ public sealed class RemoteAgentSessionScenarioTests
         await using var proxy = await fixture.OpenProxyAsync("background", AgentSessionOpenIntent.Start);
         var runtime = await fixture.RuntimeAsync("background", 0);
 
+        var detached = WaitForViewerCountAsync(runtime, 0);
         await proxy.Chat.DetachAsync(TestContext.Current.CancellationToken);
+        await detached;
 
         Assert.Equal(0, runtime.ViewerCount);
         Assert.False(runtime.IsFenced);
@@ -328,12 +1690,15 @@ public sealed class RemoteAgentSessionScenarioTests
             .GetProperty("continue-in-background").GetBoolean());
     }
 
-    [Fact]
-    public async Task Cancellation_SendWaitCancelled_CommandDeduplicatesOnRetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancellation_SendWaitCancelled_CommandDeduplicatesOnRetry(bool conflict)
     {
         await using var fixture = await ScenarioFixture.CreateAsync(Session("cancel", background: true));
         await using var proxy = await fixture.OpenProxyAsync("cancel", AgentSessionOpenIntent.Start);
-        var request = CreateQueue("only-once", 0);
+        var initialRevision = proxy.Chat.InputQueues.Snapshot.Revision;
+        var request = CreateQueue("only-once", initialRevision + (conflict ? 1 : 0));
         var writeGate = fixture.Listener.LastChannel.ArmNextAsyncWrite();
         using var cancellation = new CancellationTokenSource();
         var first = proxy.Chat.InputQueues.CreateQueueAsync(request, cancellation.Token);
@@ -343,13 +1708,23 @@ public sealed class RemoteAgentSessionScenarioTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
         writeGate.Release();
         await writeGate.Completed;
-        var retry = await proxy.Chat.InputQueues.CreateQueueAsync(
+        var retry = proxy.Chat.InputQueues.CreateQueueAsync(
             request, TestContext.Current.CancellationToken);
         var runtime = await fixture.RuntimeAsync("cancel", 0);
 
-        Assert.Equal(AgentInputQueueCommandStatus.Applied, retry.Status);
-        Assert.Equal(1, runtime.Chat.InputQueues.Snapshot.Revision);
-        Assert.Single(runtime.Chat.InputQueues.Snapshot.Queues, queue => queue.Name == "only-once");
+        if (conflict)
+        {
+            var error = await Assert.ThrowsAsync<RemoteAgentSessionException>(() => retry);
+            Assert.Equal("conflict", error.Code);
+            Assert.Equal(initialRevision, runtime.Chat.InputQueues.Snapshot.Revision);
+            Assert.DoesNotContain(runtime.Chat.InputQueues.Snapshot.Queues, queue => queue.Name == "only-once");
+        }
+        else
+        {
+            Assert.Equal(AgentInputQueueCommandStatus.Applied, (await retry).Status);
+            Assert.Equal(initialRevision + 1, runtime.Chat.InputQueues.Snapshot.Revision);
+            Assert.Single(runtime.Chat.InputQueues.Snapshot.Queues, queue => queue.Name == "only-once");
+        }
         Assert.Equal(2, fixture.Listener.LastChannel.ReceivedMessages.Count(
             value => value.GetRawText().Contains(request.CommandId.ToString(), StringComparison.OrdinalIgnoreCase)));
     }
@@ -449,6 +1824,62 @@ public sealed class RemoteAgentSessionScenarioTests
         Assert.Equal(before.Epoch, proxy.Client.LastAppliedCursor!.Value.Epoch);
         Assert.True(proxy.Client.LastAppliedCursor.Value.Sequence >= before.Sequence + 2);
         AssertQueueStateEqual(ownerQueues.Snapshot, proxy.Chat.InputQueues.Snapshot);
+    }
+
+    [Fact]
+    public async Task Queues_PublicationAdmittedAfterReconnectCut_ReachesReplacementContiguously()
+    {
+        await using var fixture = await ScenarioFixture.CreateAsync(Session("queue-late-admission", background: true));
+        await using var proxy = await fixture.OpenProxyAsync("queue-late-admission", AgentSessionOpenIntent.Start);
+        var disconnected = WaitForDisconnectAsync(proxy.Client);
+        await proxy.Transport.DropConnectionsAsync();
+        await disconnected;
+        var runtime = await fixture.RuntimeAsync("queue-late-admission", 0);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        runtime.BeforeQueuePublicationAdmissionAsync = async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+        };
+        try
+        {
+            var owner = await fixture.OwnerChatAsync("queue-late-admission", 0);
+            var queues = ((IAgentChat)owner).InputQueues;
+            queues.CreateQueue(CreateQueue("after-replay-cut", queues.Snapshot.Revision));
+            await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+            await runtime.PublishAsync(new BusyChangedEvent { IsBusy = false }, ct: TestContext.Current.CancellationToken);
+            await proxy.Chat.ReconnectNowAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(0, proxy.Chat.InputQueues.Snapshot.Revision);
+            var admitted = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var lost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnFrame(object? sender, AgentSessionServerFrame frame)
+            {
+                if (frame.Type == "busy-changed")
+                    admitted.TrySetResult((Task)typeof(RemoteAgentChat).GetField("frameApplication",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(proxy.Chat)!);
+            }
+            void OnLoss(object? sender, EventArgs args) => lost.TrySetResult();
+            proxy.Client.FrameReceived += OnFrame;
+            proxy.Client.UnexpectedlyDisconnected += OnLoss;
+            try
+            {
+                release.TrySetResult();
+                await runtime.DrainPublicationsAsync();
+                await runtime.PublishAsync(new BusyChangedEvent { IsBusy = false }, ct: TestContext.Current.CancellationToken);
+                Assert.Same(admitted.Task, await Task.WhenAny(admitted.Task, lost.Task)
+                    .WaitAsync(TestContext.Current.CancellationToken));
+                await await admitted.Task;
+                AssertQueueStateEqual(queues.Snapshot, proxy.Chat.InputQueues.Snapshot);
+                Assert.False(lost.Task.IsCompleted);
+            }
+            finally
+            {
+                proxy.Client.FrameReceived -= OnFrame;
+                proxy.Client.UnexpectedlyDisconnected -= OnLoss;
+            }
+        }
+        finally { release.TrySetResult(); }
     }
 
     [Fact]
@@ -975,7 +2406,10 @@ public sealed class RemoteAgentSessionScenarioTests
         Assert.Equal(1, (await fixture.RuntimeAsync(canonical, 0)).ViewerCount);
         Assert.Equal(ScenarioFixture.DefaultOwner, Assert.Single(fixture.ProfileConnections));
 
+        var childRuntime = await fixture.RuntimeAsync(canonical, 0);
+        var childViewerReleased = WaitForViewerCountAsync(childRuntime, 0);
         await view.DisposeViewResourcesAsync();
+        await childViewerReleased;
         Assert.Equal(0, (await fixture.RuntimeAsync(canonical, 0)).ViewerCount);
         Assert.False((await fixture.RuntimeAsync(canonical, 0)).IsFenced);
         Assert.True(parent.Chat.IsConnected);
@@ -1060,13 +2494,24 @@ public sealed class RemoteAgentSessionScenarioTests
         await Task.WhenAll(firstDismissed, secondDismissed);
     }
 
-    [Fact]
-    public async Task Takeover_ActiveOldRuntime_FencesOldProxyBeforeNewRuntimeMutates()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Takeover_ActiveOldRuntime_FencesOldProxyBeforeNewRuntimeMutates(bool background)
     {
         var newOwner = "22222222-2222-2222-2222-222222222222";
-        await using var fixture = await ScenarioFixture.CreateAsync(Session("takeover", background: true));
+        await using var fixture = await ScenarioFixture.CreateAsync(Session("takeover", background: background));
         await using var oldProxy = await fixture.OpenProxyAsync("takeover", AgentSessionOpenIntent.Start);
         var oldRuntime = await fixture.RuntimeAsync("takeover", 0);
+        var resources = await AddOwnedRuntimeTreeAsync(oldRuntime);
+        var oldViewer = await fixture.AcquireOwnerViewerAsync("takeover");
+        var stream = fixture.Model.EnqueueStreamingResponse();
+        stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "old owner working"));
+        var oldChat = Assert.IsType<AgentChat>(oldRuntime.Chat);
+        var oldRunning = WaitForRunningItemsAsync(oldChat, 1);
+        oldChat.EnqueueUserMessage("active takeover");
+        await stream.WaitForClaimedAsync(TestContext.Current.CancellationToken);
+        await oldRunning;
         var oldTerminal = WaitForTerminalAsync(oldProxy.Chat);
         var oldChannelEof = oldProxy.Transport.LastChannelCompletion;
         await using var takeoverTransport = fixture.CreateTransport();
@@ -1091,6 +2536,24 @@ public sealed class RemoteAgentSessionScenarioTests
             TestContext.Current.CancellationToken));
         await using var newProxy = await fixture.OpenProxyAsync(
             "takeover", AgentSessionOpenIntent.Attach, newOwner, 1);
+        var replacement = await fixture.RuntimeAsync("takeover", 1);
+        Assert.NotSame(oldRuntime.Chat, replacement.Chat);
+        var context = ChatContext(replacement.Chat);
+        Assert.NotSame(ChatContext(oldRuntime.Chat), context);
+        Assert.Equal(newOwner, context.OwningProfileEntityId);
+        Assert.Equal(1, context.OwnershipGeneration);
+        Assert.Equal(replacement.Epoch, context.RuntimeEpoch);
+        Assert.NotEqual(oldRuntime.Epoch, context.RuntimeEpoch);
+        await oldViewer.DisposeAsync();
+        Assert.False(await fixture.RunningChats.TerminateExactAsync(
+            oldViewer.SessionId, oldRuntime.Chat, TestContext.Current.CancellationToken));
+        var row = Assert.Single(fixture.RunningChats.RunningSessions);
+        Assert.Equal(1, row.ViewerCount);
+        Assert.Equal(background, row.ContinueInBackground);
+        Assert.Equal(background ? replacement.Chat : null, fixture.RetainedChat("takeover"));
+        Assert.Equal(1, resources.RootProcess.DisposeCount);
+        Assert.Equal(1, resources.ChildProcess.DisposeCount);
+        Assert.Equal(1, stream.DisposalCount);
         var result = await newProxy.Chat.InputQueues.CreateQueueAsync(
             CreateQueue("new-owner", newProxy.Chat.InputQueues.Snapshot.Revision),
             TestContext.Current.CancellationToken);
@@ -1099,8 +2562,161 @@ public sealed class RemoteAgentSessionScenarioTests
         Assert.Equal(AgentInputQueueCommandStatus.Applied, result.Status);
         Assert.Equal(1, persisted.GetProperty("ownership-generation").GetInt64());
         Assert.Equal(newOwner, persisted.GetProperty("owning-profile-entity-id").GetString());
+        Assert.Equal(background, persisted.GetProperty("continue-in-background").GetBoolean());
         Assert.NotEqual(oldRuntime.Epoch, newProxy.Client.LastAppliedCursor!.Value.Epoch);
         Assert.Equal(1, (await fixture.RuntimeAsync("takeover", 1)).SessionContext!.OwnershipGeneration);
+    }
+
+    [Fact]
+    public async Task OwnerTermination_AwaitsProviderCleanupAfterChatDisposal()
+    {
+        await using var fixture = await ScenarioFixture.CreateAsync(Session("provider-cleanup", background: true));
+        await using var proxy = await fixture.OpenProxyAsync("provider-cleanup", AgentSessionOpenIntent.Start);
+        var chat = await fixture.OwnerChatAsync("provider-cleanup", 0);
+        var stream = fixture.Model.EnqueueStreamingResponse(isDisposalReady: false);
+        chat.EnqueueUserMessage("active provider cleanup");
+        await stream.WaitForClaimedAsync(TestContext.Current.CancellationToken);
+        var disposal = chat.TerminateAsync(TestContext.Current.CancellationToken);
+        Task<bool>? termination = null;
+        Task? providerCleanup = null;
+        try
+        {
+            await stream.WaitForDisposalStartedAsync(TestContext.Current.CancellationToken);
+            await disposal;
+            var sessionId = new AgentSessionId("provider-cleanup");
+            var factory = new Mock<Phantom.Workspaces.Llm.IRunningAgentChatFactory>();
+            factory.SetupGet(value => value.RunningSessions).Returns(new ObservableCollection<RunningAgentChat>());
+            factory.Setup(value => value.GetOrCreateAsync(
+                    sessionId, It.IsAny<AgentDefinition?>(), It.IsAny<AgentServices?>(),
+                    It.IsAny<string?>(), It.IsAny<string?>(), true, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new RunningAgentChatLease(sessionId, chat, () => ValueTask.CompletedTask));
+            factory.Setup(value => value.TerminateExactAsync(sessionId, chat, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(true);
+            var table = new RunningAgentChatTable(factory.Object);
+            await using var lease = await table.AcquireAsync(new AcquireAgentChatRequest
+            {
+                AgentSessionId = sessionId,
+                OwnerRuntimeAcquisition = true,
+                EntityName = "provider-cleanup",
+            }, TestContext.Current.CancellationToken);
+            providerCleanup = chat.WaitForProviderCleanupAsync(TestContext.Current.CancellationToken);
+            termination = table.TerminateOwnerRuntimeExactAsync(
+                sessionId, chat, TestContext.Current.CancellationToken, fixture.Time);
+            Assert.False(providerCleanup.IsCompleted);
+            Assert.False(termination.IsCompleted);
+            Assert.Equal(0, stream.DisposalCount);
+        }
+        finally
+        {
+            stream.ReleaseDisposal();
+            await disposal;
+            if (providerCleanup is not null)
+                await providerCleanup;
+            if (termination is not null)
+                Assert.True(await termination);
+        }
+        Assert.Equal(1, stream.DisposalCount);
+        Assert.True(chat.IsTerminal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Takeover_CleanupBlocked_FencesOldEpochAndAwaitsExactCleanup(bool background)
+    {
+        const string newOwner = "22222222-2222-2222-2222-222222222222";
+        await using var fixture = await ScenarioFixture.CreateAsync(Session("blocked-takeover", background: background));
+        await using var oldProxy = await fixture.OpenProxyAsync("blocked-takeover", AgentSessionOpenIntent.Start);
+        var oldRuntime = await fixture.RuntimeAsync("blocked-takeover", 0);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resource = new GatedOwnedProcess(started, release.Task);
+        Assert.IsType<AgentChat>(oldRuntime.Chat).RegisterOwnedResource(resource);
+        await using var transport = fixture.CreateTransport();
+        var takeover = RemoteAgentSessionClient.TakeOverAsync(
+            transport,
+            fixture.OpenRequest("blocked-takeover", AgentSessionOpenIntent.Status,
+                ScenarioFixture.DefaultOwner, 0, Guid.NewGuid().ToString("N")),
+            newOwner, TestContext.Current.CancellationToken);
+        await started.Task.WaitAsync(TestContext.Current.CancellationToken);
+        using var canceled = new CancellationTokenSource();
+        var waiter = oldRuntime.TryTerminateAsync(canceled.Token).AsTask();
+        canceled.Cancel();
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter);
+            Assert.False(takeover.IsCompleted);
+            Assert.True(oldRuntime.IsFenced);
+            Assert.False(oldRuntime.HasTerminated);
+            Assert.False(oldProxy.Chat.IsTerminal);
+            Assert.Null(await fixture.TryRuntimeAsync("blocked-takeover", 1));
+            Assert.Equal(0, (await fixture.ReadSessionAsync("blocked-takeover"))
+                .GetProperty("ownership-generation").GetInt64());
+            await Assert.ThrowsAnyAsync<Exception>(() => oldProxy.Chat.InputQueues.CreateQueueAsync(
+                CreateQueue("fenced-during-cleanup", oldProxy.Chat.InputQueues.Snapshot.Revision),
+                TestContext.Current.CancellationToken));
+        }
+        finally { release.TrySetResult(); }
+        await takeover;
+        var replacement = await fixture.RuntimeAsync("blocked-takeover", 1);
+        Assert.NotSame(oldRuntime.Chat, replacement.Chat);
+        Assert.Equal(newOwner, ChatContext(replacement.Chat).OwningProfileEntityId);
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.Equal(background ? replacement.Chat : null, fixture.RetainedChat("blocked-takeover"));
+    }
+
+    [Fact]
+    public async Task Takeover_CleanupFails_DoesNotPublishSuccessfulTerminalOrStartReplacement()
+    {
+        var fixture = await ScenarioFixture.CreateAsync(Session("failed-takeover", background: true));
+        var cleanupFailure = new InvalidOperationException("owned cleanup failed");
+        try
+        {
+            await using var proxy = await fixture.OpenProxyAsync("failed-takeover", AgentSessionOpenIntent.Start);
+            var runtime = await fixture.RuntimeAsync("failed-takeover", 0);
+            var resource = new GatedOwnedProcess(
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                Task.FromException(cleanupFailure));
+            Assert.IsType<AgentChat>(runtime.Chat).RegisterOwnedResource(resource);
+            var terminated = 0;
+            runtime.Terminated += (_, _) => Interlocked.Increment(ref terminated);
+            await using var transport = fixture.CreateTransport();
+            await Assert.ThrowsAnyAsync<Exception>(() => RemoteAgentSessionClient.TakeOverAsync(
+                transport,
+                fixture.OpenRequest("failed-takeover", AgentSessionOpenIntent.Status,
+                    ScenarioFixture.DefaultOwner, 0, Guid.NewGuid().ToString("N")),
+                "22222222-2222-2222-2222-222222222222", TestContext.Current.CancellationToken));
+            Assert.True(runtime.IsFenced);
+            Assert.False(runtime.HasTerminated);
+            Assert.False(proxy.Chat.IsTerminal);
+            Assert.Equal(0, terminated);
+            Assert.Null(await fixture.TryRuntimeAsync("failed-takeover", 1));
+            var persisted = await fixture.ReadSessionAsync("failed-takeover");
+            Assert.Equal(0, persisted.GetProperty("ownership-generation").GetInt64());
+            Assert.Equal(runtime.Epoch.Value, persisted.GetProperty("runtime-epoch").GetGuid());
+            await Assert.ThrowsAnyAsync<Exception>(() => fixture.AcquireOwnerViewerAsync("failed-takeover"));
+            Assert.Equal(1, resource.DisposeCount);
+        }
+        finally
+        {
+            try { await fixture.DisposeAsync(); }
+            catch (AggregateException error) when (error.Flatten().InnerExceptions is [var failure]
+                && ReferenceEquals(failure, cleanupFailure))
+            {
+                // The factory can re-report the already asserted owned-resource failure.
+            }
+        }
+    }
+
+    private static CurrentSessionContext ChatContext(IAgentChat chat)
+    {
+        var requestField = typeof(AgentChat).GetField(
+            "request", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(requestField);
+        var request = requestField.GetValue(Assert.IsType<AgentChat>(chat));
+        Assert.NotNull(request);
+        var services = Assert.IsType<AgentServices>(request.GetType().GetProperty("AgentServices")!.GetValue(request));
+        return Assert.IsType<CurrentSessionContext>(services.CurrentSessionContext);
     }
 
     [Fact]
@@ -1508,6 +3124,7 @@ public sealed class RemoteAgentSessionScenarioTests
         private int disposeCount;
 
         internal bool IsDisposed => Volatile.Read(ref this.disposeCount) != 0;
+        internal int DisposeCount => Volatile.Read(ref this.disposeCount);
         internal Task Disposed => this.disposed.Task;
 
         public ValueTask DisposeAsync()
@@ -1516,6 +3133,133 @@ public sealed class RemoteAgentSessionScenarioTests
                 this.disposed.TrySetResult();
             return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class GatedOwnedProcess(TaskCompletionSource started, Task completion) : IAsyncDisposable
+    {
+        private int disposeCount;
+        internal int DisposeCount => Volatile.Read(ref this.disposeCount);
+
+        public async ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref this.disposeCount);
+            started.TrySetResult();
+            await completion;
+        }
+    }
+
+    [Theory(Timeout = 30000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QueueCommand_ResponseBeforeDeferredNotification_PreservesProjectionAndConflictContract(bool conflict)
+    {
+        var scheduler = new PausableTaskScheduler();
+        await using var fixture = await ScenarioFixture.CreateWithSchedulerAsync(
+            scheduler, Session("deferred-queue", background: true));
+        await using var proxy = await fixture.OpenProxyAsync("deferred-queue", AgentSessionOpenIntent.Start);
+        var attached = NextQueueFrameAppliedAsync(proxy, "session-snapshot");
+        await using var observer = await fixture.OpenProxyAsync("deferred-queue", AgentSessionOpenIntent.Attach);
+        await attached;
+        var owner = await fixture.OwnerChatAsync("deferred-queue", 0);
+        await owner.HistoryPopulated;
+        var baseline = proxy.Chat.InputQueues.Snapshot.Revision;
+        var notifications = 0;
+        proxy.Chat.InputQueues.Changed += (_, _) => notifications++;
+        scheduler.Pause();
+        try
+        {
+            if (conflict)
+                ((IAgentChat)owner).InputQueues.CreateQueue(CreateQueue("owner", baseline, AgentInputQueueImmediacy.Held));
+            var command = proxy.Chat.InputQueues.CreateQueueAsync(
+                CreateQueue("remote", baseline, AgentInputQueueImmediacy.Held), TestContext.Current.CancellationToken);
+            if (conflict)
+                Assert.Equal("conflict", (await Assert.ThrowsAsync<RemoteAgentSessionException>(() => command)).Code);
+            else
+            {
+                var result = await command;
+                Assert.Equal(AgentInputQueueCommandStatus.Applied, result.Status);
+                Assert.Equal(baseline + 1, Assert.IsType<AgentInputQueuesSnapshot>(result.CurrentSnapshot).Revision);
+                Assert.Equal(result.Revision, proxy.Chat.InputQueues.Snapshot.Revision);
+                Assert.Equal(1, notifications);
+            }
+            await scheduler.WaitForQueuedTaskAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(baseline, observer.Chat.InputQueues.Snapshot.Revision);
+            TestContext.Current.TestOutputHelper!.WriteLine(
+                $"Deferred queue publication: baseline={baseline}, visible={proxy.Chat.InputQueues.Snapshot.Revision}, conflict={conflict}.");
+            var projected = NextQueueFrameAppliedAsync(proxy, "queue-changed");
+            var observed = NextQueueFrameAppliedAsync(observer, "queue-changed");
+            scheduler.Resume();
+            await projected;
+            await observed;
+            Assert.Equal(1, notifications);
+            AssertQueueStateEqual(((IAgentChat)owner).InputQueues.Snapshot, proxy.Chat.InputQueues.Snapshot);
+            AssertQueueStateEqual(((IAgentChat)owner).InputQueues.Snapshot, observer.Chat.InputQueues.Snapshot);
+            await proxy.DisposeAsync();
+        }
+        finally { scheduler.Resume(); }
+    }
+
+    [Fact(Timeout = 30000)]
+    public async Task QueueCommand_SelectedNotificationAdmissionPrecedesMainCompletion()
+    {
+        await using var fixture = await ScenarioFixture.CreateWithSchedulerAsync(
+            new PausableTaskScheduler(), Session("selected-queue-order", background: true));
+        await using var proxy = await fixture.OpenProxyAsync("selected-queue-order", AgentSessionOpenIntent.Start);
+        var runtime = await fixture.RuntimeAsync("selected-queue-order", 0);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deferred = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frames = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        runtime.BeforeQueuePublicationAdmissionAsync = async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+        };
+        runtime.MainCompletionQueueAdmissionDeferred = () => deferred.TrySetResult();
+        void OnFrame(object? sender, AgentSessionServerFrame frame)
+        {
+            frames.Enqueue(frame.Type);
+            if (frame.Type == "command-completed") completed.TrySetResult();
+        }
+        proxy.Client.FrameReceived += OnFrame;
+        Task<AgentInputQueueCommandResult>? command = null;
+        try
+        {
+            command = proxy.Chat.InputQueues.CreateQueueAsync(
+                CreateQueue("ordered", proxy.Chat.InputQueues.Snapshot.Revision, AgentInputQueueImmediacy.Held),
+                TestContext.Current.CancellationToken);
+            await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Same(deferred.Task, await Task.WhenAny(deferred.Task, completed.Task)
+                .WaitAsync(TestContext.Current.CancellationToken));
+            Assert.False(command.IsCompleted);
+            Assert.False(release.Task.IsCompleted);
+            release.TrySetResult();
+            Assert.Equal(AgentInputQueueCommandStatus.Applied, (await command).Status);
+            await completed.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(["queue-changed", "command-completed"], frames.ToArray());
+            Assert.Equal(1, proxy.Chat.InputQueues.Snapshot.Revision);
+        }
+        finally
+        {
+            release.TrySetResult();
+            proxy.Client.FrameReceived -= OnFrame;
+            if (command is not null) await command;
+        }
+    }
+
+    private static async Task NextQueueFrameAppliedAsync(ProxyHandle proxy, string frameType)
+    {
+        var received = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnFrame(object? sender, AgentSessionServerFrame frame)
+        {
+            if (frame.Type != frameType) return;
+            received.TrySetResult((Task)typeof(RemoteAgentChat).GetField("frameApplication",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(proxy.Chat)!);
+        }
+        proxy.Client.FrameReceived += OnFrame;
+        try { await await received.Task.WaitAsync(TestContext.Current.CancellationToken); }
+        finally { proxy.Client.FrameReceived -= OnFrame; }
     }
 
     private sealed class ScenarioFixture : IAsyncDisposable
@@ -1531,15 +3275,16 @@ public sealed class RemoteAgentSessionScenarioTests
         private readonly TransportPeerIdentityProvider peerIdentities = new();
         private readonly Dictionary<string, EntityId> sessionEntities = new(StringComparer.Ordinal);
         private readonly List<ReconnectableLocalTransport> transports = [];
+        private readonly FaultCapture1792 capture = new();
 
-        private ScenarioFixture()
+        private ScenarioFixture(TaskScheduler? ownerScheduler = null)
         {
             this.data = new InMemoryDataAccessLayer(timeProvider: this.Time);
             this.Persistence = new InMemoryAgentPersistenceStore(this.Time);
             this.chatFactory = new AgentChatFactory(
                 this.Persistence,
                 new AgentServices { ChatClientOverride = this.Model },
-                TaskScheduler.Default);
+                ownerScheduler ?? TaskScheduler.Default);
             this.runningChats = new RunningAgentChatTable(this.chatFactory);
             this.runtimes = new RemoteAgentSessionRuntimeRegistry(Time);
             var runtimeFactory = new DataAccessAgentSessionRuntimeHostFactory(
@@ -1552,10 +3297,14 @@ public sealed class RemoteAgentSessionScenarioTests
                 new AllowAllAuthorizer(this),
                 this.runtimes,
                 runtimeFactory);
+            host.FaultObservations = this.capture.Faults;
             this.productionListener = new AgentSessionTransportListener(
-                host, this.peerIdentities);
+                host, this.peerIdentities, this.capture);
+            this.productionListener.AttachFailed += failure =>
+                this.capture.Record("listener-AttachFailed", error: failure.Error,
+                    context: $"{failure.Stage}/{failure.Category}");
             this.Listener = new ObservableTransportListener(
-                this.productionListener, this.peerIdentities);
+                this.productionListener, this.peerIdentities, this.capture);
             this.transportRegistry.Register(this.Listener);
         }
 
@@ -1563,6 +3312,23 @@ public sealed class RemoteAgentSessionScenarioTests
             new(DateTimeOffset.Parse("2026-09-14T00:00:00Z"));
         internal DeterministicTestChatClient Model { get; } = new();
         internal InMemoryAgentPersistenceStore Persistence { get; }
+        internal RunningAgentChatTable RunningChats => this.runningChats;
+        internal IAgentChat? RetainedChat(string sessionId)
+        {
+            var field = typeof(RunningAgentChatTable).GetField(
+                "_continueInBackgroundLeases", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(field);
+            var leases = Assert.IsType<Dictionary<AgentSessionId, RunningAgentChatLease>>(field.GetValue(this.runningChats));
+            return leases.GetValueOrDefault(new AgentSessionId(sessionId))?.AgentChat;
+        }
+
+        internal async Task<RunningAgentChatLease> AcquireOwnerViewerAsync(string sessionId)
+            => await this.runningChats.AcquireAsync(new AcquireAgentChatRequest
+            {
+                AgentSessionId = new AgentSessionId(sessionId),
+                AgentSessionEntity = await this.ReadSessionAsync(sessionId),
+                EntityName = sessionId,
+            }, TestContext.Current.CancellationToken);
         internal ObservableTransportListener Listener { get; }
         internal string? DeniedSessionId { get; set; }
         internal bool EnforceStoredAuthorization { get; private set; }
@@ -1637,6 +3403,14 @@ public sealed class RemoteAgentSessionScenarioTests
             return fixture;
         }
 
+        internal static async Task<ScenarioFixture> CreateWithSchedulerAsync(TaskScheduler scheduler, params ScenarioSession[] sessions)
+        {
+            var fixture = new ScenarioFixture(scheduler);
+            foreach (var session in sessions)
+                await fixture.SeedAsync(session);
+            return fixture;
+        }
+
         private sealed class ScenarioProfileTransportFactory(ScenarioFixture fixture) : ITransportFactory
         {
             public Task<ITransport?> ConnectToAsync(JsonElement descriptor, CancellationToken ct = default)
@@ -1704,7 +3478,7 @@ public sealed class RemoteAgentSessionScenarioTests
                         AuthenticationScheme = "scenario-local",
                         StablePeerId = "gui-client",
                         UserEntityId = DefaultOwner,
-                    }));
+                    }), this.capture);
             this.transports.Add(transport);
             return transport;
         }
@@ -1722,6 +3496,8 @@ public sealed class RemoteAgentSessionScenarioTests
         {
             var transport = this.CreateTransport();
             var client = new RemoteAgentSessionClient(transport, Time);
+            client.FaultObservations = this.capture.Faults;
+            client.ApplicationReceiptObservations = this.capture.Applications;
             var request = this.OpenRequest(
                 sessionId,
                 intent,
@@ -1746,7 +3522,7 @@ public sealed class RemoteAgentSessionScenarioTests
             string attachmentToken,
             ReplayCursor? cursor = null) => new()
         {
-            ProtocolVersion = 1,
+            ProtocolVersion = Phantom.Workspaces.Llm.Remote.AgentSessionProtocol.Version,
             AgentSessionId = sessionId,
             ExpectedOwningProfileEntityId = owner,
             ExpectedOwnershipGeneration = generation,
@@ -1783,10 +3559,16 @@ public sealed class RemoteAgentSessionScenarioTests
 
         public async ValueTask DisposeAsync()
         {
-            foreach (var transport in this.transports)
-                await transport.DisposeAsync();
-            await this.productionListener.DisposeAsync();
-            await this.chatFactory.DisposeAsync();
+            try
+            {
+                this.capture.Drain();
+                foreach (var transport in this.transports)
+                    await transport.DisposeAsync();
+                await this.productionListener.DisposeAsync();
+                await this.chatFactory.DisposeAsync();
+            }
+            catch (Exception error) { this.capture.Record("fixture-cleanup/fault", this, error); throw; }
+            finally { this.capture.Dispose(); }
         }
     }
 
@@ -1809,7 +3591,7 @@ public sealed class RemoteAgentSessionScenarioTests
     }
 
     private sealed class ReconnectableLocalTransport(
-        TransportRegistry registry, Action<IMessageChannel> authenticateServerChannel) : ITransport
+        TransportRegistry registry, Action<IMessageChannel> authenticateServerChannel, FaultCapture1792 capture) : ITransport
     {
         private readonly object gate = new();
         private readonly List<LocalTransport> connections = [];
@@ -1829,7 +3611,9 @@ public sealed class RemoteAgentSessionScenarioTests
             }
             var channel = await connection.ConnectToMessageChannelAsync(request, ct);
             this.LastChannelCompletion = channel.Reader.Completion;
-            return channel;
+            var context = request.GetRawText();
+            capture.Record("client-open", channel, raw: request, receipt: this.LastChannelCompletion);
+            return new FaultCapture1792.Channel(channel, capture, context);
         }
 
         public Task<Stream> ConnectToStreamAsync(
@@ -1861,18 +3645,34 @@ public sealed class RemoteAgentSessionScenarioTests
     }
 
     private sealed class ObservableTransportListener(
-        AgentSessionTransportListener inner, TransportPeerIdentityProvider peerIdentities)
+        AgentSessionTransportListener inner, TransportPeerIdentityProvider peerIdentities, FaultCapture1792 capture)
         : ITransportListener
     {
         internal ObservableChannel LastChannel { get; private set; } = null!;
 
-        public Task<IAsyncDisposable?> OnChannelOpenAsync(
+        internal Func<JsonElement, ObservableChannel, CancellationToken, Task>? AfterChannelAllocatedAsync { get; set; }
+
+        public async Task<IAsyncDisposable?> OnChannelOpenAsync(
             JsonElement request, IMessageChannel channel, CancellationToken ct = default)
         {
-            this.LastChannel = new ObservableChannel(channel);
+            var context = request.GetRawText();
+            capture.Record("server-open", channel, raw: request);
+            var observableChannel = new ObservableChannel(channel, capture, context);
+            this.LastChannel = observableChannel;
+            if (this.AfterChannelAllocatedAsync is { } afterChannelAllocated)
+                await afterChannelAllocated(request, observableChannel, ct);
             peerIdentities.SetIdentity(
-                this.LastChannel, peerIdentities.GetRequiredIdentity(channel));
-            return inner.OnChannelOpenAsync(request, this.LastChannel, ct);
+                observableChannel, peerIdentities.GetRequiredIdentity(channel));
+            try
+            {
+                return await inner.OnChannelOpenAsync(request, observableChannel, ct);
+            }
+            catch (Exception error)
+            {
+                capture.Drain();
+                capture.Record("listener-escaped/channel-completion", observableChannel, error, context: context);
+                throw;
+            }
         }
 
         public Task<IAsyncDisposable?> OnStreamOpenAsync(
@@ -1887,11 +3687,15 @@ public sealed class RemoteAgentSessionScenarioTests
         private readonly IMessageChannel inner;
         private readonly ObservableWriter writer;
         private readonly RecordingReader reader;
+        private readonly FaultCapture1792 capture;
+        private readonly string context;
 
-        internal ObservableChannel(IMessageChannel inner)
+        internal ObservableChannel(IMessageChannel inner, FaultCapture1792 capture, string context)
         {
             this.inner = inner;
-            this.writer = new ObservableWriter(inner.Writer);
+            this.capture = capture;
+            this.context = context;
+            this.writer = new ObservableWriter(inner.Writer, capture, context);
             this.reader = new RecordingReader(inner.Reader);
         }
 
@@ -1899,7 +3703,14 @@ public sealed class RemoteAgentSessionScenarioTests
         public ChannelReader<JsonElement> Reader => this.reader;
         internal IReadOnlyList<JsonElement> ReceivedMessages => this.reader.Messages;
         internal AsyncWriteGate ArmNextAsyncWrite() => this.writer.ArmNext();
-        public ValueTask DisposeAsync() => this.inner.DisposeAsync();
+        public async ValueTask DisposeAsync()
+        {
+            this.capture.Drain();
+            this.capture.Record("server-channel/pre-dispose", this, context: this.context);
+            try { await this.inner.DisposeAsync(); }
+            catch (Exception error) { this.capture.Record("server-channel/dispose-fault", this, error, context: this.context); throw; }
+            finally { this.capture.Drain(); }
+        }
     }
 
     private sealed class RecordingReader(ChannelReader<JsonElement> inner)
@@ -1920,7 +3731,7 @@ public sealed class RemoteAgentSessionScenarioTests
             inner.WaitToReadAsync(cancellationToken);
     }
 
-    private sealed class ObservableWriter(ChannelWriter<JsonElement> inner)
+    private sealed class ObservableWriter(ChannelWriter<JsonElement> inner, FaultCapture1792 capture, string context)
         : ChannelWriter<JsonElement>
     {
         private readonly object gate = new();
@@ -1935,8 +3746,11 @@ public sealed class RemoteAgentSessionScenarioTests
             }
         }
 
-        public override bool TryComplete(Exception? error = null) =>
-            inner.TryComplete(error);
+        public override bool TryComplete(Exception? error = null)
+        {
+            capture.Record("server-writer/complete", this, error, context: context);
+            return inner.TryComplete(error);
+        }
 
         public override bool TryWrite(JsonElement item) =>
             inner.TryWrite(item);
@@ -1947,6 +3761,7 @@ public sealed class RemoteAgentSessionScenarioTests
         public override async ValueTask WriteAsync(
             JsonElement item, CancellationToken cancellationToken = default)
         {
+            capture.Record("server-writer/before-write", this, raw: item, context: context);
             AsyncWriteGate? armed;
             lock (this.gate)
             {
@@ -1958,7 +3773,13 @@ public sealed class RemoteAgentSessionScenarioTests
                 armed.MarkStarted();
                 await armed.WaitForReleaseAsync(cancellationToken);
             }
-            await inner.WriteAsync(item, cancellationToken);
+            try { await inner.WriteAsync(item, cancellationToken); }
+            catch (Exception error)
+            {
+                capture.Drain();
+                capture.Record("server-writer/write-fault", this, error, item, context);
+                throw;
+            }
             armed?.MarkCompleted();
         }
     }
@@ -2012,18 +3833,32 @@ public sealed class RemoteAgentSessionScenarioTests
                 Assert.True(this.TryExecuteTask(task));
         }
 
-        internal Task WaitForQueuedTaskAsync(CancellationToken ct)
+        internal async Task WaitForQueuedTaskAsync(CancellationToken ct)
         {
-            lock (this.gate)
-                return (this.queued.Count > 0 ? Task.CompletedTask : this.queuedSignal.Task)
-                    .WaitAsync(ct);
+            while (true)
+            {
+                Task available;
+                lock (this.gate)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (this.queued.Count > 0)
+                        return;
+                    available = this.queuedSignal.Task;
+                }
+
+                await available.WaitAsync(ct);
+            }
         }
 
         internal void RunNext()
         {
             Task task;
             lock (this.gate)
+            {
                 task = this.queued.Dequeue();
+                if (this.queued.Count == 0)
+                    this.queuedSignal = NewSignal();
+            }
             Assert.True(this.TryExecuteTask(task));
         }
 
@@ -2045,7 +3880,12 @@ public sealed class RemoteAgentSessionScenarioTests
         protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued)
         {
             lock (this.gate)
-                return !this.paused && this.TryExecuteTask(task);
+            {
+                if (this.paused)
+                    return false;
+            }
+
+            return this.TryExecuteTask(task);
         }
 
         protected override IEnumerable<Task> GetScheduledTasks()

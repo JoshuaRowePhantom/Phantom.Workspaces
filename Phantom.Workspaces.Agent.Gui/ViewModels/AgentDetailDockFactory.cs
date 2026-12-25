@@ -180,6 +180,7 @@ public sealed class AgentDetailDockFactory : Factory
         }
 
         this.documentsByItem.Remove(item);
+        doc.DetachItem();
         this.detailDock.VisibleDockables?.Remove(doc);
         if (ReferenceEquals(this.detailDock.ActiveDockable, doc))
         {

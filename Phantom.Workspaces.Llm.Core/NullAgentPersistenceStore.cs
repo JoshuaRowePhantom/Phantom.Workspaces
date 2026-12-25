@@ -9,8 +9,9 @@ namespace Phantom.Workspaces.Llm;
 /// where the remote side owns the authoritative history and the local side must never prepend stored
 /// history to outbound messages.
 /// </summary>
-public sealed class NullAgentPersistenceStore : IAgentPersistenceStore
+public sealed class NullAgentPersistenceStore : IAgentPersistenceStore, IAgentDisplayHistoryStore
 {
+    private readonly InMemoryAgentPersistenceStore emptyDisplayHistory = new();
     /// <summary>Shared singleton instance.</summary>
     public static readonly NullAgentPersistenceStore Instance = new();
 
@@ -33,6 +34,26 @@ public sealed class NullAgentPersistenceStore : IAgentPersistenceStore
         ReadMessagesRequest request,
         CancellationToken cancellationToken = default)
         => ValueTask.FromResult(Array.Empty<ChatMessage>());
+
+    public ValueTask<AgentDisplayHistorySnapshot> OpenDisplayHistoryAsync(
+        ReadMessagesRequest request,
+        CancellationToken cancellationToken = default)
+        => this.emptyDisplayHistory.OpenDisplayHistoryAsync(request, cancellationToken);
+
+    public ValueTask<AgentDisplayHistoryPage> ReadDisplayHistoryAsync(
+        ReadAgentDisplayHistoryRequest request,
+        CancellationToken cancellationToken = default)
+        => this.emptyDisplayHistory.ReadDisplayHistoryAsync(request, cancellationToken);
+
+    public ValueTask<AIContent> ReadDisplayToolPayloadAsync(
+        ReadAgentDisplayToolPayloadRequest request,
+        CancellationToken cancellationToken = default)
+        => this.emptyDisplayHistory.ReadDisplayToolPayloadAsync(request, cancellationToken);
+
+    public ValueTask ReleaseDisplayHistoryAsync(
+        AgentDisplayHistorySnapshot snapshot,
+        CancellationToken cancellationToken = default)
+        => this.emptyDisplayHistory.ReleaseDisplayHistoryAsync(snapshot, cancellationToken);
 
     /// <inheritdoc />
     public ValueTask AddSubAgentLinkAsync(

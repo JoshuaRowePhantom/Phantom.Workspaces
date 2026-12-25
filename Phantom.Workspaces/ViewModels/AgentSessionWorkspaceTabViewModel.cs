@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -11,6 +12,7 @@ using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Remote;
 using Phantom.Workspaces.Services;
 using Phantom.Workspaces.Services.Notifications;
+using Phantom.Workspaces.Services.TabCommands;
 
 namespace Phantom.Workspaces.ViewModels;
 
@@ -36,11 +38,28 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
     private readonly AsyncDisposableCollection leaseDisposables;
     private readonly TimeProvider timeProvider;
     private RunningAgentChatLease? lease;
+    private long ownershipGeneration;
+    private Guid runtimeEpoch;
     private AgentRunningIndicatorTabHeaderItemViewModel? runningIndicator;
     private bool isRemote;
     private string? remoteProfileDisplayName;
     private bool hasModalsNeedingInput;
+    private bool isRestartInProgress;
+    private string? restartError;
     private bool disposed;
+    private RunningAgentChatWithEntityInfo? sessionDisplay;
+    private CancellationTokenSource startupCancellation = new();
+
+    public AgentStartupProgress StartupProgress { get; private set; } = new(useBoundedHistory: true);
+    internal CancellationToken StartupCancellation => this.startupCancellation.Token;
+    internal void CancelStartup()
+    {
+        if (this.State != AgentTabState.Loading) return;
+        this.startupCancellation.Cancel();
+        this.StartupProgress.Dispose();
+        if (this.State == AgentTabState.Loading)
+            this.SetFailed("Session startup cancelled. Retry to start a new attempt.");
+    }
 
     public AgentSessionWorkspaceTabViewModel()
         : this(TimeProvider.System)
@@ -100,6 +119,18 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
         private set => this.SetProperty(ref this.hasModalsNeedingInput, value);
     }
 
+    public bool IsRestartInProgress
+    {
+        get => this.isRestartInProgress;
+        private set => this.SetProperty(ref this.isRestartInProgress, value);
+    }
+
+    public string? RestartError
+    {
+        get => this.restartError;
+        private set => this.SetProperty(ref this.restartError, value);
+    }
+
     /// <summary>
     /// The workspace-pane id the tab currently lives in.
     /// Init-stamped from the creating handler's <c>SelectedWorkspacePane?.Id</c>; overwritten
@@ -109,10 +140,123 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
     /// </summary>
     public RunningAgentChatLease? Lease => this.lease;
 
+    /// <summary>
+    /// Viewer-local generation stamped by <see cref="SetLease"/>. This detects a replaced
+    /// view lease during consent; it is not the persisted owner's ownership generation.
+    /// </summary>
+    public long OwnershipGeneration => this.ownershipGeneration;
+
+    /// <summary>
+    /// Viewer-local lease identity stamped by <see cref="SetLease"/>. This is an additional
+    /// UI fence, not the runtime epoch issued by the lifecycle authority.
+    /// </summary>
+    public Guid RuntimeEpoch => this.runtimeEpoch;
+
     public void SetLease(RunningAgentChatLease value)
     {
+        if (this.lease is not null)
+            this.lease.ReattachAsync = null;
         this.lease = value;
+        value.ReattachAsync = this.ReattachRuntimeAsync;
+        this.ownershipGeneration++;
+        this.runtimeEpoch = Guid.NewGuid();
         this.leaseDisposables.Add(value);
+    }
+
+    internal Func<IAgentChat, Task<AgentViewModel>>? ComposeRuntimeReplacement { get; set; }
+
+    private async Task ReattachRuntimeAsync(RunningAgentChatLease replacement)
+    {
+        await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            replacement.ReattachmentCancellation.ThrowIfCancellationRequested();
+            if (this.disposed || this.agent is null || this.loggerFactory is null)
+            {
+                await replacement.DisposeAsync();
+                return;
+            }
+            var original = this.agent;
+            var originalLease = this.lease;
+            var retainLocalSurface = original.AgentChat.GetService(typeof(IAgentChatPresentationSource))
+                is AgentChatPresentationSource;
+            AgentViewModel? view = null;
+            var prepared = false;
+            var adopted = false;
+            try
+            {
+                if (retainLocalSurface)
+                {
+                    await this.StartupProgress.ReplaceRuntimeSourceAsync(replacement.AgentChat);
+                    this.StartupProgress.PrepareRuntimeReplacement(original);
+                    prepared = true;
+                    this.state = AgentTabState.Loading;
+                }
+                view = this.ComposeRuntimeReplacement is { } compose
+                    ? await compose(replacement.AgentChat)
+                    : original.CreateRuntimeReplacement(replacement.AgentChat, retainLocalSurface ? this.StartupProgress : null);
+                view.AutoScrollEnabled = original.AutoScrollEnabled;
+                if (view.IsReasoningVisible != original.IsReasoningVisible)
+                    view.ToggleReasoningVisibilityCommand.Execute(null);
+                replacement.ReattachmentCancellation.ThrowIfCancellationRequested();
+                if (this.disposed || !ReferenceEquals(this.lease, originalLease))
+                    return;
+                original.PropertyChanged -= this.OnAgentPropertyChanged;
+                original.AltKeyStateChanged -= this.OnAgentAltKeyStateChanged;
+                original.GoToTabAtIndexRequested -= this.OnAgentGoToTabAtIndexRequested;
+                original.GoToWorkspacePaneAtIndexRequested -= this.OnAgentGoToWorkspacePaneAtIndexRequested;
+                await original.DisposeViewResourcesAsync();
+                replacement.ReattachmentCancellation.ThrowIfCancellationRequested();
+                if (this.disposed || !ReferenceEquals(this.lease, originalLease))
+                    return;
+                if (!retainLocalSurface)
+                {
+                    this.StartupProgress.Dispose();
+                    this.StartupProgress = new AgentStartupProgress(useBoundedHistory: true);
+                    this.RaisePropertyChanged(nameof(this.StartupProgress));
+                }
+                this.agent = null;
+                this.state = AgentTabState.Loading;
+                this.SetLease(replacement);
+                this.SetRestartError(null);
+                this.SetReady(view, this.loggerFactory);
+                adopted = true;
+                if (originalLease is not null)
+                    await originalLease.DisposeAsync();
+            }
+            finally
+            {
+                if (!adopted)
+                {
+                    try
+                    {
+                        if (prepared && !this.disposed)
+                        {
+                            this.StartupProgress.DiscardRuntimeReplacement(view);
+                            await original.DisposeViewResourcesAsync();
+                            this.Agent = null;
+                            this.SetFailed("The replacement runtime could not be attached.");
+                        }
+                        if (view is not null) await view.DisposeViewResourcesAsync();
+                    }
+                    finally { await replacement.DisposeAsync(); }
+                }
+            }
+        });
+    }
+
+    internal void ObserveSessionDisplay(RunningAgentChatWithEntityInfo display)
+    {
+        if (this.sessionDisplay is not null)
+            this.sessionDisplay.PropertyChanged -= this.OnSessionDisplayChanged;
+        this.sessionDisplay = display;
+        display.PropertyChanged += this.OnSessionDisplayChanged;
+        this.SetTitleFromContent(display.SessionTitle);
+    }
+
+    private void OnSessionDisplayChanged(object? sender, PropertyChangedEventArgs change)
+    {
+        if (change.PropertyName == nameof(RunningAgentChatWithEntityInfo.SessionTitle))
+            this.SetTitleFromContent(this.sessionDisplay!.SessionTitle);
     }
 
     internal void SetRemoteProfileDisplayName(string? value)
@@ -131,6 +275,8 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
     public event EventHandler<int>? GoToWorkspacePaneAtIndexRequested;
 
     public override IStatusItem TabStatus => this.tabStatus;
+
+    public override ITabCommandProvider TabCommands => AgentSessionTabCommandProvider.Instance;
 
     public void RaiseAltKeyStateChanged(bool isAltHeld)
     {
@@ -168,6 +314,7 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
 
         // Publish the ready surface as one coherent state transition. Consumers never observe a
         // Ready tab whose Agent and remote metadata describe different sessions.
+        this.StartupProgress.CompleteReady(agentViewModel);
         this.loggerFactory = factory;
         this.agent = agentViewModel;
         this.isRemote = agentViewModel.AgentChat is RemoteAgentChat or RemoteAgentChatProxy;
@@ -246,6 +393,12 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
     /// </summary>
     internal async Task ResetForRecreationAsync()
     {
+        this.startupCancellation.Cancel();
+        this.StartupProgress.Dispose();
+        this.startupCancellation.Dispose();
+        this.startupCancellation = new CancellationTokenSource();
+        this.StartupProgress = new AgentStartupProgress(useBoundedHistory: true);
+        this.RaisePropertyChanged(nameof(this.StartupProgress));
         if (this.agent is not null)
         {
             this.agent.PropertyChanged -= this.OnAgentPropertyChanged;
@@ -286,6 +439,12 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
         if (this.disposed || this.State != AgentTabState.Failed)
             throw new InvalidOperationException("Only a failed open tab can be retried.");
         this.LoadError = null;
+        this.startupCancellation.Cancel();
+        this.startupCancellation.Dispose();
+        this.startupCancellation = new CancellationTokenSource();
+        this.StartupProgress.Dispose();
+        this.StartupProgress = new AgentStartupProgress(useBoundedHistory: true);
+        this.RaisePropertyChanged(nameof(this.StartupProgress));
         this.remoteProfileDisplayName = null;
         this.State = AgentTabState.Loading;
     }
@@ -472,6 +631,10 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
 
     public override async ValueTask DisposeAsync()
     {
+        if (this.sessionDisplay is not null)
+            this.sessionDisplay.PropertyChanged -= this.OnSessionDisplayChanged;
+        this.startupCancellation.Cancel();
+        this.StartupProgress.Dispose();
         this.disposed = true;
         if (this.agent is not null)
         {
@@ -499,5 +662,21 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
 
         this.loggerFactory?.Dispose();
         await base.DisposeAsync();
+    }
+
+    internal void SetRestartInProgress(bool value)
+    {
+        if (this.SetProperty(ref this.isRestartInProgress, value, nameof(this.IsRestartInProgress)))
+        {
+            AgentSessionTabCommandProvider.Instance.NotifyCommandsChanged();
+        }
+    }
+
+    internal void SetRestartError(string? value)
+    {
+        if (this.SetProperty(ref this.restartError, value, nameof(this.RestartError)))
+        {
+            AgentSessionTabCommandProvider.Instance.NotifyCommandsChanged();
+        }
     }
 }

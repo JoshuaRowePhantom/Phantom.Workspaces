@@ -13,6 +13,7 @@ using Microsoft.Extensions.Time.Testing;
 using MongoDB.Bson;
 using GitHub.Copilot;
 using Phantom.Workspaces.Data;
+using Phantom.Workspaces.Data.Offline;
 using Phantom.Workspaces.Data.Web.Client;
 using Phantom.Workspaces.Configuration;
 using Phantom.Workspaces.Llm;
@@ -41,10 +42,6 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
-        if (args.Length != 9 || args[0] is not (
-            "worker" or "caller" or "worker-failure" or "caller-failure" or "worker-child" or "caller-child"))
-            return 2;
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         using var startupListener = new ActivityListener
         {
             ShouldListenTo = source => source.Name == RepositoryStartupDiagnostics.SourceName,
@@ -56,6 +53,126 @@ internal static class Program
                 + $" thread {Environment.CurrentManagedThreadId}"),
         };
         ActivitySource.AddActivityListener(startupListener);
+        if (args.Length == 3 && args[0] == "prepare" ||
+            args.Length == 4 && args[0] == "publication-probe")
+        {
+            var repositoryPath = args[1];
+            var seedPath = args[2];
+            using var publicationDiagnostics = new Tests.OwnedSnapshotPublicationDiagnostics(repositoryPath);
+            using var publicationOperation = publicationDiagnostics.EnterOperation("prepare-child");
+            try
+            {
+            var data = new MergeProcessingDataAccessLayer(new GitDataAccessLayer(repositoryPath));
+            var documents = JsonSerializer.Deserialize<JsonElement[]>(await File.ReadAllTextAsync(seedPath))!;
+            var update = await data.UpdateAsync(new UpdateRequest
+            {
+                UpdateMetadata = new UpdateMetadata { Comment = new Markdown { Text = "Seed process acceptance." } },
+                Changes = documents.Select(document => new EntityChange
+                {
+                    EntityId = new EntityId(document.GetProperty("entity-id").GetString()!),
+                    ConcurrencyTag = args[0] == "publication-probe" ? new ConcurrencyTag(args[3]) : null,
+                    EntityChangeMode = EntityChangeMode.Replace,
+                    Data = document,
+                }).ToArray(),
+            });
+            if (update.EntityResults.Any(entity => entity.UpdateState == UpdateState.Failed))
+                throw new InvalidOperationException("Fixture seed failed.");
+            if (args[0] == "publication-probe")
+                throw new InvalidOperationException("The intentionally held publication unexpectedly succeeded.");
+            WorkspaceEntitySession session;
+            await using (var repository = await EntityRepository.CreateAsync(
+                new EntityRepositoryInitializationOptions
+                {
+                    RepositorySource = new LocalGitRepositorySource(repositoryPath),
+                    UserComputerProfileOverride = "fixture-caller",
+                }))
+                session = repository.WorkspaceEntitySession;
+            Console.WriteLine("PREPARED " + JsonSerializer.Serialize(session));
+            return 0;
+            }
+            catch (Exception error)
+            {
+                var calls = new StackTrace(error, false).GetFrames().Take(8)
+                    .Select(frame => frame.GetMethod())
+                    .Select(method => $"{method?.DeclaringType?.Name}.{method?.Name}")
+                    .Select(name => name.Length > 128 ? name[..128] : name);
+                Console.Error.WriteLine($"FAIL preparation {error.GetType().Name} hresult {error.HResult:X8}; "
+                    + "calls " + string.Join(" > ", calls));
+                foreach (var record in publicationDiagnostics.Records)
+                    Console.Error.WriteLine(record);
+                return 1;
+            }
+        }
+        if (args is ["lifetime-probe", var behavior])
+        {
+            Console.WriteLine("READY probe");
+            if (behavior == "eof")
+                return 0;
+            if (behavior == "nonzero")
+                return 23;
+            if (behavior == "prepared")
+            {
+                Console.WriteLine("PREPARED " + JsonSerializer.Serialize(new WorkspaceEntitySession
+                {
+                    UserEntityId = new EntityId("10101010-1010-4010-8010-000000001611"),
+                    ComputerEntityId = new EntityId("10101010-1010-4010-8010-000000001613"),
+                    UserComputerProfileEntityId = new EntityId("10101010-1010-4010-8010-000000001612"),
+                }));
+                return 0;
+            }
+            if (behavior == "pending-preparation")
+                await new TaskCompletionSource().Task;
+            if (behavior == "active-stop")
+            {
+                await SplitRoleCommands.RunAsync(Console.In, Console.WriteLine, async (commands, ct) =>
+                {
+                    if (await commands.ReadLineAsync(ct) != "RUN")
+                        throw new InvalidOperationException("Expected active role start.");
+                    Console.WriteLine("ACTIVE probe");
+                    try { await new TaskCompletionSource().Task.WaitAsync(ct); }
+                    finally { Console.WriteLine("CLEANUP active-operation"); }
+                });
+                return 0;
+            }
+            var command = await Console.In.ReadLineAsync();
+            if (command == "RUN" && behavior is "stdout-record-overflow" or "stdout-backlog-overflow")
+            {
+                if (behavior == "stdout-record-overflow")
+                {
+                    // Never terminate the record: the reader must reject it at ingestion.
+                    for (var i = 0; i < 32; i++) Console.Write(new string('x', 4096));
+                }
+                else
+                {
+                    for (var i = 0; i < 128; i++) Console.WriteLine("INFO backlog " + i);
+                }
+                Console.Out.Flush();
+                await new TaskCompletionSource().Task;
+            }
+            if (command == "RUN")
+            {
+                if (behavior == "pending-result")
+                    Console.WriteLine("INFO waiting");
+                else
+                    Console.WriteLine(behavior == "wrong-result" ? "RESULT unexpected" : "RESULT probe");
+                command = await Console.In.ReadLineAsync();
+            }
+            if (command != "STOP")
+                return 2;
+            Console.WriteLine(behavior == "reject-stop" ? "STOP rejected" : "STOP accepted");
+            if (behavior == "hang-cleanup")
+                await new TaskCompletionSource().Task;
+            if (behavior == "gated-cleanup" && await Console.In.ReadLineAsync() != "RELEASE")
+                return 2;
+            return behavior == "fail-stop" ? 24 : 0;
+        }
+        if (args.Length != 10 || args[0] is not (
+            "worker" or "caller" or "worker-failure" or "caller-failure" or "worker-child" or "caller-child"
+            or "worker-stop"))
+            return 2;
+        // The parent owns protocol phase deadlines and kills/reaps only its own roles on failure.
+        // This watchdog is solely a last resort for stuck native work or a lost parent.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
         using var loggerFactory = LoggingBootstrap.CreateLoggerFactory(
             new LogDirectoryProvider(new WorkspacesConfiguration { LogDirectory = args[8] }, null));
         var stage = "bootstrap";
@@ -73,7 +190,7 @@ internal static class Program
             var session = new WorkspaceEntitySession
             {
                 UserEntityId = new EntityId(args[2]),
-                ComputerEntityId = profile,
+                ComputerEntityId = new EntityId(args[9]),
                 UserComputerProfileEntityId = profile,
             };
             using var http = new HttpClient { BaseAddress = new Uri(args[1]) };
@@ -81,13 +198,17 @@ internal static class Program
                 "X-Tunnel-Authorization", "tunnel " + ProcessAcceptanceCredentials.Token);
             using var data = new WebClientDataAccessLayer(args[1], http);
             var startupFailure = args[0].EndsWith("-failure", StringComparison.Ordinal);
-            if (args[0].StartsWith("worker", StringComparison.Ordinal))
-                await RunWorkerAsync(data, session, args[4], args[1], args[5],
-                    loggerFactory, ReportStage, diagnostics, cleanup, startupFailure, args[0] == "worker-child", timeout.Token);
-            else
-                await RunCallerAsync(session, args[4], args[1], args[5],
-                    new EntityId(args[6]), args[7], loggerFactory, ReportStage, diagnostics, cleanup,
-                    startupFailure, args[0] == "caller-child", timeout.Token);
+            await SplitRoleCommands.RunAsync(Console.In, Console.WriteLine, async (commands, roleToken) =>
+            {
+                if (args[0].StartsWith("worker", StringComparison.Ordinal))
+                    await RunWorkerAsync(data, session, args[4], args[1], args[5],
+                        loggerFactory, ReportStage, diagnostics, cleanup, startupFailure,
+                        args[0] == "worker-child", args[0] == "worker-stop", commands, roleToken);
+                else
+                    await RunCallerAsync(session, args[4], args[1], args[5],
+                        new EntityId(args[6]), args[7], loggerFactory, ReportStage, diagnostics, cleanup,
+                        startupFailure, args[0] == "caller-child", commands, roleToken);
+            }, timeout.Token);
             diagnostics.Complete();
             return 0;
         }
@@ -105,20 +226,30 @@ internal static class Program
         IDataAccessLayer data, WorkspaceEntitySession session, string sessionId, string hubUrl,
         string liveUrl, ILoggerFactory loggerFactory, Action<string> reportStage,
         ProcessStageDiagnostics diagnostics, ProcessStageDiagnostics cleanup,
-        bool startupFailure, bool childAttachment, CancellationToken ct)
+        bool startupFailure, bool childAttachment, bool holdWorkerTurn,
+        SplitRoleCommands commands, CancellationToken ct)
     {
+        var resources = new SplitScenarioResources(cleanupDiagnostics: cleanup);
+        Exception? primaryFailure = null;
+        try { await RunOwnedAsync(); }
+        catch (Exception error) { primaryFailure = error; }
+        await resources.CompleteAsync(primaryFailure);
+
+        async Task RunOwnedAsync()
+        {
         reportStage("worker-registration");
         var chatClient = new DeterministicTestChatClient();
         var response = chatClient.EnqueueStreamingResponse();
         response.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "worker-response"));
-        response.Complete();
+        if (!holdWorkerTurn)
+            response.Complete();
         var persistence = new InMemoryAgentPersistenceStore();
         var factory = diagnostics.Run("worker-chat-factory-construction", () => new AgentChatFactory(
             persistence,
             new AgentServices { ChatClientOverride = chatClient },
             TaskScheduler.Default));
-        await using var factoryLifetime = new DiagnosticAsyncLifetime(
-            factory, cleanup, "worker-chat-factory-shutdown");
+        resources.Add(new DiagnosticAsyncLifetime(
+            factory, cleanup, "worker-chat-factory-shutdown"));
         try
         {
         var chats = new RunningAgentChatTable(factory);
@@ -156,8 +287,8 @@ internal static class Program
                 CopilotClientFactory = startupFailure ? new FailingFixtureCopilotFactory() : null,
             },
             runningAgentChats: chats));
-        await using var compositionLifetime = new DiagnosticAsyncLifetime(
-            composition, cleanup, "worker-transport-composition-shutdown");
+        resources.Add(new DiagnosticAsyncLifetime(
+            composition, cleanup, "worker-transport-composition-shutdown"));
         await diagnostics.RunAsync("worker-transport-start", () => composition.StartAsync(ct));
         try
         {
@@ -171,9 +302,9 @@ internal static class Program
         while (true)
         {
             reportStage("worker-command-read");
-            var command = await Console.In.ReadLineAsync(ct);
-            if (command == "STOP" || command is null)
-                break;
+            var command = await commands.ReadLineAsync(ct);
+            if (command is null)
+                throw new EndOfStreamException("Worker command stream ended before STOP.");
             if (command == "VERIFY")
             {
                 reportStage("worker-turn");
@@ -190,7 +321,7 @@ internal static class Program
             {
                 reportStage("worker-child-preparation");
                 preparedChildId = await PrepareChildAsync(
-                    data, session, sessionId, chats, persistence, ct);
+                    data, session, sessionId, chats, persistence, reportStage, ct);
                 Console.WriteLine("CHILD ready " + preparedChildId);
                 continue;
             }
@@ -220,7 +351,6 @@ internal static class Program
                 throw new InvalidOperationException("Route renewal failed.");
             Console.WriteLine("RENEWED");
         }
-        diagnostics.Complete();
         }
         catch (Exception error)
         {
@@ -232,16 +362,19 @@ internal static class Program
         {
             diagnostics.CaptureFailure(error, cleanup);
             throw;
+        }
         }
     }
 
     private static async Task<string> PrepareChildAsync(
         IDataAccessLayer data, WorkspaceEntitySession session, string sessionId,
-        RunningAgentChatTable chats, InMemoryAgentPersistenceStore persistence, CancellationToken ct)
+        RunningAgentChatTable chats, InMemoryAgentPersistenceStore persistence,
+        Action<string> reportStage, CancellationToken ct)
     {
         var rootId = new AgentSessionId(sessionId);
         if (!chats.RunningSessions.Any(item => item.SessionId == rootId))
             throw new InvalidOperationException("The remote parent has not started on the worker.");
+        reportStage("worker-child-parent-acquisition");
         await using var lease = await chats.AcquireAsync(new AcquireAgentChatRequest
         {
             AgentSessionId = rootId,
@@ -254,9 +387,11 @@ internal static class Program
             {"kind":"prompt","name":"fixture-child","model":{"id":"echo","provider":"echo","apiType":"Echo"},
              "instructions":"Fixture child transcript.","tools":[]}
             """);
+        reportStage("worker-child-creation");
         await owner.GetOrCreateAsync("fixture-child", definition, "fixture-child-tool", ct);
         var child = owner.SubAgents.OfType<AgentChat>().Single(item => item.AgentId == "fixture-child");
         var childId = child.AgentSessionId;
+        reportStage("worker-child-transcript-persistence");
         await persistence.StoreAsync(new StoreRequestAgent
         {
             Agent = new PersistedAgent
@@ -270,6 +405,7 @@ internal static class Program
                 new ChatMessage(ChatRole.Assistant, "child persisted answer"),
             ],
         }, ct);
+        reportStage("worker-child-parent-query");
         var parent = await data.QueryAsync(new QueryRequest
         {
             Clauses = [new TopLevelQueryClause
@@ -295,6 +431,7 @@ internal static class Program
             HostProfileEntityId = session.UserComputerProfileEntityId,
             ParameterValues = new Dictionary<string, string>(),
         });
+        reportStage("worker-child-entity-publication");
         var update = await data.UpdateAsync(new UpdateRequest
         {
             UpdateMetadata = new UpdateMetadata
@@ -310,6 +447,7 @@ internal static class Program
         }, ct);
         if (update.EntityResults.Any(item => item.UpdateState == UpdateState.Failed))
             throw new InvalidOperationException("The fixture child was not persisted.");
+        reportStage("worker-child-parent-release");
         return childId;
     }
 
@@ -318,21 +456,29 @@ internal static class Program
         string dataEndpoint, string listenUrl, EntityId workerProfile, string repositoryPath,
         ILoggerFactory loggerFactory, Action<string> reportStage,
         ProcessStageDiagnostics diagnostics, ProcessStageDiagnostics cleanup,
-        bool startupFailure, bool childAttachment, CancellationToken ct)
+        bool startupFailure, bool childAttachment, SplitRoleCommands commands, CancellationToken ct)
     {
+        var resources = new SplitScenarioResources(cleanupDiagnostics: cleanup);
+        Exception? primaryFailure = null;
+        try { await RunOwnedAsync(); }
+        catch (Exception error) { primaryFailure = error; }
+        await resources.CompleteAsync(primaryFailure);
+
+        async Task RunOwnedAsync()
+        {
         reportStage("caller-live-ingress");
         var liveHub = diagnostics.Run("caller-live-ingress", () => new ReverseHttpServerTransportFactory(
             new ReverseConnectionStatusRegistry(), requireAuthenticatedRelays: true,
             hubProfileEntityId: session.UserComputerProfileEntityId));
-        await using var liveHubLifetime = new DiagnosticAsyncLifetime(
-            liveHub, cleanup, "caller-live-hub-shutdown");
+        resources.Add(new DiagnosticAsyncLifetime(
+            liveHub, cleanup, "caller-live-hub-shutdown"));
         try
         {
         var listeners = new TransportRegistry();
         listeners.Register(liveHub);
         var server = diagnostics.Run("caller-live-ingress", () => new HttpServerTransportFactory(listeners));
-        await using var serverLifetime = new DiagnosticAsyncLifetime(
-            server, cleanup, "caller-live-transport-server-shutdown");
+        resources.Add(new DiagnosticAsyncLifetime(
+            server, cleanup, "caller-live-transport-server-shutdown"));
         try
         {
         var builder = WebApplication.CreateBuilder();
@@ -342,8 +488,8 @@ internal static class Program
         builder.Logging.AddFilter("Microsoft.Hosting.Lifetime", LogLevel.Warning);
         builder.WebHost.UseUrls(listenUrl);
         var app = builder.Build();
-        await using var appLifetime = new DiagnosticAsyncLifetime(
-            app, cleanup, "caller-live-web-app-shutdown");
+        resources.Add(new DiagnosticAsyncLifetime(
+            app, cleanup, "caller-live-web-app-shutdown"));
         try
         {
         app.UseWebSockets();
@@ -360,7 +506,7 @@ internal static class Program
         server.Map(app);
         await diagnostics.RunAsync("caller-live-server-start", () => app.StartAsync(ct));
         Console.WriteLine("READY caller");
-        if (await Console.In.ReadLineAsync(ct) != "DROP" || !liveHub.IsRegistered(workerProfile.ToString()))
+        if (await commands.ReadLineAsync(ct) != "DROP" || !liveHub.IsRegistered(workerProfile.ToString()))
             throw new InvalidOperationException("Caller live registration was not established.");
         reportStage("caller-live-loss");
         await diagnostics.RunAsync("caller-live-loss",
@@ -374,7 +520,7 @@ internal static class Program
             .UseHeadless(new AvaloniaHeadlessPlatformOptions())
             .SetupWithoutStarting();
         reportStage("caller-gui-dispatch");
-        using var loop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var loop = new CancellationTokenSource();
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Dispatcher.UIThread.Post(async () =>
         {
@@ -382,7 +528,7 @@ internal static class Program
             {
                 await RunCallerTabAsync(
                     session, sessionId, repositoryPath, dataEndpoint, loggerFactory, reportStage,
-                    workerProfile, diagnostics, cleanup, startupFailure, childAttachment, ct);
+                    workerProfile, diagnostics, cleanup, startupFailure, childAttachment, commands, ct);
                 finished.TrySetResult();
             }
             catch (Exception error)
@@ -415,27 +561,67 @@ internal static class Program
             diagnostics.CaptureFailure(error, cleanup);
             throw;
         }
+        }
     }
 
     private static async Task RunCallerTabAsync(
         WorkspaceEntitySession session, string sessionId, string repositoryPath, string dataEndpoint,
         ILoggerFactory loggerFactory, Action<string> reportStage,
         EntityId workerProfile, ProcessStageDiagnostics diagnostics, ProcessStageDiagnostics cleanup,
-        bool startupFailure, bool childAttachment, CancellationToken ct)
+        bool startupFailure, bool childAttachment, SplitRoleCommands commands, CancellationToken ct)
     {
+        var resources = new SplitScenarioResources(cleanupDiagnostics: cleanup);
+        string? cancellationStage = null;
+        var cancellationReported = false;
+        Exception? primaryFailure = null;
+        try { await RunOwnedAsync(); }
+        catch (Exception error) { primaryFailure = error; }
+        await resources.CompleteAsync(primaryFailure);
+
+        async Task CancelAtGateAsync(string name)
+        {
+            Console.WriteLine("CANCEL pending " + name);
+            if (await commands.ReadLineAsync(ct) != "CANCEL")
+                throw new InvalidOperationException("Expected external cancellation.");
+            commands.CancelOperation();
+            Console.WriteLine("CANCELLED " + name);
+            cancellationReported = true;
+        }
+
+        async ValueTask ResumeCleanupOnDispatcherAsync()
+        {
+            var continuation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Dispatcher.UIThread.Post(() =>
+            {
+                Console.WriteLine("CLEANUP dispatcher-continuation");
+                continuation.SetResult();
+            });
+            await continuation.Task;
+        }
+
+        async Task RunOwnedAsync()
+        {
         reportStage("caller-gui-services-bootstrap");
         var factory = diagnostics.Run("caller-chat-factory-construction", () => new AgentChatFactory(
             new InMemoryAgentPersistenceStore(), new AgentServices(),
             TaskScheduler.FromCurrentSynchronizationContext()));
-        await using var factoryLifetime = new DiagnosticAsyncLifetime(
-            factory, cleanup, "caller-chat-factory-shutdown");
+        resources.Add(new DiagnosticAsyncLifetime(
+            factory, cleanup, "caller-chat-factory-shutdown"));
         try
         {
         var provider = new TransportFactoryRegistryProvider();
         var chats = new RunningAgentChatTable(
             factory, AgentSessionRuntimeContextFactory.FromProvider(provider));
+        var accessHost = resources.Add(Phantom.Workspaces.Services.Access.AccessHostServices.Create(
+            new Phantom.Workspaces.Services.Access.AccessHostOptions
+            {
+                PlatformSecretStore = new Phantom.Workspaces.Llm.Secrets.NullPlatformSecretStore(),
+                ReleaseMemoryFilePath = Path.Combine(Path.GetDirectoryName(repositoryPath)!, "caller-release-memory.json"),
+                Dispatch = action => Avalonia.Threading.Dispatcher.UIThread.Post(action),
+            }));
         var services = new ApplicationServices(
             chats, new AgentPersistenceStoreCache(), loggerFactory,
+            accessBroker: accessHost.Broker,
             transportFactoryRegistryProvider: provider,
             outboundHttpTransportFactory: new FixtureAuthenticatedHttpFactory(dataEndpoint));
         var configuration = new WorkspacesConfiguration
@@ -447,9 +633,16 @@ internal static class Program
         var window = diagnostics.Run("caller-window-construction", () => new MainWindowViewModel(
             new LocalGitRepositorySource(repositoryPath), configuration,
             new ProfileStore(Path.Combine(Path.GetDirectoryName(repositoryPath)!, "caller-profile.json")),
-            services));
-        await using var windowLifetime = new DiagnosticAsyncLifetime(
-            window, cleanup, "caller-window-shutdown");
+            services, session));
+        resources.Add(new DiagnosticAsyncLifetime(
+            new CallbackAsyncLifetime(async () =>
+            {
+                if (cancellationReported)
+                    await ResumeCleanupOnDispatcherAsync();
+                await window.DisposeAsync();
+                if (cancellationStage == "gui-disposal")
+                    ct.ThrowIfCancellationRequested();
+            }), cleanup, "caller-window-shutdown"));
         try
         {
         reportStage("caller-gui-initialization");
@@ -457,6 +650,12 @@ internal static class Program
         if (window.EntityBroker.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId
             != session.UserComputerProfileEntityId)
             throw new InvalidOperationException("Caller GUI profile does not match the fixture.");
+        Console.WriteLine("READY gui");
+        var runCommand = await commands.ReadLineAsync(ct);
+        if (runCommand?.StartsWith("RUN-CANCEL-", StringComparison.Ordinal) == true)
+            cancellationStage = runCommand["RUN-CANCEL-".Length..];
+        else if (runCommand != "RUN")
+            throw new InvalidOperationException("Expected operation start after GUI readiness.");
         reportStage("caller-persisted-session-query");
         var query = await diagnostics.RunAsync("caller-persisted-session-query",
             () => window.EntityBroker.EntityRepository.DataAccessLayer.QueryAsync(new QueryRequest
@@ -476,7 +675,8 @@ internal static class Program
             () => window.EntityBroker.GetEntitiesAsync([persisted.EntityId], ct))).Single();
         var registry = window.TransportComposition?.TransportFactoryRegistry
             ?? throw new InvalidOperationException("Caller production transport was not initialized.");
-        var stalled = childAttachment ? null : new OneShotStalledProfileRegistry(registry);
+        var stalled = childAttachment ? null : new OneShotStalledProfileRegistry(
+            registry, cancellationStage == "retry");
         var failedChildTransport = childAttachment ? new OneShotFailedChildRegistry(registry) : null;
         var clock = new FakeTimeProvider();
         reportStage("caller-shortcut-construction");
@@ -487,11 +687,10 @@ internal static class Program
             new DeferredTrustedExecutorSelector(),
             chats, new AgentSessionOwnerDecisionProvider(), stalled ?? (ITransportFactoryRegistry?)failedChildTransport ?? registry,
             action => { action(); return Task.CompletedTask; },
-            loadingDeadline: TimeSpan.FromSeconds(90),
             timeProvider: clock,
             stageDeadline: TimeSpan.FromSeconds(45)));
-        await using var handlerLifetime = new DiagnosticAsyncLifetime(
-            handler, cleanup, "caller-shortcut-shutdown");
+        resources.Add(new DiagnosticAsyncLifetime(
+            handler, cleanup, "caller-shortcut-shutdown"));
         try
         {
         reportStage("caller-tab-open");
@@ -518,6 +717,12 @@ internal static class Program
             if (!childAttachment)
             {
                 await stalled!.Entered.WaitAsync(ct);
+                if (cancellationStage == "attach")
+                {
+                    await CancelAtGateAsync("attach");
+                    stalled.Release();
+                    ct.ThrowIfCancellationRequested();
+                }
                 clock.Advance(TimeSpan.FromSeconds(45));
             }
             await terminal.Task.WaitAsync(ct);
@@ -544,6 +749,13 @@ internal static class Program
                 if (!await handler.Handle(window, Shortcut.Open, entity)
                     || tab.State != AgentTabState.Loading)
                     throw new InvalidOperationException("Failed tab did not retry through the shortcut.");
+                if (cancellationStage == "retry")
+                {
+                    await stalled.RetryEntered.WaitAsync(ct);
+                    await CancelAtGateAsync("retry");
+                    stalled.ReleaseRetry();
+                    ct.ThrowIfCancellationRequested();
+                }
                 await terminal.Task.WaitAsync(ct);
             }
             finally
@@ -556,14 +768,28 @@ internal static class Program
             || tab.Agent?.AgentChat is not RemoteAgentChat chat)
             throw new InvalidOperationException("Caller tab failed to open the persisted remote route.");
         Console.WriteLine("TAB Ready remote");
+        if (cancellationStage == "gui-disposal")
+        {
+            window.WorkspacePanes.First().Tabs.Add(new CallbackWorkspaceTab(async () =>
+            {
+                await CancelAtGateAsync("gui-disposal");
+                await ResumeCleanupOnDispatcherAsync();
+            })
+            {
+                Id = "fixture-cleanup",
+                Title = "Fixture cleanup",
+            });
+            diagnostics.Complete();
+            return;
+        }
         if (childAttachment)
         {
-            var command = await Console.In.ReadLineAsync(ct);
+            var command = await commands.ReadLineAsync(ct);
             if (command is not ("OPEN-CHILD" or "OPEN-CHILD-FAILURE"))
                 throw new InvalidOperationException("Expected the fixture child open command.");
             reportStage("caller-child-attachment");
             await VerifyChildAttachmentAsync(window, tab, chat, failedChildTransport!,
-                command == "OPEN-CHILD-FAILURE", ct);
+                command == "OPEN-CHILD-FAILURE", commands, reportStage, ct);
         }
         if (startupFailure)
         {
@@ -622,12 +848,13 @@ internal static class Program
             diagnostics.CaptureFailure(error, cleanup);
             throw;
         }
+        }
     }
 
     private static async Task VerifyChildAttachmentAsync(
         MainWindowViewModel window, AgentSessionWorkspaceTabViewModel tab,
         RemoteAgentChat parent, OneShotFailedChildRegistry failedChildTransport,
-        bool failFirst, CancellationToken ct)
+        bool failFirst, SplitRoleCommands commands, Action<string> reportStage, CancellationToken ct)
     {
         var projected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void OnSubagentsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs args)
@@ -641,6 +868,7 @@ internal static class Program
         {
             OnSubagentsChanged(null, new System.Collections.Specialized.NotifyCollectionChangedEventArgs(
                 System.Collections.Specialized.NotifyCollectionChangedAction.Reset));
+            reportStage("caller-child-projection");
             await projected.Task.WaitAsync(ct);
         }
         finally
@@ -652,7 +880,9 @@ internal static class Program
         {
             failedChildTransport.Arm();
             view.NavigateToAgent("fixture-child");
+            reportStage("caller-child-failed-attachment");
             await view.WaitForRemoteChildAsync("fixture-child").WaitAsync(ct);
+            reportStage("caller-child-descriptor-before-retry");
             var descriptorBeforeRetry = await parent.OpenSubagentAsync("fixture-child", ct);
             if (failedChildTransport.FailureCount != 1
                 || !failedChildTransport.FailedTransportDisposed
@@ -666,8 +896,10 @@ internal static class Program
                 throw new InvalidOperationException("Child transport loss did not show a retryable child-only error.");
             Console.WriteLine("CHILD failed " + descriptorBeforeRetry.AgentSessionId
                 + " retryable no-slot no-parent-transcript");
-            if (await Console.In.ReadLineAsync(ct) != "RETRY-CHILD")
+            reportStage("caller-child-retry-command");
+            if (await commands.ReadLineAsync(ct) != "RETRY-CHILD")
                 throw new InvalidOperationException("Expected child retry.");
+            reportStage("caller-child-descriptor-after-failure");
             var descriptorAfterFailure = await parent.OpenSubagentAsync("fixture-child", ct);
             if (descriptorAfterFailure.AgentSessionId != descriptorBeforeRetry.AgentSessionId
                 || descriptorAfterFailure.OwnershipGeneration != descriptorBeforeRetry.OwnershipGeneration
@@ -675,6 +907,7 @@ internal static class Program
                 throw new InvalidOperationException("Child owner changed following transport loss.");
         }
         view.NavigateToAgent("fixture-child");
+        reportStage("caller-child-attachment-result");
         await view.WaitForRemoteChildAsync("fixture-child").WaitAsync(ct);
         var slot = view.SubAgentsContainer.Slots.Single();
         var child = slot.SubAgentViewModel.AgentChat as RemoteAgentChat
@@ -693,7 +926,9 @@ internal static class Program
             throw new InvalidOperationException("The composed child viewer did not render its own transcript.");
         Console.WriteLine("CHILD rendered " + childId + " viewer-1");
 
+        reportStage("caller-child-view-release");
         await view.DisposeViewResourcesAsync();
+        reportStage("caller-child-reopen-descriptor");
         var descriptor = await parent.OpenSubagentAsync("fixture-child", ct);
         if (descriptor.AgentSessionId != childId)
             throw new InvalidOperationException("The child owner changed after viewer release.");
@@ -701,15 +936,17 @@ internal static class Program
             $$"""{"type":"user-computer-profile","entity-id":"{{descriptor.OwningProfileEntityId}}"}""");
         var registry = window.TransportComposition?.TransportFactoryRegistry
             ?? throw new InvalidOperationException("The caller production transport is unavailable.");
+        reportStage("caller-child-reopen-transport");
         var transport = await registry.ConnectToAsync(profile.RootElement, ct);
         var client = new RemoteAgentSessionClient(transport);
+        reportStage("caller-child-reopen-attachment");
         await using var reopened = await RemoteAgentChat.AttachAsync(new RemoteAgentChatAttachOptions
         {
             Client = client,
             ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
             OpenRequest = new AgentSessionOpenRequest
             {
-                ProtocolVersion = 1,
+                ProtocolVersion = Phantom.Workspaces.Llm.Remote.AgentSessionProtocol.Version,
                 AgentSessionId = descriptor.AgentSessionId,
                 ExpectedOwningProfileEntityId = descriptor.OwningProfileEntityId,
                 ExpectedOwnershipGeneration = descriptor.OwnershipGeneration,
@@ -723,6 +960,7 @@ internal static class Program
                 .Any(text => text.Text == "child persisted answer")))
             throw new InvalidOperationException("Re-attaching did not confirm child viewer release.");
         Console.WriteLine("CHILD reopened " + childId + " viewer-1");
+        reportStage("caller-child-reopen-detach");
         await reopened.DetachAsync(ct);
         if (!parent.IsConnected)
             throw new InvalidOperationException("Closing the child viewer terminated the parent owner.");
@@ -854,7 +1092,17 @@ internal static class Program
 
     private sealed class FixtureApplication : Application;
 
-    private sealed class OneShotStalledProfileRegistry(ITransportFactoryRegistry inner)
+    private sealed class CallbackAsyncLifetime(Func<ValueTask> dispose) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => dispose();
+    }
+
+    private sealed class CallbackWorkspaceTab(Func<ValueTask> dispose) : WorkspaceTabViewModel
+    {
+        public override ValueTask DisposeAsync() => dispose();
+    }
+
+    private sealed class OneShotStalledProfileRegistry(ITransportFactoryRegistry inner, bool stallRetry = false)
         : ITransportFactoryRegistry
     {
         private readonly TaskCompletionSource<ITransport> release =
@@ -864,8 +1112,12 @@ internal static class Program
         private readonly TaskCompletionSource disposed =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int attempts;
+        private readonly TaskCompletionSource retryEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource retryRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal Task Entered => this.entered.Task;
+        internal Task RetryEntered => this.retryEntered.Task;
+        internal void ReleaseRetry() => this.retryRelease.TrySetResult();
         internal Task LateTransportDisposed => this.disposed.Task;
         internal void Release() => this.release.TrySetResult(this.pending
             ?? throw new InvalidOperationException("No pending transport."));
@@ -876,7 +1128,14 @@ internal static class Program
         public async Task<ITransport> ConnectToAsync(JsonElement descriptor, CancellationToken ct = default)
         {
             var transport = await inner.ConnectToAsync(descriptor, ct);
-            if (Interlocked.Increment(ref this.attempts) != 1)
+            var attempt = Interlocked.Increment(ref this.attempts);
+            if (attempt == 2 && stallRetry)
+            {
+                this.retryEntered.TrySetResult();
+                await this.retryRelease.Task;
+                return transport;
+            }
+            if (attempt != 1)
                 return transport;
             this.pending = new DisposalObservedTransport(transport, this.disposed);
             this.entered.TrySetResult();

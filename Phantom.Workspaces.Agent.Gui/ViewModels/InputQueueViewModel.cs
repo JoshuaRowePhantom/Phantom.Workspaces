@@ -808,7 +808,8 @@ public sealed class InputQueueViewModel : ViewModelBase
 
     private AgentInputQueueSnapshot[] GetVisibleQueues()
         => this.CurrentSnapshot.Queues
-            .Where(queue => !string.Equals(queue.QueueId, this.hiddenBuiltInQueueId, StringComparison.Ordinal))
+            .Where(queue => queue.Items.Length > 0
+                || !string.Equals(queue.QueueId, this.hiddenBuiltInQueueId, StringComparison.Ordinal))
             .ToArray();
 
     private AgentInputQueuesSnapshot CurrentSnapshot

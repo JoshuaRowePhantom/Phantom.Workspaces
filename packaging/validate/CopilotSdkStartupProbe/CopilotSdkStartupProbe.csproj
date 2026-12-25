@@ -6,6 +6,8 @@
     <CopilotSkipCliDownload>true</CopilotSkipCliDownload>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\..\..\Phantom.Workspaces.Testing.Storage\Phantom.Workspaces.Testing.Storage.csproj" />
     <PackageReference Include="GitHub.Copilot.SDK" />
+    <Compile Include="..\..\..\Phantom.Workspaces.Testing\SyntheticCopilotEnvironment.cs" Link="SyntheticCopilotEnvironment.cs" />
   </ItemGroup>
 </Project>

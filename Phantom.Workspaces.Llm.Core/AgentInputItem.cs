@@ -12,6 +12,7 @@ public sealed record AgentInputItem
     public string ItemId { get; init; } = Guid.NewGuid().ToString("n");
 
     public required ChatMessage[] Messages { get; init; }
+    public AgentInputDeliveryState DeliveryState { get; init; }
 
     public AgentChatSession? ResetSession { get; init; }
 

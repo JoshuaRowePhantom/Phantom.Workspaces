@@ -532,12 +532,12 @@ public sealed class RemoteExecutionContainmentMatrixTests
 
     private sealed class MatrixRuntimeFiles : IDisposable
     {
+        private readonly Phantom.Workspaces.Testing.TempDirectory directory =
+            Phantom.Workspaces.Testing.TempDirectory.ForTest("containment");
+
         public MatrixRuntimeFiles()
         {
-            Root = Path.Combine(
-                Environment.CurrentDirectory,
-                "TestResults",
-                $"remote-containment-{Guid.NewGuid():N}");
+            Root = this.directory.Path;
             RemoteBaseDirectory = Path.Combine(Root, "remote-host");
             CallerLaunchRoot = Path.Combine(Root, "caller-host", "launch");
             RemoteLaunchRoot = Path.Combine(RemoteBaseDirectory, "launch");
@@ -554,6 +554,6 @@ public sealed class RemoteExecutionContainmentMatrixTests
         public string CallerLaunchRoot { get; }
         public string RemoteLaunchRoot { get; }
 
-        public void Dispose() => Directory.Delete(Root, recursive: true);
+        public void Dispose() => this.directory.Dispose();
     }
 }

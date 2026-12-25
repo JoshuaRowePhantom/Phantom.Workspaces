@@ -1,5 +1,27 @@
 # Remote Agent Sessions
 
+## Current wire compatibility
+
+The attach protocol uses coordinated **version 3** on both the owning host and the
+client. Version 3 adds live frozen tool-body delivery and authoritative execution
+activity. Earlier peers are rejected during handshake; deploy the host and client
+together. This does not change the durable chat-history schema or the SDK/CLI pins.
+
+Running baselines carry the run revision and ordered message/content occurrence
+tokens. The owning publication worker forwards `streaming-delta` envelopes with
+only changed metadata, leaves and structural operations. The receiver decodes
+those leaves off its foreground owner and retains untouched message/content
+occurrences. Repeated revisions are ignored before projection; a forward revision
+gap closes the failed attachment and requires an authoritative attach snapshot
+without a replay cursor, not another tool execution.
+
+Explicit snapshot sources still use `streaming-updated`. Reading, freezing and
+transmitting an unversioned full snapshot costs its complete input size per
+snapshot; it is a compatibility boundary, not the optimized provider path.
+Initial attachment, declared reset/reconnect and final completion are full-state
+boundaries. Tokens and revisions are transient run ownership, never persisted
+message identifiers.
+
 ## Problem statement
 
 An agent session currently runs in the Phantom.Workspaces process that opens it. The product has lower-level remote chat-client and component-routing designs, but it has no implemented protocol for a UI to attach to an already-running remote `AgentChat`. It also lacks a coherent rule for combining remote ownership with MXC process containment.
@@ -18,7 +40,7 @@ These are orthogonal decisions. A proxy connection is not a sandbox, and an MXC-
 
 ### Status and compatibility
 
-- Full-remote `AgentChat` ownership and the `attach-agent-session` proxy protocol are **designed here but are not implemented**.
+- The current `attach-agent-session` wire implementation uses the versioned ownership and delta contract above; the sections below retain the original topology requirements.
 - `ChatClientOverTransport`, `ChatClientTransportSession`, and the split-client design in [`remote-chat-client-session.md`](remote-chat-client-session.md) are reusable lower-level mechanisms. They remote an `IChatClient`/Copilot session, not a complete running `AgentChat`, and must not be described as an existing full-session attach implementation.
 - Existing local sessions and legacy session entities must remain usable.
 - The new protocol must use the existing `ITransport` / message-channel infrastructure rather than creating a second network stack.

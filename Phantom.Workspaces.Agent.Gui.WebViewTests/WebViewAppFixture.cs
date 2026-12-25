@@ -1,9 +1,10 @@
 using System;
-using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Gui.Shared.Controls;
 
 namespace Phantom.Workspaces.Agent.Gui.WebViewTests;
 
@@ -14,61 +15,28 @@ namespace Phantom.Workspaces.Agent.Gui.WebViewTests;
 /// application manifest with a supported-OS list (see <c>app.manifest</c>). All UI work runs through
 /// <see cref="InvokeAsync"/>; tests synchronize on WebView events (no timing waits).
 /// </summary>
-public sealed class WebViewAppFixture : IDisposable
+public sealed class WebViewAppFixture : IAsyncLifetime
 {
-    private readonly Thread thread;
-    private readonly CancellationTokenSource cancellation = new();
+    internal NativeWebViewTestHost Host { get; } = new(WebViewTestCollection.Name,
+        options => AppBuilder.Configure(() => new WebViewTestApplication(options)));
 
-    public WebViewAppFixture()
-    {
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        this.thread = new Thread(() =>
-        {
-            AppBuilder.Configure<WebViewTestApplication>()
-                .UsePlatformDetect()
-                .UseSkia()
-                .SetupWithoutStarting();
-            started.SetResult();
-            Dispatcher.UIThread.MainLoop(this.cancellation.Token);
-        })
-        {
-            IsBackground = true,
-            Name = "WebViewTestUIThread",
-        };
-        this.thread.SetApartmentState(ApartmentState.STA);
-        this.thread.Start();
-        started.Task.Wait(TimeSpan.FromSeconds(60));
-    }
+    public ValueTask InitializeAsync() => this.Host.InitializeAsync();
 
     /// <summary>Runs <paramref name="action"/> on the Avalonia UI thread and awaits its completion.</summary>
     public Task InvokeAsync(Func<Task> action)
+        => this.Host.InvokeAsync(action);
+
+    public ValueTask DisposeAsync() => this.Host.DisposeAsync();
+
+    private sealed class WebViewTestApplication(NativeWebViewHostOptions options) : Application, INativeWebViewHost
     {
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Dispatcher.UIThread.Post(async () =>
+        public NativeWebViewHostOptions NativeWebViewOptions => options;
+
+        public override void Initialize()
         {
-            try
-            {
-                await action();
-                completion.SetResult();
-            }
-            catch (Exception exception)
-            {
-                completion.SetException(exception);
-            }
-        });
-        return completion.Task;
-    }
-
-    public void Dispose()
-    {
-        this.cancellation.Cancel();
-        this.thread.Join(TimeSpan.FromSeconds(5));
-        this.cancellation.Dispose();
-    }
-
-    private sealed class WebViewTestApplication : Application
-    {
-        public override void Initialize() => this.Styles.Add(new FluentTheme());
+            this.Styles.Add(new FluentTheme());
+            this.Styles.Add(new global::Dock.Avalonia.Themes.Fluent.DockFluentTheme { CacheDocumentTabContent = true });
+        }
     }
 }
 

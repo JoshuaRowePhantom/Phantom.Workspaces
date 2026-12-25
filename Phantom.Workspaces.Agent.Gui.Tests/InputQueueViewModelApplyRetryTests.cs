@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentSchema;
 using Microsoft.Extensions.AI;
 using Phantom.Workspaces.Agent.Gui.ViewModels;
@@ -156,29 +157,81 @@ public sealed class InputQueueViewModelApplyRetryTests
     }
 
     [Fact]
-    public async Task UpdateQueueItem_AfterSaveEdit_PersistsEditedTextToUnderlyingAgentInputQueue()
+    public Task UpdateQueueItem_AfterSaveEdit_PersistsEditedTextToUnderlyingAgentInputQueue() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
     {
         // Regression coverage for the diagnose-unrelated-test-failure comment on #1485: the
         // failing HandleEditKey_Enter_SavesEditAndExitsEditMode assertion reads through the
         // underlying AgentInputQueue.Items, so verify the full data-flow from
         // InputQueueEntryViewModel.SaveEdit through UpdateQueueItem(string,string,string) to
         // the AgentInputQueue mutation lands the new text.
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "edited";
 
-        entry.SaveEdit();
+        await fixture.ChangeAsync(
+            entry.SaveEdit,
+            snapshot => InputQueueForegroundFixture.ReadText(snapshot.Queues.Single(q => q.QueueId == queue.Queue.QueueId).Items.Single()) == "edited");
+        await InputQueueForegroundFixture.WaitForEditCompletionAsync(entry);
 
         Assert.False(entry.IsEditing);
         var underlyingItem = Assert.Single(queue.Items);
         Assert.Equal("edited", underlyingItem.Text);
         Assert.Equal("edited", string.Concat(
             underlyingItem.Messages.SelectMany(m => m.Contents).OfType<TextContent>().Select(t => t.Text)));
-    }
+    });
+
+    [Fact]
+    public Task SendQueueItemImmediately_AppliedEdit_MovesSameItemWithEditedContents() =>
+        InputQueueForegroundFixture.RunAsync(CreateTestAgentDefinition(), async fixture =>
+    {
+        var chat = fixture.Chat;
+        var model = fixture.CreateViewModel();
+        chat.QueueManager.SetQueueHeld(chat.DefaultInputQueue, held: true);
+        await fixture.AppendAsync(model, chat.DefaultInputQueue.Queue.QueueId, "ahead");
+        var aheadId = Assert.Single(chat.DefaultInputQueue.Items).ItemId;
+        var source = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
+        await fixture.AppendAsync(model, source.Queue.QueueId, "original");
+        var entry = Assert.Single(model.Queues.Single(q => q.QueueId == source.Queue.QueueId).Items);
+        var beforeRevision = fixture.Queues.Snapshot.Revision;
+        var publications = new List<AgentInputQueuesSnapshot>();
+        void Changed(object? sender, EventArgs args) =>
+            publications.Add(Assert.IsType<AgentInputQueuesChangedEventArgs>(args).Snapshot);
+        fixture.Queues.Changed += Changed;
+        try
+        {
+            entry.EditCommand.Execute(null);
+            entry.EditText = "edited";
+            await fixture.ChangeAsync(
+                entry.SaveAndSendImmediately,
+                snapshot => snapshot.Queues.Single(q => q.QueueId == source.Queue.QueueId).Items.IsEmpty
+                    && snapshot.Queues.Single(q => q.IsDefault).Items.Any(i => i.ItemId == entry.ItemId));
+            await InputQueueForegroundFixture.WaitForEditCompletionAsync(entry);
+        }
+        finally
+        {
+            fixture.Queues.Changed -= Changed;
+        }
+
+        Assert.Equal(new[] { beforeRevision + 1, beforeRevision + 2 }, publications.Select(p => p.Revision));
+        var edited = Assert.Single(publications[0].Queues.Single(q => q.QueueId == source.Queue.QueueId).Items);
+        Assert.Equal(entry.ItemId, edited.ItemId);
+        Assert.Equal("edited", InputQueueForegroundFixture.ReadText(edited));
+        var destination = publications[1].Queues.Single(q => q.IsDefault).Items;
+        Assert.Equal(new[] { aheadId, entry.ItemId }, destination.Select(i => i.ItemId));
+        Assert.Equal("edited", InputQueueForegroundFixture.ReadText(destination[1]));
+        Assert.True(JsonElement.DeepEquals(
+            JsonSerializer.SerializeToElement(edited.Messages, AIJsonUtilities.DefaultOptions),
+            JsonSerializer.SerializeToElement(destination[1].Messages, AIJsonUtilities.DefaultOptions)));
+        Assert.Empty(source.Items);
+        Assert.False(entry.IsEditing);
+        Assert.Equal(new[] { aheadId, entry.ItemId }, chat.DefaultInputQueue.Items.Select(i => i.ItemId));
+        Assert.Empty(chat.History);
+    });
 
     [Fact]
     public async Task RefreshQueues_ConcurrentDispatch_DoesNotDuplicateQueueGroups()

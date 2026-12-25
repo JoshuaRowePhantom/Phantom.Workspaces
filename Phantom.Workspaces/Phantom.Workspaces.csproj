@@ -1,4 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\Shortcuts\vscode.png" />
+    <Content Include="Assets\Shortcuts\NOTICE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -102,7 +106,7 @@
   <Import Project="..\scripts\CopilotWrapperPrerequisiteLease.targets" />
   <Target Name="ValidatePreparedCopilotPayload"
           BeforeTargets="PublishCopilotWrapperLoose;PublishCopilotRuntimeLoose;PublishMxcRuntimeLoose"
-          Condition="'$(UsePreparedCopilotPayloadForTests)' != '' Or '$(PreparedCopilotPayloadCacheRoot)' != '' Or '$(PreparedCopilotPayloadDirectory)' != '' Or '$(PreparedCopilotPayloadFingerprint)' != '' Or '$(PreparedCopilotPayloadConfiguration)' != '' Or '$(PreparedCopilotPayloadRuntimeIdentifier)' != '' Or '$(PreparedCopilotPayloadManifestSha256)' != '' Or '$(PreparedCopilotWrapperSha256)' != '' Or '$(PreparedCopilotCliSha256)' != '' Or '$(PreparedCopilotSdkWrapperSha256)' != '' Or '$(PreparedCopilotRuntimeSha256)' != '' Or '$(PreparedCopilotNodeSha256)' != '' Or '$(PreparedCopilotLicenseSha256)' != '' Or '$(PreparedMxcFfiSha256)' != '' Or '$(PreparedPlmSha256)' != '' Or '$(PreparedMxcLicenseSha256)' != '' Or '$(SimulateMissingCopilotWrapperChildOutputForTests)' != '' Or '$(UsePreparedCopilotPayload)' != '' Or '$(RequirePreparedCopilotWrapper)' != '' Or '$(CopilotWrapperPreparedExecutable)' != '' Or '$(CopilotWrapperPreparedConfiguration)' != '' Or '$(CopilotWrapperPreparedRuntimeIdentifier)' != ''">
+          Condition="'$(UsePreparedCopilotPayloadForTests)' != '' Or '$(PreparedCopilotPayloadProjectDirectory)' != '' Or '$(PreparedCopilotPayloadCacheRoot)' != '' Or '$(PreparedCopilotPayloadDirectory)' != '' Or '$(PreparedCopilotPayloadFingerprint)' != '' Or '$(PreparedCopilotPayloadConfiguration)' != '' Or '$(PreparedCopilotPayloadRuntimeIdentifier)' != '' Or '$(PreparedCopilotPayloadManifestSha256)' != '' Or '$(PreparedCopilotWrapperSha256)' != '' Or '$(PreparedCopilotCliSha256)' != '' Or '$(PreparedCopilotSdkWrapperSha256)' != '' Or '$(PreparedCopilotRuntimeSha256)' != '' Or '$(PreparedCopilotNodeSha256)' != '' Or '$(PreparedCopilotLicenseSha256)' != '' Or '$(PreparedMxcFfiSha256)' != '' Or '$(PreparedPlmSha256)' != '' Or '$(PreparedMxcLicenseSha256)' != '' Or '$(SimulateMissingCopilotWrapperChildOutputForTests)' != '' Or '$(UsePreparedCopilotPayload)' != '' Or '$(RequirePreparedCopilotWrapper)' != '' Or '$(CopilotWrapperPreparedExecutable)' != '' Or '$(CopilotWrapperPreparedConfiguration)' != '' Or '$(CopilotWrapperPreparedRuntimeIdentifier)' != ''">
     <Error Condition="'$(UsePreparedCopilotPayload)' != '' Or '$(RequirePreparedCopilotWrapper)' != '' Or '$(CopilotWrapperPreparedExecutable)' != '' Or '$(CopilotWrapperPreparedConfiguration)' != '' Or '$(CopilotWrapperPreparedRuntimeIdentifier)' != ''"
            Text="Legacy prepared Copilot properties are unsafe and are not supported." />
     <Error Condition="'$(UsePreparedCopilotPayloadForTests)' != 'true'"
@@ -112,12 +116,14 @@
     <Error Condition="'$(NoBuild)' != 'true'"
            Text="Prepared Copilot payload inputs may only be used by a build-free target invocation with NoBuild=true." />
     <PropertyGroup>
+      <_PreparedCopilotPayloadExpectedProjectDirectory Condition="'$(PreparedCopilotPayloadProjectDirectory)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\Phantom.Workspaces.Install.Tests'))</_PreparedCopilotPayloadExpectedProjectDirectory>
+      <_PreparedCopilotPayloadExpectedProjectDirectory Condition="'$(PreparedCopilotPayloadProjectDirectory)' != ''">$(PreparedCopilotPayloadProjectDirectory)</_PreparedCopilotPayloadExpectedProjectDirectory>
       <_PreparedCopilotPayloadExpectedCacheRoot Condition="'$(PreparedCopilotPayloadCacheRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\Phantom.Workspaces.Install.Tests\obj\mxcw'))</_PreparedCopilotPayloadExpectedCacheRoot>
       <_PreparedCopilotPayloadExpectedCacheRoot Condition="'$(PreparedCopilotPayloadCacheRoot)' != ''">$(PreparedCopilotPayloadCacheRoot)</_PreparedCopilotPayloadExpectedCacheRoot>
     </PropertyGroup>
     <HoldCopilotWrapperPrerequisiteLease
         CacheRoot="$(_PreparedCopilotPayloadExpectedCacheRoot)"
-        ProjectDirectory="$(MSBuildProjectDirectory)\..\Phantom.Workspaces.Install.Tests" />
+        ProjectDirectory="$(_PreparedCopilotPayloadExpectedProjectDirectory)" />
     <Error Condition="'$(PreparedCopilotPayloadDirectory)' == '' Or !$([System.IO.Path]::IsPathFullyQualified('$(PreparedCopilotPayloadDirectory)')) Or !Exists('$(PreparedCopilotPayloadDirectory)')"
            Text="The prepared Copilot payload directory does not exist at '$(PreparedCopilotPayloadDirectory)'." />
     <Error Condition="'$(PreparedCopilotPayloadConfiguration)' != '$(Configuration)'"
@@ -416,6 +422,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Phantom.Workspaces.Tests" />
+    <InternalsVisibleTo Include="Phantom.Workspaces.IntegrationTests" />
     <InternalsVisibleTo Include="Phantom.Workspaces.Tools.Tests" />
     <InternalsVisibleTo Include="DynamicProxyGenAssembly2" />
   </ItemGroup>

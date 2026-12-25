@@ -13,7 +13,7 @@ namespace Phantom.Workspaces.Tests;
 /// <see cref="NewAgentSelectionViewModel"/> tab hosting the shared manifest-parameter component in
 /// the workspace's own pane.
 /// </summary>
-public sealed class NewAgentOnWorkspaceShortcutHandlerTests
+public sealed class NewAgentOnWorkspaceShortcutHandlerTests : MainGuiTest
 {
     private const string WorkspaceEntityId = "e1461001-0000-4000-8000-000000000001";
 

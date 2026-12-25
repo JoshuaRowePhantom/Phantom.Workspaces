@@ -47,7 +47,7 @@ public sealed partial class CopilotWrapperNestedPublishTests
             Assert.Contains("in use", result.StandardOutput + result.StandardError,
                 StringComparison.OrdinalIgnoreCase);
             Assert.True(File.Exists(fixture.PointerFile));
-            Assert.Equal(3, Directory.GetDirectories(fixture.CacheRoot).Length);
+            Assert.Equal(4, Directory.GetDirectories(fixture.CacheRoot).Length);
         }
         Assert.Equal(0, (await fixture.CleanProjectAsync()).ExitCode);
         fixture.AssertRemoved();
@@ -224,11 +224,9 @@ public sealed partial class CopilotWrapperNestedPublishTests
     {
         using var fixture = new CacheCleanFixture();
         fixture.AddEntries();
-        var externalBase = Path.Combine(
-            MxcRepositoryTestSupport.Root.FullName, "TestResults",
-            $"external clean {Guid.NewGuid():N}");
+        using var external = new MxcRepositoryTestSupport.TestDirectory();
+        var externalBase = Path.Combine(external.Path, "external clean");
         Directory.CreateDirectory(externalBase);
-        try
         {
             var result = await MxcRepositoryTestSupport.InvokeAsync(
                 "dotnet", "clean",
@@ -240,10 +238,6 @@ public sealed partial class CopilotWrapperNestedPublishTests
             Assert.True(File.Exists(fixture.PointerFile));
             Assert.True(File.Exists(fixture.OutsideFile));
             fixture.AssertEntriesPresent();
-        }
-        finally
-        {
-            Directory.Delete(externalBase, true);
         }
     }
 
@@ -259,7 +253,7 @@ public sealed partial class CopilotWrapperNestedPublishTests
             var result = await fixture.CleanProjectAsync();
             Assert.NotEqual(0, result.ExitCode);
             Assert.True(Directory.Exists(fixture.CacheRoot));
-            Assert.Equal(3, Directory.GetDirectories(fixture.CacheRoot).Length);
+            Assert.Equal(4, Directory.GetDirectories(fixture.CacheRoot).Length);
             Assert.True(File.Exists(fixture.PointerFile));
         }
         Assert.Equal(0, (await fixture.CleanProjectAsync()).ExitCode);
@@ -269,10 +263,30 @@ public sealed partial class CopilotWrapperNestedPublishTests
     [Trait("Category", "SlowLayout")]
     public async Task CopilotWrapperPrerequisite_CleanThenTest_RecreatesValidatedCache()
     {
+        using var contract = System.Text.Json.JsonDocument.Parse(
+            MxcRepositoryTestSupport.Read("scripts", "cold-publish-test-contract.json"));
+        var budgets = contract.RootElement;
+        using var lifecycle = new CancellationTokenSource(
+            TimeSpan.FromSeconds(budgets.GetProperty("LifecycleSeconds").GetInt32()));
+        using var evidence = new MxcRepositoryTestSupport.TestDirectory();
+        MxcRepositoryTestSupport.InvocationOptions Stage(string name, string budget)
+        {
+            Console.WriteLine($"Cold publish stage: {name}; limit {budgets.GetProperty(budget).GetInt32()}s");
+            return new MxcRepositoryTestSupport.InvocationOptions
+            {
+                Timeout = TimeSpan.FromSeconds(budgets.GetProperty(budget).GetInt32()),
+                CancellationToken = lifecycle.Token,
+                StandardOutputObserver = line => Console.WriteLine($"[{name}] {line}"),
+                BeforeTimeoutCleanupAsync = (members, cancellation) =>
+                    NativeTimeoutEvidence.CaptureAsync(members, name,
+                        Path.Combine(evidence.Path, name),
+                        cancellation)
+            };
+        }
         using var fixture = new CacheCleanFixture();
         fixture.AddEntries();
-        Assert.Equal(0, (await fixture.CleanProjectAsync()).ExitCode);
-        var result = await fixture.PrepareAsync();
+        Assert.Equal(0, (await fixture.CleanProjectAsync(Stage("initial clean", "CleanSeconds"))).ExitCode);
+        var result = await fixture.PrepareAsync(Stage("cold production preparation", "PrepareSeconds"));
         Assert.True(result.ExitCode == 0, result.StandardOutput + result.StandardError);
         var cacheDirectory = File.ReadAllText(fixture.PointerFile).Trim();
         Assert.Equal(fixture.CacheRoot, Path.GetDirectoryName(cacheDirectory),
@@ -298,13 +312,14 @@ public sealed partial class CopilotWrapperNestedPublishTests
             await using var payload = new MxcRepositoryTestSupport.TestDirectory();
             await using var artifacts = new MxcRepositoryTestSupport.TestDirectory();
             var publish = await MxcRepositoryTestSupport.InvokeAsync(
-                "dotnet", MxcRepositoryTestSupport.CreateCopilotWrapperPublishArguments(
+                "dotnet", Stage("validated wrapper publish", "PublishSeconds"),
+                MxcRepositoryTestSupport.CreateCopilotWrapperPublishArguments(
                     payload.Path, artifacts.Path, prerequisite));
             Assert.True(publish.ExitCode == 0,
                 "Custom prerequisite publish failed:" + Environment.NewLine +
                 publish.StandardOutput + Environment.NewLine + publish.StandardError);
         }
-        Assert.Equal(0, (await fixture.CleanProjectAsync()).ExitCode);
+        Assert.Equal(0, (await fixture.CleanProjectAsync(Stage("final clean", "CleanSeconds"))).ExitCode);
         fixture.AssertRemoved();
     }
 }
@@ -324,13 +339,42 @@ public sealed partial class BuildIntegrationTests
 
 internal sealed class CacheCleanFixture : IDisposable
 {
-    private readonly string projectDirectory = Path.Combine(
-        MxcRepositoryTestSupport.Root.FullName, "Phantom.Workspaces.Install.Tests");
-    private readonly string name = "c s" + Guid.NewGuid().ToString("N")[..6];
+    private readonly MxcRepositoryTestSupport.TestDirectory owner = new();
+    private readonly string projectDirectory;
+    private const string name = "c s";
     private readonly string outputDirectory;
 
     internal CacheCleanFixture()
     {
+        projectDirectory = Path.Combine(owner.Path, "project");
+        Directory.CreateDirectory(projectDirectory);
+        var source = System.Xml.Linq.XDocument.Parse(MxcRepositoryTestSupport.Read(
+            "Phantom.Workspaces.Install.Tests", "Phantom.Workspaces.Install.Tests.csproj"));
+        var targets = source.Root!.Elements("Target")
+            .Where(target => ((string?)target.Attribute("Name")) is
+                "BuildCopilotWrapperTestHost" or "PrepareCopilotWrapperTestPrerequisite" or "CleanCopilotWrapperTestPrerequisite")
+            .Select(target => new System.Xml.Linq.XElement(target)).ToArray();
+        foreach (var exec in targets.SelectMany(target => target.Descendants("Exec")))
+        {
+            var command = (string)exec.Attribute("Command")!;
+            command = command.Replace(@"$(MSBuildProjectDirectory)\..\scripts\",
+                Path.Combine(MxcRepositoryTestSupport.Root.FullName, "scripts") + Path.DirectorySeparatorChar,
+                StringComparison.Ordinal);
+            command = command.Replace("$(MSBuildProjectDirectory)\\..&quot;",
+                MxcRepositoryTestSupport.Root.FullName + "&quot;", StringComparison.Ordinal);
+            command = command.Replace("-RepositoryRoot \"$(MSBuildProjectDirectory)\\..\"",
+                $"-RepositoryRoot \"{MxcRepositoryTestSupport.Root.FullName}\"", StringComparison.Ordinal);
+            exec.SetAttributeValue("Command", command);
+        }
+        new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement("Project",
+            new System.Xml.Linq.XAttribute("Sdk", "Microsoft.NET.Sdk"),
+            new System.Xml.Linq.XElement("Import", new System.Xml.Linq.XAttribute("Project",
+                Path.Combine(MxcRepositoryTestSupport.Root.FullName, "scripts", "CopilotWrapperPrerequisiteLease.targets"))),
+            new System.Xml.Linq.XElement("PropertyGroup",
+                new System.Xml.Linq.XElement("TargetFramework", "net10.0")),
+            targets)).Save(Path.Combine(projectDirectory, "Install.Tests.csproj"));
+        File.WriteAllText(Path.Combine(projectDirectory, "Fixture.slnx"),
+            """<Solution><Project Path="Install.Tests.csproj" /></Solution>""");
         BaseDirectory = Path.Combine(projectDirectory, "obj", name);
         outputDirectory = Path.Combine(projectDirectory, "bin", name);
         CacheRoot = Path.Combine(BaseDirectory, "mxcw");
@@ -353,7 +397,7 @@ internal sealed class CacheCleanFixture : IDisposable
     {
         foreach (var name in new[]
         {
-            "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "dddddddddddddddd.staging-123"
+            "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc.staging", "dddddddddddddddd.staging-123"
         })
         {
             var entry = Path.Combine(CacheRoot, name, "prepared");
@@ -377,33 +421,32 @@ internal sealed class CacheCleanFixture : IDisposable
 
     internal Task<MxcRepositoryTestSupport.ProcessResult> CleanProjectAsync() =>
         MxcRepositoryTestSupport.InvokeAsync(
-            "dotnet", Arguments(Path.Combine("Phantom.Workspaces.Install.Tests",
-                "Phantom.Workspaces.Install.Tests.csproj")));
+            "dotnet", Arguments(Path.Combine(projectDirectory, "Install.Tests.csproj")));
+
+    internal Task<MxcRepositoryTestSupport.ProcessResult> CleanProjectAsync(
+        MxcRepositoryTestSupport.InvocationOptions options) =>
+        MxcRepositoryTestSupport.InvokeAsync(
+            "dotnet", options, Arguments(Path.Combine(projectDirectory, "Install.Tests.csproj")));
 
     internal Task<MxcRepositoryTestSupport.ProcessResult> CleanSolutionAsync() =>
         MxcRepositoryTestSupport.InvokeAsync(
-            "dotnet", Arguments("Phantom.Workspaces.slnx"));
+            "dotnet", Arguments(Path.Combine(projectDirectory, "Fixture.slnx")));
 
     internal Task<MxcRepositoryTestSupport.ProcessResult> CleanWithOutDirAsync(string outDir) =>
         MxcRepositoryTestSupport.InvokeAsync("dotnet",
-            "clean", Path.Combine("Phantom.Workspaces.Install.Tests",
-                "Phantom.Workspaces.Install.Tests.csproj"),
+            "clean", Path.Combine(projectDirectory, "Install.Tests.csproj"),
             "--nologo", "/nodeReuse:false",
             $"-p:BaseIntermediateOutputPath=obj\\{name}\\",
             $"-p:OutDir={outDir}{Path.DirectorySeparatorChar}");
 
-    internal Task<MxcRepositoryTestSupport.ProcessResult> PrepareAsync() =>
+    internal Task<MxcRepositoryTestSupport.ProcessResult> PrepareAsync(
+        MxcRepositoryTestSupport.InvocationOptions options) =>
         MxcRepositoryTestSupport.InvokeAsync("dotnet",
-            new MxcRepositoryTestSupport.InvocationOptions
-            {
-                Timeout = TimeSpan.FromMinutes(25),
-                StandardOutputObserver = line => Console.WriteLine(line)
-            },
+            options with { StorageScopePath = projectDirectory },
             [
                 "msbuild",
-                Path.Combine("Phantom.Workspaces.Install.Tests",
-                    "Phantom.Workspaces.Install.Tests.csproj"),
-                "-target:PrepareCopilotWrapperTestPrerequisite", "-nologo", "/nodeReuse:false",
+                Path.Combine(projectDirectory, "Install.Tests.csproj"),
+                "-target:PrepareCopilotWrapperTestPrerequisite", "-restore", "-nologo", "/nodeReuse:false",
                 $"-p:BaseIntermediateOutputPath=obj\\{name}\\",
                 $"-p:BaseOutputPath=bin\\{name}\\"
             ]);
@@ -419,7 +462,7 @@ internal sealed class CacheCleanFixture : IDisposable
     {
         foreach (var name in new[]
         {
-            "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "dddddddddddddddd.staging-123"
+            "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc.staging", "dddddddddddddddd.staging-123"
         })
         {
             Assert.True(File.Exists(Path.Combine(CacheRoot, name, "prepared",
@@ -429,9 +472,6 @@ internal sealed class CacheCleanFixture : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(BaseDirectory))
-            Directory.Delete(BaseDirectory, true);
-        if (Directory.Exists(outputDirectory))
-            Directory.Delete(outputDirectory, true);
+        owner.Dispose();
     }
 }

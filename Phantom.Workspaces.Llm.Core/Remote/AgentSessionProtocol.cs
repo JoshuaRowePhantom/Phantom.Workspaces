@@ -39,9 +39,18 @@ public sealed record AgentSessionOpenRequest
     public required long ExpectedOwnershipGeneration { get; init; }
     public required AgentSessionOpenIntent OpenIntent { get; init; }
     public required string AttachmentToken { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid AttachmentGenerationId { get; init; }
+    public string? DiagnosticAttempt { get; init; }
     public ReplayCursor? ReplayCursor { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AgentCanonicalDisplayResume? CanonicalDisplayResume { get; init; }
     public required IReadOnlyList<string> Capabilities { get; init; }
 }
+
+public sealed record AgentCanonicalDisplayResume(
+    Phantom.Workspaces.Llm.Interfaces.AgentDisplayHistorySnapshot Snapshot,
+    Phantom.Workspaces.Llm.Interfaces.AgentCanonicalHistoryCursor Applied);
 
 public sealed record AgentSessionStatusRequest
 {
@@ -99,7 +108,19 @@ public sealed record AgentSessionServerFrame
     public required long Sequence { get; init; }
     public ReplayCursor? ReplayResetCursor { get; internal init; }
     public required JsonElement Payload { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AgentSessionMainDeliveryStamp? MainDelivery { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AgentSessionInteractionGrant? InteractionGrant { get; init; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal RemoteToolBodyOriginBinding? ToolBodyGrant { get; init; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal RemoteLiveToolBody[]? LiveToolBodies { get; init; }
 }
+
+internal sealed record RemoteLiveToolBody(
+    Phantom.Workspaces.Llm.Interfaces.AgentDisplayToolPayloadReference Reference,
+    long CaptureVersion, JsonElement Content);
 
 internal abstract record AgentSessionCommand
 {
@@ -188,8 +209,29 @@ internal sealed record SetContinueInBackgroundCommand : AgentSessionCommand
     public required bool ContinueInBackground { get; init; }
 }
 internal sealed record DetachCommand : AgentSessionCommand { public override string Type => "detach"; }
+internal sealed record RestartViewerReadyCommand : AgentSessionCommand
+{
+    public override string Type => "restart-viewer-ready";
+}
+internal sealed record DetachIfIdleCommand : AgentSessionCommand
+{
+    public override string Type => "detach-if-idle";
+    public bool KeepAttached { get; init; }
+}
 
 internal abstract record AgentSessionServerEvent { public abstract string Type { get; } }
+internal sealed record SessionRestartStoppedEvent : AgentSessionServerEvent
+{
+    public override string Type => "session-restart-stopped";
+    public required string Message { get; init; }
+    public AgentSessionOwnerRestartRequest? Request { get; init; }
+    public AgentSessionOwnerRestartResult? Result { get; init; }
+}
+internal sealed record SessionRestartingEvent : AgentSessionServerEvent
+{
+    public override string Type => "session-restarting";
+    public required RuntimeEpoch ReplacementRuntimeEpoch { get; init; }
+}
 internal sealed record SessionStatusEvent : AgentSessionServerEvent
 {
     public override string Type => "session-status";
@@ -199,16 +241,107 @@ internal sealed record SessionSnapshotEvent : AgentSessionServerEvent
 {
     public override string Type => "session-snapshot";
     public required AgentSessionSnapshot Snapshot { get; init; }
+    public bool BoundedHistory { get; init; }
+    public RemoteDisplayHistoryBinding? DisplayHistory { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RemoteToolBodyOriginBinding? ToolBodies { get; init; }
+}
+internal sealed record RemoteDisplayHistoryRow(JsonElement Projection, long Revision, RemoteHistoryPromotion? Promotion);
+internal sealed record RemoteDisplayHistoryPromotion(int Index, RemoteDisplayHistoryRow Row);
+internal sealed record RemoteDisplayHistoryBinding(
+    string AttachmentToken,
+    Phantom.Workspaces.Llm.Interfaces.AgentDisplayHistorySnapshot Snapshot,
+    RemoteDisplayHistoryPromotion[] Promotions,
+    long DisplayGeneration = 0,
+    Guid AllocationId = default,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    Phantom.Workspaces.Llm.Interfaces.AgentCanonicalHistoryCursor? ResumeThrough = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    Guid RecoveryScopeId = default,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    CanonicalReplayRetirementAuthority? RecoveryAuthority = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    CanonicalReplayRetirementAuthority? QueryRecoveryAuthority = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool PrivateReads = false);
+internal sealed record DisplayHistoryChangedEvent : AgentSessionServerEvent
+{
+    public override string Type => "display-history-changed";
+    public required string AttachmentToken { get; init; }
+    public required string SnapshotId { get; init; }
+    public required RemoteDisplayHistoryRow[] Rows { get; init; }
+    public required System.Collections.Specialized.NotifyCollectionChangedAction Action { get; init; }
+    public int OldIndex { get; init; } = -1;
+    public int NewIndex { get; init; } = -1;
+    public int OldCount { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Phantom.Workspaces.Llm.Interfaces.AgentCanonicalHistoryCursor? Before { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Phantom.Workspaces.Llm.Interfaces.AgentCanonicalHistoryCursor? After { get; init; }
+}
+internal sealed record ProjectionCheckpointEvent : AgentSessionServerEvent
+{
+    public override string Type => "projection-checkpoint";
+}
+internal sealed record DisplayHistoryFailedEvent : AgentSessionServerEvent
+{
+    public override string Type => "display-history-failed";
+    public required string AttachmentToken { get; init; }
+    public required string SnapshotId { get; init; }
+    public required string FailureType { get; init; }
+}
+internal enum DisplayHistoryOperation { Page, Tool, Release, Changes, ToolReferences }
+internal sealed record ReadCanonicalDisplayChanges(
+    Phantom.Workspaces.Llm.Interfaces.AgentCanonicalHistoryCursor After,
+    Phantom.Workspaces.Llm.Interfaces.AgentCanonicalHistoryCursor Through);
+internal sealed record CancelDisplayReadCommand : AgentSessionCommand
+{
+    public override string Type => "cancel-display-read";
+    public required string SnapshotId { get; init; }
+    public required Guid ReadCommandId { get; init; }
+}
+internal sealed record AcquireHistoryProjectionCommand : AgentSessionCommand
+{
+    public override string Type => "acquire-history-projection";
+    public required bool BoundedHistory { get; init; }
+    public long DisplayGeneration { get; init; }
+    public Guid AllocationId { get; init; }
+}
+internal sealed record ReleaseDisplayRootCommand : AgentSessionCommand
+{
+    public override string Type => "release-display-root";
+    public required long DisplayGeneration { get; init; }
+    public required Guid AllocationId { get; init; }
+}
+internal sealed record ReleaseToolBodyOriginCommand : AgentSessionCommand
+{
+    public override string Type => "release-tool-body-origin";
+    public required string OriginId { get; init; }
+    public required Guid AllocationId { get; init; }
+}
+internal sealed record DisplayHistoryCommand : AgentSessionCommand
+{
+    public override string Type => "display-history";
+    public required string SnapshotId { get; init; }
+    public required DisplayHistoryOperation Operation { get; init; }
+    public JsonElement? Request { get; init; }
 }
 internal sealed record HistoryAppendedEvent : AgentSessionServerEvent
 {
     public override string Type => "history-appended";
     public required JsonElement Item { get; init; }
+    public RemoteHistoryPromotion? Promotion { get; init; }
 }
+internal sealed record RemoteHistoryPromotion(string RunId, long Revision, RunningMessageTokens Tokens);
 internal sealed record UsageChangedEvent : AgentSessionServerEvent
 {
     public override string Type => "usage-changed";
     public required Usage Usage { get; init; }
+}
+internal sealed record ExecutionActivityChangedEvent : AgentSessionServerEvent
+{
+    public override string Type => "execution-activity-changed";
+    public required AgentExecutionActivity Activity { get; init; }
 }
 internal sealed record AgentInformationChangedEvent : AgentSessionServerEvent
 {
@@ -227,12 +360,17 @@ internal sealed record StreamingStartedEvent : AgentSessionServerEvent
     public override string Type => "streaming-started";
     public required string RunId { get; init; }
     public required JsonElement Item { get; init; }
+    public IReadOnlyList<JsonElement>? Items { get; init; }
+    public long Revision { get; init; }
+    public IReadOnlyList<RunningMessageTokens>? Tokens { get; init; }
 }
 internal sealed record StreamingUpdatedEvent : AgentSessionServerEvent
 {
     public override string Type => "streaming-updated";
     public required string RunId { get; init; }
     public required JsonElement Update { get; init; }
+    public long Revision { get; init; }
+    public IReadOnlyList<RunningMessageTokens>? Tokens { get; init; }
 }
 internal sealed record StreamingCompletedEvent : AgentSessionServerEvent
 {
@@ -240,6 +378,7 @@ internal sealed record StreamingCompletedEvent : AgentSessionServerEvent
     public required string RunId { get; init; }
     public required JsonElement Item { get; init; }
     public IReadOnlyList<JsonElement>? Items { get; init; }
+    public IReadOnlyList<RemoteHistoryPromotion?>? Promotions { get; init; }
 }
 internal sealed record BusyChangedEvent : AgentSessionServerEvent
 {
@@ -281,6 +420,12 @@ internal sealed record ModalDismissedEvent : AgentSessionServerEvent
     public override string Type => "modal-dismissed";
     public required string ModalId { get; init; }
 }
+internal sealed record SessionRestartCapabilityChangedEvent : AgentSessionServerEvent
+{
+    public override string Type => "session-restart-capability-changed";
+    public required bool CanRestartIndependently { get; init; }
+    public string? DisabledReason { get; init; }
+}
 internal sealed record SessionRetentionChangedEvent : AgentSessionServerEvent
 {
     public override string Type => "session-retention-changed";
@@ -307,6 +452,9 @@ internal sealed record SessionTerminalEvent : AgentSessionServerEvent
 
 internal sealed record AgentSessionSnapshot
 {
+    public AgentExecutionActivity? ExecutionActivity { get; init; }
+    public bool CanRestartIndependently { get; init; }
+    public string? RestartDisabledReason { get; init; }
     public required AgentInformation Information { get; init; }
     public required Usage Usage { get; init; }
     public required AgentInputQueuesSnapshot InputQueues { get; init; }
@@ -341,10 +489,11 @@ internal sealed record RemoteAgentOperationError
 
 internal static class AgentSessionProtocolCodec
 {
-    private const int Version = 1;
+    private const int Version = AgentSessionProtocol.Version;
     private static readonly HashSet<string> KnownCapabilities = new(StringComparer.Ordinal)
     {
-        "queue", "tools", "modals", "subagents", "background", "replay",
+        "queue", "tools", "modals", "subagents", "background", "replay", "bounded-history", "main-admission-credit",
+        AgentSessionInteractionControl.Capability,
     };
     internal static readonly JsonSerializerOptions Options = CreateOptions();
 
@@ -438,6 +587,13 @@ internal static class AgentSessionProtocolCodec
             "set-tool-enabled" => typeof(SetToolEnabledCommand),
             "set-continue-in-background" => typeof(SetContinueInBackgroundCommand),
             "detach" => typeof(DetachCommand),
+            "restart-viewer-ready" => typeof(RestartViewerReadyCommand),
+            "detach-if-idle" => typeof(DetachIfIdleCommand),
+            "display-history" => typeof(DisplayHistoryCommand),
+            "cancel-display-read" => typeof(CancelDisplayReadCommand),
+            "acquire-history-projection" => typeof(AcquireHistoryProjectionCommand),
+            "release-display-root" => typeof(ReleaseDisplayRootCommand),
+            "release-tool-body-origin" => typeof(ReleaseToolBodyOriginCommand),
             _ => throw Protocol($"Unknown command discriminator '{type}'."),
         };
         var result = (AgentSessionCommand?)JsonSerializer.Deserialize(element.GetRawText(), target, Options)
@@ -470,6 +626,19 @@ internal static class AgentSessionProtocolCodec
                 ? JsonSerializer.Deserialize<ReplayCursor>(resetCursor, Options)
                 : null,
             Payload = element.GetProperty("payload").Clone(),
+            MainDelivery = element.TryGetProperty("main-delivery", out var delivery)
+                ? delivery.Deserialize<AgentSessionMainDeliveryStamp>(Options) : null,
+            InteractionGrant = element.TryGetProperty("interaction-grant", out var interactionGrant)
+                ? interactionGrant.Deserialize<AgentSessionInteractionGrant>(Options)
+                    ?? throw Protocol("Interaction admission grant is missing.")
+                : null,
+            ToolBodyGrant = element.TryGetProperty("tool-body-grant", out var bodyGrant)
+                ? bodyGrant.Deserialize<RemoteToolBodyOriginBinding>(Options)
+                    ?? throw Protocol("Tool-body admission grant is missing.")
+                : null,
+            LiveToolBodies = element.TryGetProperty("live-tool-bodies", out var liveBodies)
+                ? liveBodies.Deserialize<RemoteLiveToolBody[]>(Options)
+                    ?? throw Protocol("Live body delivery is missing.") : null,
         };
         ValidateFrame(frame);
         _ = AgentSessionProtocolEventCodec.Deserialize(frame);
@@ -486,6 +655,9 @@ internal static class AgentSessionProtocolCodec
         RequireText(value.AttachmentToken, nameof(value.AttachmentToken));
         if (!Guid.TryParseExact(value.AttachmentToken, "N", out _))
             throw Protocol("Attachment token must be a 128-bit hexadecimal value.");
+        if (value.DiagnosticAttempt is { } diagnosticAttempt
+            && !Guid.TryParseExact(diagnosticAttempt, "N", out _))
+            throw Protocol("Diagnostic attempt must be a 128-bit hexadecimal value.");
         if (value.ExpectedOwnershipGeneration < 0) throw Protocol("Ownership generation cannot be negative.");
         if (value.ReplayCursor is { } cursor && cursor.Epoch.Value == Guid.Empty)
             throw Protocol("Replay cursor epoch cannot be empty.");
@@ -494,6 +666,18 @@ internal static class AgentSessionProtocolCodec
             || value.Capabilities.Distinct(StringComparer.Ordinal).Count() != value.Capabilities.Count
             || value.Capabilities.Any(c => !KnownCapabilities.Contains(c)))
             throw Protocol("Capabilities contain an unknown, blank, or duplicate value.");
+        if (value.CanonicalDisplayResume is { } resume)
+        {
+            if (resume.Snapshot is not { } snapshot || resume.Applied is not { } applied ||
+                !value.Capabilities.Contains("bounded-history", StringComparer.Ordinal) ||
+                snapshot.AgentSessionId != value.AgentSessionId || string.IsNullOrWhiteSpace(snapshot.SnapshotId) ||
+                snapshot.CanonicalCursor is not { } cut || cut.StreamId == Guid.Empty || cut.Version < 0 ||
+                applied.StreamId != cut.StreamId || applied.Version < cut.Version ||
+                snapshot.Count < 0 || (snapshot.Count == 0 ? snapshot.LastPosition is not null :
+                    snapshot.LastPosition?.Sequence != snapshot.Count - 1 ||
+                    string.IsNullOrWhiteSpace(snapshot.LastPosition.Occurrence)))
+                throw Protocol("Canonical recovery requires its session, immutable cut and applied stream frontier.");
+        }
     }
 
     internal static class AgentSessionProtocolEventCodec
@@ -502,7 +686,7 @@ internal static class AgentSessionProtocolCodec
             RuntimeEpoch epoch, long sequence, Guid correlationId, AgentSessionServerEvent value)
             => new()
             {
-                ProtocolVersion = 1,
+                ProtocolVersion = Version,
                 Type = value.Type,
                 CorrelationId = correlationId,
                 RuntimeEpoch = epoch,
@@ -516,12 +700,19 @@ internal static class AgentSessionProtocolCodec
             {
                 "session-status" => typeof(SessionStatusEvent),
                 "session-snapshot" => typeof(SessionSnapshotEvent),
+                "session-restarting" => typeof(SessionRestartingEvent),
+                "session-restart-stopped" => typeof(SessionRestartStoppedEvent),
                 "history-appended" => typeof(HistoryAppendedEvent),
+                "display-history-changed" => typeof(DisplayHistoryChangedEvent),
+                "display-history-failed" => typeof(DisplayHistoryFailedEvent),
+                "projection-checkpoint" => typeof(ProjectionCheckpointEvent),
                 "usage-changed" => typeof(UsageChangedEvent),
+                "execution-activity-changed" => typeof(ExecutionActivityChangedEvent),
                 "agent-information-changed" => typeof(AgentInformationChangedEvent),
                 "queue-changed" => typeof(QueueChangedEvent),
                 "streaming-started" => typeof(StreamingStartedEvent),
                 "streaming-updated" => typeof(StreamingUpdatedEvent),
+                "streaming-delta" => typeof(StreamingDeltaEvent),
                 "streaming-completed" => typeof(StreamingCompletedEvent),
                 "busy-changed" => typeof(BusyChangedEvent),
                 "tools-snapshot" => typeof(ToolsSnapshotEvent),
@@ -532,6 +723,7 @@ internal static class AgentSessionProtocolCodec
                 "modal-updated" => typeof(ModalUpdatedEvent),
                 "modal-dismissed" => typeof(ModalDismissedEvent),
                 "session-retention-changed" => typeof(SessionRetentionChangedEvent),
+                "session-restart-capability-changed" => typeof(SessionRestartCapabilityChangedEvent),
                 "command-completed" => typeof(CommandCompletedEvent),
                 "operation-error" => typeof(OperationErrorEvent),
                 "session-terminal" => typeof(SessionTerminalEvent),
@@ -563,6 +755,10 @@ internal static class AgentSessionProtocolCodec
         {
             switch (value)
             {
+                case SessionRestartStoppedEvent stopped when string.IsNullOrWhiteSpace(stopped.Message):
+                    throw new RemoteAgentProtocolException("Restart stopped-state message is required.");
+                case SessionRestartingEvent restarting when restarting.ReplacementRuntimeEpoch.Value == Guid.Empty:
+                    throw new RemoteAgentProtocolException("Replacement runtime epoch is required.");
                 case SessionSnapshotEvent snapshot:
                     if (snapshot.Snapshot is null
                         || snapshot.Snapshot.History is null
@@ -610,16 +806,28 @@ internal static class AgentSessionProtocolCodec
                 case OperationErrorEvent operation:
                     Validate(operation.Error);
                     break;
-                case HistoryAppendedEvent history when history.Item.ValueKind == JsonValueKind.Undefined:
-                    throw new RemoteAgentProtocolException("History item is required.");
+                case HistoryAppendedEvent history:
+                    if (history.Item.ValueKind == JsonValueKind.Undefined)
+                        throw new RemoteAgentProtocolException("History item is required.");
+                    ValidatePromotion(history.Promotion);
+                    break;
                 case StreamingStartedEvent streaming:
                     RequireText(streaming.RunId, nameof(streaming.RunId));
                     break;
                 case StreamingUpdatedEvent streaming:
                     RequireText(streaming.RunId, nameof(streaming.RunId));
                     break;
+                case StreamingDeltaEvent streaming:
+                    streaming.Validate();
+                    break;
                 case StreamingCompletedEvent streaming:
                     RequireText(streaming.RunId, nameof(streaming.RunId));
+                    if (streaming.Promotions is { } promotions)
+                    {
+                        if (promotions.Count != (streaming.Items?.Count ?? 1))
+                            throw new RemoteAgentProtocolException("Promotion rows and tickets must align.");
+                        foreach (var promotion in promotions) ValidatePromotion(promotion);
+                    }
                     break;
                 case ModalDismissedEvent modal:
                     RequireText(modal.ModalId, nameof(modal.ModalId));
@@ -628,6 +836,17 @@ internal static class AgentSessionProtocolCodec
                     RequireText(terminal.Reason, nameof(terminal.Reason));
                     break;
             }
+        }
+
+        private static void ValidatePromotion(RemoteHistoryPromotion? promotion)
+        {
+            if (promotion is null) return;
+            RequireText(promotion.RunId, nameof(promotion.RunId));
+            if (promotion.Revision < 0 || promotion.Tokens is not { } tokens ||
+                tokens.Message.Value <= 0 || tokens.LastContent < 0 || tokens.Contents is null ||
+                tokens.Contents.Any(token => token.Value <= 0 || token.Value > tokens.LastContent) ||
+                tokens.Contents.Distinct().Count() != tokens.Contents.Count)
+                throw new RemoteAgentProtocolException("Promotion occurrence tokens are invalid.");
         }
 
         private static void Validate(RemoteAgentOperationError error)
@@ -654,6 +873,31 @@ internal static class AgentSessionProtocolCodec
         if (value.RuntimeEpoch.Value == Guid.Empty) throw Protocol("Runtime epoch cannot be empty.");
         switch (value)
         {
+            case ReleaseToolBodyOriginCommand bodyRelease:
+                RequireText(bodyRelease.OriginId, nameof(bodyRelease.OriginId));
+                if (bodyRelease.AllocationId == Guid.Empty) throw Protocol("A body release requires its granted allocation.");
+                break;
+            case AcquireHistoryProjectionCommand command when command.BoundedHistory:
+                if (command.DisplayGeneration <= 0 || command.AllocationId == Guid.Empty)
+                    throw Protocol("A display allocation requires its generation and ticket.");
+                break;
+            case ReleaseDisplayRootCommand command:
+                if (command.DisplayGeneration < 0 ||
+                    (command.DisplayGeneration == 0) != (command.AllocationId == Guid.Empty))
+                    throw Protocol("A display release requires its exact generation and ticket.");
+                break;
+            case CancelDisplayReadCommand command:
+                RequireText(command.SnapshotId, nameof(command.SnapshotId));
+                if (command.ReadCommandId == Guid.Empty)
+                    throw Protocol("A display cancellation requires its read command identity.");
+                break;
+            case DisplayHistoryCommand command:
+                RequireText(command.SnapshotId, nameof(command.SnapshotId));
+                if (!Enum.IsDefined(command.Operation) ||
+                    command.Operation != DisplayHistoryOperation.Release &&
+                    command.Request is not { ValueKind: JsonValueKind.Object })
+                    throw Protocol("A display read requires its addressed request.");
+                break;
             case CreateQueueCommand command:
                 RequireConfiguration(command.Configuration);
                 RequireRevision(command.ExpectedRevision);
@@ -738,6 +982,25 @@ internal static class AgentSessionProtocolCodec
                 || reset.Sequence >= value.Sequence))
             throw Protocol("Replay reset metadata is invalid.");
         if (value.Payload.ValueKind != JsonValueKind.Object) throw Protocol("Server frame payload must be an object.");
+        if (value.ToolBodyGrant is { } body &&
+            (body.RuntimeEpoch != value.RuntimeEpoch || body.ReadOrigin is not { } origin ||
+                string.IsNullOrWhiteSpace(origin.AttachmentToken) ||
+                string.IsNullOrWhiteSpace(origin.SnapshotId) ||
+                !origin.SnapshotId.StartsWith("tool-body:", StringComparison.Ordinal) ||
+                origin.Generation != 1 || origin.AllocationId == Guid.Empty || origin.RecoveryScopeId == Guid.Empty ||
+                origin.RecoveryAuthority is not { AttachmentGenerationId: var bodyGeneration } ||
+                bodyGeneration == Guid.Empty || origin.QueryRecoveryAuthority?.AttachmentGenerationId != bodyGeneration))
+            throw Protocol("Tool-body admission grant identity is invalid.");
+        if (value.InteractionGrant is { } grant &&
+            (string.IsNullOrWhiteSpace(grant.AgentSessionId) || string.IsNullOrWhiteSpace(grant.OwningProfileEntityId) ||
+                grant.OwnershipGeneration < 0 || string.IsNullOrWhiteSpace(grant.AttachmentToken) ||
+                grant.AttachmentGenerationId == Guid.Empty || grant.RuntimeEpoch != value.RuntimeEpoch))
+            throw Protocol("Interaction admission grant identity is invalid.");
+        if (value.MainDelivery is { } delivery &&
+            (delivery.Nonce == Guid.Empty || delivery.AttachmentGenerationId == Guid.Empty ||
+                delivery.Ordinal <= 0 || delivery.Index < 0 || delivery.Count <= 0 ||
+                delivery.Count > 4097 || delivery.Index >= delivery.Count))
+            throw Protocol("MAIN delivery identity is invalid.");
     }
 
     private static string ReadType(JsonElement element)
@@ -788,21 +1051,25 @@ internal static class AgentSessionProtocolCodec
     private static readonly HashSet<string> OpenNames = new(StringComparer.Ordinal)
     {
         "type", "protocol-version", "agent-session-id", "expected-owning-profile-entity-id",
-        "expected-ownership-generation", "open-intent", "attachment-token", "replay-cursor", "capabilities",
+        "expected-ownership-generation", "open-intent", "attachment-token", "diagnostic-attempt",
+        "replay-cursor", "canonical-display-resume", "capabilities", "attachment-generation-id",
     };
     private static readonly HashSet<string> FrameNames = new(StringComparer.Ordinal)
     {
         "protocol-version", "type", "correlation-id", "runtime-epoch", "sequence",
-        "replay-reset-cursor", "payload",
+        "replay-reset-cursor", "payload", "main-delivery", "interaction-grant", "tool-body-grant", "live-tool-bodies",
     };
     private static readonly HashSet<string> EventTypes = new(StringComparer.Ordinal)
     {
+        "display-history-changed", "display-history-failed", "projection-checkpoint", "execution-activity-changed",
         "session-status", "session-snapshot", "history-appended", "usage-changed",
-        "agent-information-changed", "queue-changed", "streaming-started", "streaming-updated",
+        "agent-information-changed", "queue-changed", "streaming-started", "streaming-updated", "streaming-delta",
         "streaming-completed", "busy-changed", "tools-snapshot", "tools-changed",
         "subagents-snapshot", "subagents-changed", "modal-raised", "modal-updated",
         "modal-dismissed", "session-retention-changed", "command-completed", "operation-error",
-        "session-terminal",
+        "session-terminal", "session-restart-capability-changed",
+        "session-restarting",
+        "session-restart-stopped",
     };
 
     private sealed class AgentInformationConverter : JsonConverter<AgentInformation>

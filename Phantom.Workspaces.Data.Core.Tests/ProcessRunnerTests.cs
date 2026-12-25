@@ -52,20 +52,27 @@ public sealed class ProcessRunnerTests
         Assert.Equal(42, result.ExitCode);
     }
 
-    [Fact]
-    public async Task RunProcessAsync_CapturesStandardOut()
+    [Theory]
+    [InlineData(KillOnCloseAction.None)]
+    [InlineData(KillOnCloseAction.KillTree)]
+    public async Task RunProcessAsync_CapturesStandardOut(KillOnCloseAction killOnClose)
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
+        var observed = new List<string>();
         var result = await ProcessRunner.RunProcessAsync(new RunProcessParameters(
             Command: "cmd.exe",
-            Arguments: ["/c", "echo hello"]));
+            Arguments: ["/c", "echo hello"], KillOnClose: killOnClose)
+        {
+            StandardOutputObserver = observed.Add,
+        });
 
         Assert.Contains("hello", result.StandardOut);
         Assert.Empty(result.StandardError);
+        Assert.Equal(["hello"], observed);
     }
 
     [Fact]
