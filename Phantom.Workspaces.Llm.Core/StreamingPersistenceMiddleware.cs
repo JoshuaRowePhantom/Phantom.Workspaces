@@ -25,6 +25,17 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
     private AgentSession? currentSession;
     private string? currentAssistantRunId;
     private AgentDocumentOrigin? documentOrigin;
+    private long acceptedUpdates;
+    private long inputContents;
+    private long coalescedUpdates;
+    private long coalescedContents;
+    private long messageMaterializations;
+
+    internal long AcceptedUpdates => Interlocked.Read(ref this.acceptedUpdates);
+    internal long InputContents => Interlocked.Read(ref this.inputContents);
+    internal long CoalescedUpdates => Interlocked.Read(ref this.coalescedUpdates);
+    internal long CoalescedContents => Interlocked.Read(ref this.coalescedContents);
+    internal long MessageMaterializations => Interlocked.Read(ref this.messageMaterializations);
 
     internal event Action<ChatMessage>? MessagePersisted;
 
@@ -60,23 +71,11 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
         ChatOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        // #1327: The per-update `ToChatResponse()` coalescing (a full text concatenation + fresh
-        // char[] allocation over the whole growing buffer) and the persistence-store I/O are pure
-        // compute / I/O. When this middleware is pumped from the Avalonia UI thread (the process
-        // loop resumes on the foreground scheduler by design), running that work synchronously on
-        // the caller's thread blocks input, rendering and animation for the duration of the stream.
-        //
-        // Offload each update's coalescing + persistence onto the thread pool via Task.Run so it
-        // never runs on the caller's (potentially UI) SynchronizationContext. The enumeration stays
-        // strictly one-update-per-consumer-pull (rather than an eager background pump), which both
-        // preserves the incremental-persistence cadence and the ordering invariant (each stable
-        // message is persisted before its triggering update is yielded to the consumer), and keeps
-        // back-pressure identical to the previous synchronous implementation. Only the pure
-        // compute / I/O moves off-thread; the consumer's own MoveNextAsync continuation still
-        // resumes on whatever context it prefers (in the GUI host, the foreground scheduler), so
-        // the binding-affecting view-model mutations downstream remain on the foreground context.
-        var buffer = new List<ChatResponseUpdate>();
-        var persistedCount = 0;
+        // Retain only the active message's updates. The SDK still owns final content/metadata
+        // coalescing, but only when that message stabilizes, never over the growing response prefix.
+        // #1327: Enumeration, coalescing and durable writes stay off the UI context, with exactly
+        // one provider pull per consumer pull and persistence completed before its triggering yield.
+        var pending = new PersistenceMessage();
         var assistantRunId = this.currentAssistantRunId ?? Guid.NewGuid().ToString("n");
 
         var enumerator = this.inner
@@ -95,24 +94,17 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
                         }
 
                         var update = enumerator.Current;
-                        buffer.Add(update);
-
-                        // Persist all stable messages (0..stableCount-1) before yielding this
-                        // update so that when the consumer receives each update, the preceding
-                        // stable messages are already durable. The last active message
-                        // (stableCount..N-1) is not yet stable — it may still receive more tokens.
-                        // When FinishReason is set the entire response is final.
-                        var response = buffer.ToChatResponse();
-                        var stableCount = update.FinishReason is not null
-                            ? response.Messages.Count
-                            : Math.Max(0, response.Messages.Count - 1);
-
-                        for (var i = persistedCount; i < stableCount; i++)
+                        Interlocked.Increment(ref this.acceptedUpdates);
+                        Interlocked.Add(ref this.inputContents, update.Contents.Count);
+                        if (pending.StartsNewMessage(update))
                         {
-                            await this.PersistMessageAsync(response.Messages[i], assistantRunId).ConfigureAwait(false);
+                            await this.PersistPendingAsync(pending, assistantRunId).ConfigureAwait(false);
+                            pending = new PersistenceMessage();
                         }
 
-                        persistedCount = stableCount;
+                        pending.Append(update);
+                        if (update.FinishReason is not null)
+                            await this.PersistPendingAsync(pending, assistantRunId).ConfigureAwait(false);
 
                         return (HasUpdate: true, Update: (ChatResponseUpdate?)update);
                     },
@@ -128,17 +120,9 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
 
             // A provider may end normally without a terminal FinishReason. Its final message is
             // stable once enumeration ends and must be durable along with its matching tool call.
-            if (buffer.Count > 0)
-            {
-                await Task.Run(async () =>
-                {
-                    var finalMessages = buffer.ToChatResponse().Messages;
-                    for (var i = persistedCount; i < finalMessages.Count; i++)
-                    {
-                        await this.PersistMessageAsync(finalMessages[i], assistantRunId).ConfigureAwait(false);
-                    }
-                }, cancellationToken).ConfigureAwait(false);
-            }
+            await Task.Run(async () =>
+                await this.PersistPendingAsync(pending, assistantRunId).ConfigureAwait(false),
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -168,6 +152,54 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
     public void Dispose() => this.inner.Dispose();
 
     internal const string AssistantRunIdProperty = "phantomAssistantRunId";
+
+    private async ValueTask PersistPendingAsync(PersistenceMessage pending, string assistantRunId)
+    {
+        if (pending.Updates.Count == 0 || pending.Persisted)
+            return;
+
+        Interlocked.Add(ref this.coalescedUpdates, pending.Updates.Count);
+        Interlocked.Add(ref this.coalescedContents, pending.ContentCount);
+        var response = pending.Updates.ToChatResponse();
+        Interlocked.Increment(ref this.messageMaterializations);
+        await this.PersistMessageAsync(response.Messages.Single(), assistantRunId).ConfigureAwait(false);
+        pending.Persisted = true;
+    }
+
+    private sealed class PersistenceMessage
+    {
+        private string? authorName;
+        private string? messageId;
+        private ChatRole role = ChatRole.Assistant;
+
+        internal List<ChatResponseUpdate> Updates { get; } = [];
+        internal long ContentCount { get; private set; }
+        internal bool Persisted { get; set; }
+
+        // Match Microsoft.Extensions.AI.Abstractions 10.9.0 ToChatResponse. AuthorName's
+        // setter normalizes blanks to null; MessageId accepts whitespace but ignores empty
+        // IDs during aggregation. A late first author or ID doesn't start a new message.
+        internal bool StartsNewMessage(ChatResponseUpdate update)
+            => this.Updates.Count != 0 &&
+                ((update.AuthorName is { Length: > 0 } author && this.authorName is { Length: > 0 } &&
+                    author != this.authorName) ||
+                 (update.MessageId is { Length: > 0 } id && this.messageId is { Length: > 0 } &&
+                    id != this.messageId) ||
+                 (update.Role is { } nextRole && nextRole != this.role));
+
+        internal void Append(ChatResponseUpdate update)
+        {
+            this.Updates.Add(update);
+            this.ContentCount += update.Contents.Count;
+            if (update.AuthorName is not null) this.authorName = update.AuthorName;
+            if (update.MessageId is { Length: > 0 }) this.messageId = update.MessageId;
+            if (update.Role is { } nextRole) this.role = nextRole;
+            // Legacy persistence (not SDK grouping): consecutive finish markers on this
+            // message don't rewrite it, even with payload. Any nonterminal update reopens
+            // it, so the next flush must include the whole message, not just the new tail.
+            if (update.FinishReason is null) this.Persisted = false;
+        }
+    }
 
     private async ValueTask PersistMessageAsync(ChatMessage message, string assistantRunId)
     {
