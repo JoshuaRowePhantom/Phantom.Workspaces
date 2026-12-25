@@ -119,6 +119,36 @@ public sealed class GitRepositoryMetadataReaderTests : IDisposable
     }
 
     [Fact]
+    public void EnumerateLinkedWorktrees_StaleRegistrations_SkipsOnlyInvalidEntriesAndLogsOnce()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "repo");
+        var valid = Path.Combine(this.temporaryRootPath, "valid");
+        var staleA = Path.Combine(this.temporaryRootPath, "stale-a");
+        var staleZ = Path.Combine(this.temporaryRootPath, "stale-z");
+        InitializeGitRepository(root, "https://example.com/root.git");
+        using (var repo = new Repository(root))
+        {
+            repo.Worktrees.Add("a", staleA, isLocked: false);
+            repo.Worktrees.Add("m", valid, isLocked: false);
+            repo.Worktrees.Add("z", staleZ, isLocked: false);
+        }
+
+        Directory.Move(staleA, staleA + "-moved");
+        Directory.Move(staleZ, staleZ + "-moved");
+        var logger = new TestLogger<GitRepositoryMetadataReaderTests>();
+        var collected = new List<string>();
+
+        GitRepositoryMetadataReader.EnumerateLinkedWorktrees(root, logger, collected.Add);
+
+        Assert.Equal(Path.GetFullPath(valid), Assert.Single(collected), StringComparer.OrdinalIgnoreCase);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Contains("Skipped 2 invalid linked-worktree registrations", entry.Message);
+        Assert.Null(entry.Exception);
+        Assert.True(Directory.Exists(Path.Combine(root, ".git", "worktrees", "a")));
+        Assert.True(Directory.Exists(Path.Combine(root, ".git", "worktrees", "z")));
+    }
+
+    [Fact]
     public void EnumerateLinkedWorktrees_ReportsNormalizedPath_WithNoTrailingSeparator()
     {
         var rootRepoPath = Path.Combine(this.temporaryRootPath, "root-norm");
