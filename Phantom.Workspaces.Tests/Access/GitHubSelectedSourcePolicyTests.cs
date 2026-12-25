@@ -3,11 +3,241 @@ using Phantom.Workspaces.Llm.Interfaces.Access.Execution;
 using Phantom.Workspaces.Llm.Interfaces.Authorization;
 using Phantom.Workspaces.Services.Access;
 using Phantom.Workspaces.Services.Authorization;
+using Phantom.Workspaces.ViewModels;
 
 namespace Phantom.Workspaces.Tests.Access;
 
 public sealed class GitHubSelectedSourcePolicyTests
 {
+    [Theory]
+    [InlineData("broad")]
+    [InlineData("narrow")]
+    [InlineData("failed")]
+    [InlineData("cancelled")]
+    public async Task PerformFromDisplayedRows_ResumesOnlyFrozenCompatiblePeers(string scenario)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var path = MainTestStorage.Path("displayed-cli-perform-tests");
+        var account = CredentialIdentityFactory.CreateAccountIdentifier(CredentialProviderKind.GitHub, "batch-account");
+        var entering = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new Source { Account = account, MissingCli = scenario == "failed",
+            BeforeAcquire = async () => { entering.SetResult(); await resume.Task.WaitAsync(token); } };
+        var executors = new CredentialAccessExecutorRegistry();
+        executors.Add<GitHubCredentialAccessRequest, GitHubCredentialAccessResult>(new GitHubCredentialAccessExecutor(source));
+        var registry = new UserAuthorizationRegistry();
+        var policy = new ReleaseAuthorizationPolicy(new ReleaseMemoryStore(Path.Combine(path, "memory.json")));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var primaryCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        try
+        {
+            await using var broker = new AccessBroker(policy, executors, new ProviderAcquisitionCoordinator(), registry);
+            using var rows = new AuthorizationRequestRowsViewModel { Dispatch = action => action(), Registry = registry };
+            rows.SetPresentationMode(AuthorizationRowsPresentationMode.Bootstrap);
+            var request = Request(CredentialSourceKind.GitHubCli) with { PresentationScope = AccessPresentationScope.Bootstrap };
+            var primary = broker.AcquireAsync(request, primaryCancellation.Token);
+            var anchor = Assert.Single(rows.Rows);
+            var otherSession = request with { Use = request.Use with
+            {
+                Lineage = request.Use.Lineage with { Session = new() { Digest = new string('1', 64) } },
+                Fingerprint = new() { Digest = new string('2', 64) },
+            } };
+            var peer = broker.AcquireAsync(otherSession, cancellation.Token);
+            var pinned = broker.AcquireAsync(otherSession with { Credential = request.Credential with
+            {
+                AccountIdentifier = CredentialIdentityFactory.CreateAccountIdentifier(CredentialProviderKind.GitHub, "other-account"),
+            } }, cancellation.Token);
+            var differentPurpose = broker.AcquireAsync(otherSession with { Purpose = GitHubCredentialPurpose.Agent }, cancellation.Token);
+            var differentAudience = broker.AcquireAsync(otherSession with { Use = otherSession.Use with
+            {
+                CohortDestination = new() { Digest = new string('3', 64) },
+            } }, cancellation.Token);
+            var notEligible = broker.AcquireAsync(otherSession with { Use = otherSession.Use with
+            {
+                MemoryScopes = [ReleaseMemoryScopeKind.AllowOnce],
+            } }, cancellation.Token);
+            var envPeer = broker.AcquireAsync(request with { Sources = [GitHubCredentialAccessRequest.CreateSource(CredentialSourceKind.Environment)] }, cancellation.Token);
+            var hidden = broker.AcquireAsync(otherSession with { PresentationScope = AccessPresentationScope.Runtime }, cancellation.Token);
+            Assert.DoesNotContain(rows.Rows, row => !row.IsBootstrapBlocking);
+            var alternate = broker.AcquireAsync(otherSession with { Sources = Request(null).Sources }, cancellation.Token);
+            var alternateRow = rows.Rows.Last();
+            alternateRow.SelectedSourceOption = alternateRow.SourceOptions.Single(option => option.Kind == CredentialSourceKind.GitHubCli);
+            alternateRow.SelectedSourceOption = alternateRow.SourceOptions.Single(option => option.Kind == CredentialSourceKind.Environment);
+            var changedSelection = broker.AcquireAsync(otherSession, cancellation.Token);
+            var changedRow = rows.Rows.Last();
+            var revised = broker.AcquireAsync(otherSession, cancellation.Token);
+            var revisedRow = rows.Rows.Last();
+            var denied = broker.AcquireAsync(otherSession, cancellation.Token);
+            var deniedRow = rows.Rows.Last();
+            anchor.SelectedMemoryOption = anchor.MemoryOptions.Single(option => option.Scope ==
+                (scenario == "narrow" ? ReleaseMemoryScopeKind.ExactUse : ReleaseMemoryScopeKind.AllUses));
+            var clicked = anchor.ApplyCommand.ExecuteAsync(null);
+            await entering.Task.WaitAsync(token);
+            changedRow.SelectedMemoryOption = changedRow.MemoryOptions.Single(option => option.Scope == ReleaseMemoryScopeKind.ExactUse);
+            Assert.True(registry.UpdateSources(revisedRow.Identifier, revisedRow.Revision, revisedRow.SourceOptions));
+            await registry.ActAsync(new DenyUserAuthorizationAction
+            {
+                RequestIdentifier = deniedRow.Identifier, ExpectedRevision = deniedRow.Revision,
+            }, token);
+            var late = broker.AcquireAsync(otherSession, cancellation.Token);
+            if (scenario == "cancelled") { primaryCancellation.Cancel(); }
+            resume.SetResult();
+            await clicked.WaitAsync(token);
+            var primaryResult = await primary;
+            if (scenario is "broad" or "narrow")
+            {
+                await using var primaryLease = Assert.IsType<AccessSucceeded<GitHubCredentialAccessResult>>(primaryResult).Result;
+                if (scenario == "broad")
+                {
+                    await using var peerLease = Assert.IsType<AccessSucceeded<GitHubCredentialAccessResult>>(await peer.WaitAsync(token)).Result;
+                    Assert.NotSame(primaryLease.Lease, peerLease.Lease);
+                    Assert.Equal(primaryLease.Lease.MaterialGeneration, peerLease.Lease.MaterialGeneration);
+                    Assert.Contains("2 submitted, 2 completed", anchor.AdmissionStatus);
+                    Assert.Contains("Saved", anchor.AdmissionStatus);
+                }
+                Assert.Single(await policy.ListAsync(token));
+            }
+            else
+            {
+                Assert.True(primaryResult is AccessFailed<GitHubCredentialAccessResult> or AccessCancelled<GitHubCredentialAccessResult>);
+                Assert.Empty(await policy.ListAsync(token));
+                Assert.Contains("No approval saved", anchor.AdmissionStatus);
+            }
+
+            Assert.IsType<AccessDenied<GitHubCredentialAccessResult>>(await denied);
+            var skipped = new[] { pinned, differentPurpose, differentAudience, notEligible, envPeer, hidden, alternate, changedSelection, revised, late };
+            if (scenario != "broad") { skipped = [.. skipped, peer]; }
+            Assert.All(skipped, task => Assert.False(task.IsCompleted));
+            Assert.Equal(skipped.Length, registry.GetSnapshot().Count(row => row.State == UserAuthorizationState.Pending));
+            Assert.Single(source.Acquisitions);
+            Assert.Equal(0, source.RememberedReads);
+            cancellation.Cancel();
+            await Task.WhenAll(skipped).WaitAsync(token);
+        }
+        finally
+        {
+            if (Directory.Exists(path)) { MainTestStorage.RequestCleanup(path); }
+        }
+    }
+
+    [Theory]
+    [InlineData("same")]
+    [InlineData("pinned")]
+    [InlineData("different")]
+    [InlineData("missing")]
+    [InlineData("expired")]
+    [InlineData("forgotten")]
+    [InlineData("cancelled")]
+    [InlineData("other-source")]
+    [InlineData("once")]
+    [InlineData("different-use")]
+    [InlineData("exact")]
+    public async Task RememberedCli_WithFreshObjectGraph(string scenario)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var path = MainTestStorage.Path("remembered-cli-tests");
+        var account = CredentialIdentityFactory.CreateAccountIdentifier(CredentialProviderKind.GitHub, "saved-account");
+        var oldSource = new Source { Account = account };
+        var (first, firstRegistry, firstPolicy) = Open(oldSource);
+        try
+        {
+            ReleaseMemoryIdentifier? memory;
+            CredentialMaterialGenerationIdentifier generation;
+            await using (first)
+            {
+                var pending = first.AcquireAsync(Request(CredentialSourceKind.GitHubCli), token);
+                var row = Assert.Single(firstRegistry.GetSnapshot());
+                var scope = scenario switch
+                {
+                    "once" => ReleaseMemoryScopeKind.AllowOnce,
+                    "different-use" or "exact" => ReleaseMemoryScopeKind.ExactUse,
+                    _ => ReleaseMemoryScopeKind.AllUses,
+                };
+                await firstRegistry.ActAsync(new ApplyUserAuthorizationAction
+                {
+                    RequestIdentifier = row.Identifier, ExpectedRevision = row.Revision,
+                    Source = row.SelectedSource, Memory = row.MemoryOptions.Single(option => option.Scope == scope).Identifier,
+                }, token);
+                await using var initial = Assert.IsType<AccessSucceeded<GitHubCredentialAccessResult>>(await pending).Result;
+                generation = initial.Lease.MaterialGeneration;
+                memory = (await firstPolicy.ListAsync(token)).SingleOrDefault()?.Identifier;
+                Assert.Equal(scenario != "once", memory is not null);
+            }
+
+            var source = new Source
+            {
+                Account = scenario == "different"
+                    ? CredentialIdentityFactory.CreateAccountIdentifier(CredentialProviderKind.GitHub, "other-account") : account,
+                MissingCli = scenario == "missing",
+                RememberedExpiry = scenario == "expired" ? DateTimeOffset.UnixEpoch : null,
+            };
+            var (fresh, registry, policy) = Open(source);
+            await using (fresh)
+            {
+                using var requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+                source.BeforeRead = async () =>
+                {
+                    if (scenario == "forgotten") { await policy.ForgetAsync(memory!, token); }
+                    if (scenario == "cancelled") { requestCancellation.Cancel(); }
+                };
+                var request = Request(scenario == "other-source" ? CredentialSourceKind.Environment : null);
+                if (scenario == "pinned") { request = request with { Credential = request.Credential with { AccountIdentifier = account } }; }
+                if (scenario == "different-use") { request = request with { Use = request.Use with { Fingerprint = new() { Digest = new string('a', 64) } } }; }
+                var prompt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                registry.Changed += (_, _) => prompt.TrySetResult();
+                var pending = fresh.AcquireAsync(request, requestCancellation.Token);
+                if (scenario is "different" or "forgotten" or "other-source" or "once" or "different-use")
+                {
+                    await prompt.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+                    var row = Assert.Single(registry.GetSnapshot());
+                    if (scenario is "different" or "forgotten")
+                    {
+                        Assert.Equal(GitHubCredentialAccessRequest.CreateSource(CredentialSourceKind.GitHubCli).Identifier, row.SelectedSource);
+                    }
+                    await registry.ActAsync(new DenyUserAuthorizationAction
+                    {
+                        RequestIdentifier = row.Identifier, ExpectedRevision = row.Revision,
+                    }, token);
+                    Assert.IsType<AccessDenied<GitHubCredentialAccessResult>>(await pending);
+                }
+                else if (scenario is "missing" or "expired")
+                {
+                    Assert.IsType<AccessReacquisitionRequired<GitHubCredentialAccessResult>>(await pending);
+                    Assert.Empty(registry.GetSnapshot());
+                }
+                else if (scenario == "cancelled")
+                {
+                    Assert.IsType<AccessCancelled<GitHubCredentialAccessResult>>(await pending);
+                    Assert.Empty(registry.GetSnapshot());
+                }
+                else
+                {
+                    await using var result = Assert.IsType<AccessSucceeded<GitHubCredentialAccessResult>>(await pending).Result;
+                    Assert.NotEqual(generation, result.Lease.MaterialGeneration);
+                    Assert.Equal(account, result.Lease.AccountIdentifier);
+                    Assert.IsType<SensitiveValueUseSucceeded<bool>>(await result.Lease.UseAsync(
+                        (value, _) => ValueTask.FromResult(value.Length > 0), token));
+                    Assert.Empty(registry.GetSnapshot());
+                }
+                Assert.Empty(source.Acquisitions);
+                Assert.Equal(scenario is "other-source" or "once" or "different-use" ? 0 : 1, source.RememberedReads);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(path)) { MainTestStorage.RequestCleanup(path); }
+        }
+
+        (AccessBroker, UserAuthorizationRegistry, ReleaseAuthorizationPolicy) Open(Source source)
+        {
+            var registry = new UserAuthorizationRegistry();
+            var executors = new CredentialAccessExecutorRegistry();
+            executors.Add<GitHubCredentialAccessRequest, GitHubCredentialAccessResult>(new GitHubCredentialAccessExecutor(source));
+            var policy = new ReleaseAuthorizationPolicy(new ReleaseMemoryStore(Path.Combine(path, "memory.json")));
+            return (new AccessBroker(policy, executors, new ProviderAcquisitionCoordinator(), registry), registry, policy);
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -237,9 +467,26 @@ public sealed class GitHubSelectedSourcePolicyTests
         public bool HasEnvironment { get; set; } = true;
         public required CredentialAccountIdentifier Account { get; set; }
         public List<CredentialSourceKind> Acquisitions { get; } = [];
+        public int RememberedReads { get; private set; }
+        public bool MissingCli { get; init; }
+        public DateTimeOffset? RememberedExpiry { get; init; }
+        public Func<ValueTask>? BeforeRead { get; set; }
+        public Func<ValueTask>? BeforeAcquire { get; init; }
         public bool EnvironmentExists() => this.HasEnvironment;
 
-        public ValueTask<GitHubCredentialMaterial?> AcquireAsync(
+        public async ValueTask<GitHubCredentialMaterial?> ReadExistingCliAsync(CancellationToken cancellationToken)
+        {
+            this.RememberedReads++;
+            if (this.BeforeRead is { } beforeRead) { await beforeRead(); }
+            return this.MissingCli ? null : new()
+            {
+                Account = this.Account,
+                Material = "deterministic-test-material".ToCharArray(),
+                ExpiresOn = this.RememberedExpiry,
+            };
+        }
+
+        public async ValueTask<GitHubCredentialMaterial?> AcquireAsync(
             CredentialSourceKind source,
             ProviderInteractionPermit permit,
             ProviderAcquisitionKey key,
@@ -247,11 +494,12 @@ public sealed class GitHubSelectedSourcePolicyTests
         {
             Assert.True(permit.AuthorizesProvider(CredentialExecutorKind.GitHub, key));
             this.Acquisitions.Add(source);
-            return ValueTask.FromResult<GitHubCredentialMaterial?>(new()
+            if (this.BeforeAcquire is { } beforeAcquire) { await beforeAcquire(); }
+            return this.MissingCli && source == CredentialSourceKind.GitHubCli ? null : new()
             {
                 Account = this.Account,
                 Material = "deterministic-test-material".ToCharArray(),
-            });
+            };
         }
     }
 

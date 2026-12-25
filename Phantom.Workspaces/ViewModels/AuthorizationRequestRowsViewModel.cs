@@ -107,6 +107,7 @@ public sealed class AuthorizationRequestRowsViewModel : IDisposable
                 {
                     Registry = this.Registry,
                     CaptureDisplayedDecision = this.Registry is UserAuthorizationRegistry ? this.CaptureDisplayedDecision : null,
+                    CaptureDisplayedPerform = this.Registry is UserAuthorizationRegistry ? this.CaptureDisplayedPerform : null,
                 };
                 this.keyedRows.Add(value.Identifier, row);
                 row.PropertyChanged += this.OnRowPropertyChanged;
@@ -160,6 +161,28 @@ public sealed class AuthorizationRequestRowsViewModel : IDisposable
                         break;
                 }
             }
+        };
+    }
+
+    private Func<Task>? CaptureDisplayedPerform(AuthorizationRequestRowViewModel anchor, ApplyUserAuthorizationAction action)
+    {
+        if (this.disposed || !this.Rows.Contains(anchor)) { return null; }
+        var peers = this.Rows.Where(row => row != anchor && row.CanAct && row.State == UserAuthorizationState.Pending)
+            .Select(row => row.CapturePerformSelection()).ToArray();
+        return async () =>
+        {
+            anchor.AdmissionStatus = "Selected scope: All uses of this credential. Perform submitted; waiting for authorization and execution.";
+            var result = await ((UserAuthorizationRegistry)this.Registry).PerformDisplayedAsync(action, peers);
+            var outcomes = await Task.WhenAll(result.Peers);
+            var submitted = outcomes.Length + 1;
+            var completed = outcomes.Count(outcome => outcome.State == UserAuthorizationState.Completed) +
+                (result.PrimaryState == UserAuthorizationState.Completed ? 1 : 0);
+            var cancelled = outcomes.Count(outcome => outcome.State == UserAuthorizationState.Cancelled) +
+                (result.PrimaryState == UserAuthorizationState.Cancelled ? 1 : 0);
+            var saved = result.Saved ? "Saved approval: All uses of this credential." : "No approval saved.";
+            anchor.AdmissionStatus = $"Selected scope: All uses of this credential. {saved} " +
+                $"{submitted} submitted, {completed} completed, {submitted - completed - cancelled} failed or need attention, " +
+                $"{cancelled} cancelled; {peers.Length - outcomes.Length} other displayed pending request(s) not submitted.";
         };
     }
 

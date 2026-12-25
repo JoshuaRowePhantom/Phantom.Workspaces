@@ -296,7 +296,7 @@ public sealed class GitHubCredentialAccessExecutorTests
     }
 
     [Fact]
-    public async Task GitHubExecutor_CachedAccountMetadata_MatchesMemoryAndDeletionStillRequiresPerform()
+    public async Task GitHubExecutor_CachedAccountMetadata_MatchesMemoryAndMissingLoginRequiresRenewal()
     {
         var directory = MainTestStorage.Path("access-github-tests");
         try
@@ -316,17 +316,10 @@ public sealed class GitHubCredentialAccessExecutorTests
             var cache = executor.GetGenerationCache(request.Sources[0].Identifier);
             var generation = (await cache.InspectGenerationAsync(TestContext.Current.CancellationToken))!.Generation;
             await cache.InvalidateGenerationAsync(generation, TestContext.Current.CancellationToken);
-            var thirdTask = broker.AcquireAsync(request, TestContext.Current.CancellationToken);
-            Assert.False(thirdTask.IsCompleted);
-            var row = registry.GetSnapshot().Last();
-            Assert.Equal(UserAuthorizationPrimaryActionKind.Perform, row.PrimaryAction);
+            Assert.IsType<AccessReacquisitionRequired<GitHubCredentialAccessResult>>(
+                await broker.AcquireAsync(request, TestContext.Current.CancellationToken));
+            Assert.Single(registry.GetSnapshot());
             Assert.Single(source.Acquisitions);
-            await registry.ActAsync(new DenyUserAuthorizationAction
-            {
-                RequestIdentifier = row.Identifier,
-                ExpectedRevision = row.Revision,
-            }, TestContext.Current.CancellationToken);
-            Assert.IsType<AccessDenied<GitHubCredentialAccessResult>>(await thirdTask);
         }
         finally
         {
