@@ -11,6 +11,180 @@ namespace Phantom.Workspaces.Llm.Core.Tests;
 
 public class StreamingPersistenceMiddlewareTests
 {
+    [Theory]
+    [InlineData(64)]
+    [InlineData(128)]
+    public async Task GrowingMessage_CoalescesOnlyWhenStableAndVisitsEachInputOnce(int count)
+    {
+        var updates = Enumerable.Range(0, count).Select(index => new ChatResponseUpdate
+        {
+            MessageId = "growing",
+            Role = ChatRole.Assistant,
+            Contents = [new TextContent($"{index:D4}"), new FunctionCallContent($"call-{index}", "tool",
+                new Dictionary<string, object?> { ["complete"] = new string('a', 65536) })],
+        }).Append(new ChatResponseUpdate { FinishReason = ChatFinishReason.Stop }).ToArray();
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, _) = CreateMiddleware(store, updates);
+        middleware.SetAssistantRunId("growing-run");
+        await using var iterator = middleware.GetStreamingResponseAsync([]).GetAsyncEnumerator();
+        for (var index = 0; index < count; index++)
+        {
+            Assert.True(await iterator.MoveNextAsync());
+            Assert.Same(updates[index], iterator.Current);
+            Assert.Empty(store.StoredMessages);
+            Assert.Equal(0, middleware.CoalescedUpdates);
+            Assert.Equal(0, middleware.MessageMaterializations);
+        }
+        Assert.True(await iterator.MoveNextAsync());
+        Assert.Equal(count + 1, middleware.AcceptedUpdates);
+        Assert.Equal(count * 2, middleware.InputContents);
+        Assert.Equal(count + 1, middleware.CoalescedUpdates);
+        Assert.Equal(count * 2, middleware.CoalescedContents);
+        Assert.Equal(1, middleware.MessageMaterializations);
+        var actual = Assert.Single(store.StoredMessages);
+        var expected = Assert.Single(updates.ToChatResponse().Messages);
+        expected.CreatedAt = actual.CreatedAt;
+        expected.AdditionalProperties = new() { [StreamingPersistenceMiddleware.AssistantRunIdProperty] = "growing-run" };
+        Assert.Equal(JsonSerializer.Serialize(expected, AIJsonUtilities.DefaultOptions),
+            JsonSerializer.Serialize(actual, AIJsonUtilities.DefaultOptions));
+        Assert.False(await iterator.MoveNextAsync());
+        Assert.Equal(1, middleware.MessageMaterializations);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MessageBoundariesAndMetadata_MatchSdkWithoutReprocessingStablePrefix(bool terminal)
+    {
+        var timestamp = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+        ChatResponseUpdate[] updates =
+        [
+            new() { Contents = [new TextContent("first")], CreatedAt = DateTimeOffset.UnixEpoch },
+            new() { MessageId = "a", AuthorName = "writer", CreatedAt = timestamp,
+                AdditionalProperties = new() { ["first"] = 1 }, Contents = [new TextContent(" next")] },
+            new() { MessageId = "", AuthorName = "", AdditionalProperties = new() { ["response-only"] = true },
+                Contents = [new TextContent(" empty")] },
+            new() { MessageId = "a", AuthorName = "writer", CreatedAt = timestamp.AddDays(1),
+                AdditionalProperties = new() { ["second"] = 2 }, Contents = [new FunctionCallContent("call", "read")] },
+            new() { Role = ChatRole.Tool, Contents = [new FunctionResultContent("call", "complete")] },
+            new() { MessageId = "b", Contents = [new TextContent("second message")] },
+            new() { MessageId = "c", Role = ChatRole.Assistant, Contents = [new TextContent("third")] },
+            new() { AuthorName = "different", Contents = [new TextContent("fourth")],
+                FinishReason = terminal ? ChatFinishReason.Stop : null },
+        ];
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, session) = CreateMiddleware(store, updates);
+        middleware.SetAssistantRunId("boundary-run");
+        var received = await ConsumeAsync(middleware, session);
+        Assert.Equal(updates, received);
+        var expected = updates.ToChatResponse().Messages;
+        Assert.Equal(expected.Count, store.StoredMessages.Count);
+        for (var index = 0; index < expected.Count; index++)
+        {
+            expected[index].CreatedAt ??= store.StoredMessages[index].CreatedAt;
+            expected[index].AdditionalProperties ??= [];
+            expected[index].AdditionalProperties![StreamingPersistenceMiddleware.AssistantRunIdProperty] =
+                "boundary-run";
+            Assert.Equal(JsonSerializer.Serialize(expected[index], AIJsonUtilities.DefaultOptions),
+                JsonSerializer.Serialize(store.StoredMessages[index], AIJsonUtilities.DefaultOptions));
+        }
+        Assert.Equal(updates.Length, middleware.AcceptedUpdates);
+        Assert.Equal(updates.Length, middleware.CoalescedUpdates);
+        Assert.Equal(updates.Sum(update => update.Contents.Count), middleware.InputContents);
+        Assert.Equal(middleware.InputContents, middleware.CoalescedContents);
+        Assert.Equal(expected.Count, middleware.MessageMaterializations);
+    }
+
+    [Fact]
+    public async Task BlankAuthorsAndMessageIds_FollowPinnedSdkBoundaryRules()
+    {
+        ChatResponseUpdate[] updates =
+        [
+            new() { Contents = [new TextContent("a")] },
+            new() { Contents = [new TextContent("b")], AuthorName = "writer", MessageId = "one" },
+            new() { Contents = [new TextContent("c")], AuthorName = "", MessageId = "" },
+            new() { Contents = [new TextContent("d")], AuthorName = " \t" },
+            new() { Contents = [new TextContent("e")], AuthorName = "other" }, // author alone splits
+            new() { Contents = [new TextContent("f")], MessageId = "two" }, // first ID doesn't split
+            new() { Contents = [new TextContent("g")], MessageId = "" }, // does not clear "two"
+            new() { Contents = [new TextContent("h")], MessageId = " " }, // whitespace is a real ID
+            new() { Contents = [new TextContent("i")], MessageId = "three" },
+        ];
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, _) = CreateMiddleware(store, updates);
+        await using var iterator = middleware.GetStreamingResponseAsync([]).GetAsyncEnumerator();
+        int[] expectedWritesBeforeYield = [0, 0, 0, 0, 1, 1, 1, 2, 3];
+        for (var index = 0; index < updates.Length; index++)
+        {
+            Assert.True(await iterator.MoveNextAsync());
+            Assert.Same(updates[index], iterator.Current);
+            Assert.Equal(expectedWritesBeforeYield[index], store.StoredMessages.Count);
+        }
+        Assert.False(await iterator.MoveNextAsync());
+
+        var expected = updates.ToChatResponse().Messages;
+        Assert.Equal(["abcd", "efg", "h", "i"], expected.Select(GetText));
+        Assert.Equal(expected.Select(GetText), store.StoredMessages.Select(GetText));
+        Assert.Equal(expected.Select(message => message.AuthorName), store.StoredMessages.Select(message => message.AuthorName));
+        Assert.Equal(expected.Select(message => message.MessageId), store.StoredMessages.Select(message => message.MessageId));
+        Assert.Equal(updates.Length, middleware.CoalescedUpdates);
+        Assert.Equal(expected.Count, middleware.MessageMaterializations);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TerminalThenFurtherUpdates_PreserveOriginalPersistenceCadence(bool reopen)
+    {
+        ChatResponseUpdate[] updates =
+        [
+            new() { MessageId = "one", Contents = [new TextContent("first")], FinishReason = ChatFinishReason.Stop },
+            new() { MessageId = "one", Contents = [new TextContent(" continued")], FinishReason = ChatFinishReason.Stop },
+            new() { MessageId = "one", FinishReason = reopen ? null : ChatFinishReason.Stop },
+            new() { MessageId = "two", Contents = [new TextContent("second")], FinishReason = ChatFinishReason.Stop },
+        ];
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, _) = CreateMiddleware(store, updates);
+        await using var iterator = middleware.GetStreamingResponseAsync([]).GetAsyncEnumerator();
+        for (var index = 0; index < updates.Length; index++)
+        {
+            Assert.True(await iterator.MoveNextAsync());
+            Assert.Same(updates[index], iterator.Current);
+            if (index < updates.Length - 1)
+                Assert.Equal("first", GetText(Assert.Single(store.StoredMessages)));
+        }
+        string[] expectedText = reopen ? ["first", "first continued", "second"] : ["first", "second"];
+        string[] expectedIds = reopen ? ["one", "one", "two"] : ["one", "two"];
+        Assert.Equal(expectedText, store.StoredMessages.Select(GetText));
+        Assert.Equal(expectedIds, store.StoredMessages.Select(message => message.MessageId));
+        Assert.False(await iterator.MoveNextAsync());
+        Assert.Equal(expectedText.Length, middleware.MessageMaterializations);
+    }
+
+    [Fact]
+    public async Task AdjacentTextAndReasoning_AreCoalescedOnlyOnceWithCompleteSdkContent()
+    {
+        var updates = Enumerable.Range(0, 128).Select(index => new ChatResponseUpdate
+        {
+            MessageId = "text",
+            Contents = [new TextContent(new string('t', 8192))],
+        }).Concat(
+        [
+            new ChatResponseUpdate { MessageId = "reasoning", Contents = [new TextReasoningContent("reason")] },
+            new ChatResponseUpdate { Contents = [new TextReasoningContent(" continued") { ProtectedData = "protected" }] },
+        ]).ToArray();
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, session) = CreateMiddleware(store, updates);
+        await ConsumeAsync(middleware, session);
+        Assert.Equal(new string('t', 128 * 8192), GetText(store.StoredMessages[0]));
+        var reasoning = Assert.IsType<TextReasoningContent>(Assert.Single(store.StoredMessages[1].Contents));
+        Assert.Equal("reason continued", reasoning.Text);
+        Assert.Equal("protected", reasoning.ProtectedData);
+        Assert.Equal(2, middleware.MessageMaterializations);
+        Assert.Equal(updates.Length, middleware.CoalescedUpdates);
+        Assert.Equal(updates.Length, middleware.CoalescedContents);
+    }
+
     [Fact]
     public async Task DocumentOrigin_MessagePersistenceAndJsonReload_PreserveGenerationDirectory()
     {
