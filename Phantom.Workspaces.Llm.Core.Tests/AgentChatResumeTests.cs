@@ -1,4 +1,6 @@
+using System.Collections.Specialized;
 using AgentSchema;
+using Microsoft.Extensions.AI;
 using MongoDB.Bson;
 using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Interfaces;
@@ -668,6 +670,121 @@ public sealed class AgentChatResumeTests
         Assert.Empty(initializingChat.SubAgents);
         await AssertFailedConstructionTasksSettledAsync(initializingChat);
     }
+
+    [Fact]
+    public async Task AgentChat_Create_CancelledRestoreDoesNotPublishFailureDiagnostic()
+    {
+        const string sessionId = "parent-cancelled-restore-diagnostic";
+        var inner = new InMemoryAgentPersistenceStore();
+        await StoreChildrenAsync(inner, sessionId, 1);
+        var store = new ControlledChildReadStore(inner, block: true);
+        using var cancellation = new CancellationTokenSource();
+        var resource = new TrackingAsyncDisposable();
+        var diagnosticAttempted = false;
+        AgentChat? observed = null;
+
+        var creation = CreateRestoredParentAsync(store, sessionId, onConstructed: chat =>
+        {
+            observed = chat;
+            ObserveRunningDiagnostics(chat, () =>
+            {
+                diagnosticAttempted = true;
+                throw new ResumeTestException("diagnostic update failed");
+            });
+        }, cancellationToken: cancellation.Token, ownedResources: [resource]);
+
+        var first = await Task.WhenAny(store.ReadStarted, creation);
+        cancellation.Cancel();
+        Assert.Same(store.ReadStarted, first);
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.True(store.CancellationObserved);
+        Assert.False(diagnosticAttempted);
+        var chat = Assert.IsType<AgentChat>(observed);
+        Assert.Same(creation, chat.RestoreCompleted);
+        await AssertFailedConstructionTasksSettledAsync(chat);
+        Assert.Equal(1, resource.DisposeCount);
+    }
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("update")]
+    [InlineData("promote")]
+    [InlineData("same")]
+    public async Task AgentChat_Create_RestoreDiagnosticPreservesInitiatingError(string failureStage)
+    {
+        const string sessionId = "parent-failed-restore-diagnostic";
+        var inner = new InMemoryAgentPersistenceStore();
+        await StoreChildrenAsync(inner, sessionId, 1);
+        var initiatingError = new ResumeTestException("child-link read failed");
+        var diagnosticError = new ResumeTestException("diagnostic publication failed");
+        var store = new ControlledChildReadStore(inner, failure: initiatingError);
+        var resource = new TrackingAsyncDisposable();
+        var updated = false;
+        var promoted = false;
+        AgentChat? observed = null;
+
+        var creation = CreateRestoredParentAsync(store, sessionId, onConstructed: chat =>
+        {
+            observed = chat;
+            ObserveRunningDiagnostics(chat, () =>
+            {
+                updated = true;
+                if (failureStage == "update")
+                    throw diagnosticError;
+                if (failureStage == "same")
+                    throw initiatingError;
+            });
+            ((INotifyCollectionChanged)chat.History).CollectionChanged += (_, change) =>
+            {
+                if (!HasErrorDiagnostic(change))
+                    return;
+                promoted = true;
+                if (failureStage == "promote")
+                    throw diagnosticError;
+            };
+        }, ownedResources: [resource]);
+
+        if (failureStage is "update" or "promote")
+        {
+            var error = await Assert.ThrowsAsync<AggregateException>(() => creation);
+            Assert.Collection(error.InnerExceptions,
+                primary => Assert.Same(initiatingError, primary),
+                secondary => Assert.Same(diagnosticError, secondary));
+        }
+        else
+        {
+            Assert.Same(initiatingError, await Assert.ThrowsAsync<ResumeTestException>(() => creation));
+        }
+
+        Assert.True(updated);
+        Assert.Equal(failureStage is "none" or "promote", promoted);
+        var chat = Assert.IsType<AgentChat>(observed);
+        Assert.Same(creation, chat.RestoreCompleted);
+        await AssertFailedConstructionTasksSettledAsync(chat);
+        Assert.Equal(1, resource.DisposeCount);
+    }
+
+    private static void ObserveRunningDiagnostics(AgentChat chat, Action onDiagnostic)
+    {
+        ((INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, change) =>
+        {
+            if (change.NewItems is null)
+                return;
+            foreach (AgentChatRunningItem item in change.NewItems)
+            {
+                item.Items.CollectionChanged += (_, update) =>
+                {
+                    if (HasErrorDiagnostic(update))
+                        onDiagnostic();
+                };
+            }
+        };
+    }
+
+    private static bool HasErrorDiagnostic(NotifyCollectionChangedEventArgs change)
+        => change.NewItems is { } added && added.Cast<AgentChatHistoryItem>()
+            .Any(row => row.Contents.Any(content => content is ErrorContent));
 
     [Fact]
     public async Task AgentChat_Resume_CancellationPublishesCancellationWithoutPartialState()
