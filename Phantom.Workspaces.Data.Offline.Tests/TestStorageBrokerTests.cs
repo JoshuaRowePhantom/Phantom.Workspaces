@@ -337,6 +337,32 @@ public sealed class TestStorageBrokerTests
     }
 
     [Fact]
+    public void WindowsCleanup_UnlinksDeleteSharedFileBeforeRemovingParent()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string scenario = "delete-shared";
+        string? root = null;
+        FileStream? reader = null;
+        try
+        {
+            TestStorageBroker.Shared.RunScenario(scenario, scope =>
+            {
+                root = scope.Path;
+                var file = Path.Combine(scope.CreateDirectory("native"), "payload");
+                File.WriteAllText(file, "owned");
+                reader = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            });
+            Assert.False(Directory.Exists(root));
+            Assert.NotNull(reader);
+            Assert.Equal((int)'o', reader.ReadByte());
+        }
+        finally
+        {
+            reader?.Dispose();
+        }
+    }
+
+    [Fact]
     public void GitPolicy_NormalizesPriorAndCurrentOwnedReadOnlyFiles()
     {
         if (!OperatingSystem.IsWindows()) return;

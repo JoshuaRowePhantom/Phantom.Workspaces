@@ -158,6 +158,10 @@ child an independent lifetime and prevents premature parent deletion.
 Cleanup is strict: no sleeps or retries. `NormalizeOwnedReadOnlyFiles` is an
 explicit Git-fixture policy that clears only the readonly attribute of owned
 non-reparse files. Owned links are unlinked, never traversed or normalized.
+On Windows volumes that support POSIX unlink, closing the broker's delete
+handle removes the owned name even if another handle allowed delete sharing.
+That prevents a delete-pending child from blocking parent removal. Handles that
+deny delete sharing and registered live resource uses still block cleanup.
 Other scope owners, foreign paths and historical directories are not adopted.
 On Windows, operation handles deny delete sharing for the directory chain;
 cleanup deletes opened entries by handle, without releasing that protection
