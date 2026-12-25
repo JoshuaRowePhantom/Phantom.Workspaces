@@ -61,13 +61,17 @@ public sealed class ProviderCredentialCacheAdministrationTests : IDisposable
         var original = Assert.Single(await administration.ListAsync(TestContext.Current.CancellationToken));
         Assert.Equal(CredentialProviderKind.GitHub, original.Provider);
         Assert.Equal(CredentialKind.AccessToken, original.Kind);
-        await executor.GetGenerationCache(original.SourceIdentifier).InvalidateGenerationAsync(original.Generation, TestContext.Current.CancellationToken);
+        Assert.Equal(CredentialGenerationInvalidationOutcome.Invalidated,
+            await executor.GetGenerationCache(original.SourceIdentifier).InvalidateGenerationAsync(original.Generation, TestContext.Current.CancellationToken));
         source.Material = "github-renewed-material";
-        var secondTask = broker.AcquireAsync(request, TestContext.Current.CancellationToken);
-        Assert.False(secondTask.IsCompleted);
-        Assert.Equal(1, source.Acquisitions);
-        await AllowAsync(registry, CredentialSourceKind.GitHubCli);
-        await using var second = Assert.IsType<AccessSucceeded<GitHubCredentialAccessResult>>(await secondTask).Result;
+        var (secondTask, renewal) = await BeginRenewalAsync(1);
+        await registry.ActAsync(new ApplyUserAuthorizationAction
+        {
+            RequestIdentifier = renewal.Identifier, ExpectedRevision = renewal.Revision,
+            Memory = renewal.SelectedMemory, Source = renewal.SelectedSource,
+        }, TestContext.Current.CancellationToken);
+        await using var second = Assert.IsType<AccessSucceeded<GitHubCredentialAccessResult>>(
+            await secondTask.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).Result;
         var stale = await Assert.ThrowsAsync<CredentialAdministrationException>(() =>
             administration.DeleteAsync(original.Identifier, TestContext.Current.CancellationToken).AsTask());
         Assert.Equal(CredentialAdministrationFailure.NoLongerCurrent, stale.Failure);
@@ -81,7 +85,47 @@ public sealed class ProviderCredentialCacheAdministrationTests : IDisposable
         Assert.Empty(await administration.ListAsync(TestContext.Current.CancellationToken));
         Assert.Equal(2, source.Acquisitions);
         Assert.Equal(remembered, (await broker.Policy.ListAsync(TestContext.Current.CancellationToken)).Select(memory => memory.Identifier).ToArray());
+        var (thirdTask, afterDelete) = await BeginRenewalAsync(2);
+        await registry.ActAsync(new DenyUserAuthorizationAction
+        {
+            RequestIdentifier = afterDelete.Identifier, ExpectedRevision = afterDelete.Revision,
+        }, TestContext.Current.CancellationToken);
+        Assert.IsType<AccessDenied<GitHubCredentialAccessResult>>(
+            await thirdTask.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Equal(2, source.Acquisitions);
+        Assert.Equal(0, source.RememberedReads);
+        Assert.Empty(await administration.ListAsync(TestContext.Current.CancellationToken));
         Assert.IsType<SensitiveValueUseReacquisitionRequired<int>>(await second.Lease.UseAsync((_, _) => ValueTask.FromResult(1), TestContext.Current.CancellationToken));
+
+        async Task<(Task<AccessOutcome<GitHubCredentialAccessResult>>, UserAuthorizationSnapshot)> BeginRenewalAsync(int priorAcquisitions)
+        {
+            var token = TestContext.Current.CancellationToken;
+            var pending = new TaskCompletionSource<UserAuthorizationSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Observe(object? sender, UserAuthorizationChangedEventArgs args)
+            {
+                if (registry.GetSnapshot().SingleOrDefault(row => row.State == UserAuthorizationState.Pending) is { } row)
+                {
+                    pending.TrySetResult(row);
+                }
+            }
+            registry.Changed += Observe;
+            try
+            {
+                var acquisition = broker.AcquireAsync(request, token);
+                Assert.Same(pending.Task, await Task.WhenAny(pending.Task, acquisition).WaitAsync(TimeSpan.FromSeconds(10), token));
+                var row = await pending.Task;
+                Assert.Equal(original.SourceIdentifier, row.SelectedSource);
+                Assert.Equal(CredentialSourceUsability.AcquisitionRequired,
+                    row.SourceOptions.Single(option => option.Identifier == row.SelectedSource).Usability);
+                Assert.Equal(priorAcquisitions, source.Acquisitions);
+                Assert.Equal(0, source.RememberedReads);
+                return (acquisition, row);
+            }
+            finally
+            {
+                registry.Changed -= Observe;
+            }
+        }
     }
 
     [Theory]
@@ -160,8 +204,15 @@ public sealed class ProviderCredentialCacheAdministrationTests : IDisposable
     private sealed class GitHubSource : IGitHubCredentialAccessSource
     {
         public int Acquisitions { get; private set; }
+        public int RememberedReads { get; private set; }
         public string Material { get; set; } = "github-initial-material";
         public bool EnvironmentExists() => false;
+
+        public ValueTask<GitHubCredentialMaterial?> ReadExistingCliAsync(CancellationToken cancellationToken)
+        {
+            this.RememberedReads++;
+            return ValueTask.FromResult<GitHubCredentialMaterial?>(this.CreateMaterial());
+        }
 
         public ValueTask<GitHubCredentialMaterial?> AcquireAsync(
             CredentialSourceKind source,
@@ -172,11 +223,13 @@ public sealed class ProviderCredentialCacheAdministrationTests : IDisposable
             Assert.Equal(CredentialSourceKind.GitHubCli, source);
             Assert.True(permit.AuthorizesProvider(CredentialExecutorKind.GitHub, key));
             this.Acquisitions++;
-            return ValueTask.FromResult<GitHubCredentialMaterial?>(new GitHubCredentialMaterial
-            {
-                Material = this.Material.ToCharArray(),
-                Account = CredentialIdentityFactory.CreateAccountIdentifier(CredentialProviderKind.GitHub, "admin-provider-principal"),
-            });
+            return ValueTask.FromResult<GitHubCredentialMaterial?>(this.CreateMaterial());
         }
+
+        private GitHubCredentialMaterial CreateMaterial() => new()
+        {
+            Material = this.Material.ToCharArray(),
+            Account = CredentialIdentityFactory.CreateAccountIdentifier(CredentialProviderKind.GitHub, "admin-provider-principal"),
+        };
     }
 }

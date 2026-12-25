@@ -136,10 +136,11 @@ internal sealed class AccessBroker : IAccessBroker
         var pinnedCredential = inspection.Credential;
         CredentialSourceChoiceDescriptor selected = inspection.Sources[0];
         ReleaseMemoryScopeKind? selectedMemory = null;
-        if (request is GitHubCredentialAccessRequest && executor is GitHubCredentialAccessExecutor &&
+        if (request is GitHubCredentialAccessRequest && executor is GitHubCredentialAccessExecutor github &&
             this.Policy is ReleaseAuthorizationPolicy releasePolicy &&
             inspection.Sources.SingleOrDefault(source => source is
                 { Kind: CredentialSourceKind.GitHubCli, Usability: CredentialSourceUsability.AcquisitionRequired }) is { } cli &&
+            github.CanReadRememberedCli(cli.Identifier) &&
             await releasePolicy.AuthorizeRememberedCliAsync(PolicyRequest(request, inspection, cli.Identifier, identifier, 1),
                 cancellationToken).ConfigureAwait(false) is { } remembered)
         {

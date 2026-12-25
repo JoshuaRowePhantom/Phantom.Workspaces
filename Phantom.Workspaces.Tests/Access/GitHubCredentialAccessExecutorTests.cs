@@ -296,7 +296,7 @@ public sealed class GitHubCredentialAccessExecutorTests
     }
 
     [Fact]
-    public async Task GitHubExecutor_CachedAccountMetadata_MatchesMemoryAndMissingLoginRequiresRenewal()
+    public async Task GitHubExecutor_CachedAccountMetadata_MatchesMemoryAndInvalidationRequiresPerform()
     {
         var directory = MainTestStorage.Path("access-github-tests");
         try
@@ -315,11 +315,27 @@ public sealed class GitHubCredentialAccessExecutorTests
             Assert.Single(registry.GetSnapshot());
             var cache = executor.GetGenerationCache(request.Sources[0].Identifier);
             var generation = (await cache.InspectGenerationAsync(TestContext.Current.CancellationToken))!.Generation;
-            await cache.InvalidateGenerationAsync(generation, TestContext.Current.CancellationToken);
-            Assert.IsType<AccessReacquisitionRequired<GitHubCredentialAccessResult>>(
-                await broker.AcquireAsync(request, TestContext.Current.CancellationToken));
-            Assert.Single(registry.GetSnapshot());
+            var token = TestContext.Current.CancellationToken;
+            Assert.Equal(CredentialGenerationInvalidationOutcome.Invalidated, await cache.InvalidateGenerationAsync(generation, token));
+            var pending = new TaskCompletionSource<UserAuthorizationSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            registry.Changed += (_, _) =>
+            {
+                if (registry.GetSnapshot().SingleOrDefault(row => row.State == UserAuthorizationState.Pending) is { } row)
+                {
+                    pending.TrySetResult(row);
+                }
+            };
+            var thirdTask = broker.AcquireAsync(request, token);
+            Assert.Same(pending.Task, await Task.WhenAny(pending.Task, thirdTask).WaitAsync(TimeSpan.FromSeconds(10), token));
+            var renewal = await pending.Task;
+            Assert.Equal(UserAuthorizationPrimaryActionKind.Perform, renewal.PrimaryAction);
+            Assert.Equal(ReleaseMemoryScopeKind.AllUses, renewal.MemoryOptions.Single(option => option.Identifier == renewal.SelectedMemory).Scope);
             Assert.Single(source.Acquisitions);
+            await registry.ActAsync(new DenyUserAuthorizationAction
+            {
+                RequestIdentifier = renewal.Identifier, ExpectedRevision = renewal.Revision,
+            }, token);
+            Assert.IsType<AccessDenied<GitHubCredentialAccessResult>>(await thirdTask.WaitAsync(TimeSpan.FromSeconds(10), token));
         }
         finally
         {

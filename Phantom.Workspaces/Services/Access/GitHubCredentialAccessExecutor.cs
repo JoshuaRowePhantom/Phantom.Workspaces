@@ -99,6 +99,9 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
 
     public CredentialExecutorKind Kind => CredentialExecutorKind.GitHub;
 
+    internal bool CanReadRememberedCli(CredentialSourceIdentifier source) =>
+        this.GetCache(source).TryBeginRemembered(out _);
+
     public async ValueTask<CredentialInspection> InspectAsync(
         GitHubCredentialAccessRequest request,
         CancellationToken cancellationToken)
@@ -208,7 +211,10 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
                 remembered.Request == policyRequest && remembered.Authorization == authorization &&
                 expectedAccount is not null)
             {
-                var retainedAccount = cache.AccountIdentifier;
+                if (!cache.TryBeginRemembered(out var observedGeneration))
+                {
+                    return new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>();
+                }
                 using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 bound.CancelAfter(TimeSpan.FromSeconds(15));
                 GitHubCredentialMaterial? read;
@@ -242,7 +248,7 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
                     return new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>();
                 }
                 cancellationToken.ThrowIfCancellationRequested();
-                if (cache.CommitRemembered(material, retainedAccount) is not { } committedGeneration)
+                if (cache.CommitRemembered(material, observedGeneration) is not { } committedGeneration)
                 {
                     return new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>();
                 }
@@ -704,9 +710,20 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
             }
         }
 
+        public bool TryBeginRemembered(out CredentialMaterialGenerationIdentifier? generation)
+        {
+            lock (this.gate)
+            {
+                generation = this.current?.Generation;
+                // An empty cache with retained identity was cleared, not cold or naturally expired.
+                // Do not silently restore material after a provider rejection or cache deletion.
+                return generation is not null || this.accountIdentifier is null;
+            }
+        }
+
         public CredentialMaterialGenerationIdentifier? CommitRemembered(
             GitHubCredentialMaterial material,
-            CredentialAccountIdentifier? retainedAccount)
+            CredentialMaterialGenerationIdentifier? observedGeneration)
         {
             lock (this.gate)
             {
@@ -714,7 +731,8 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
                 {
                     return live.Account == material.Account ? live.Generation : null;
                 }
-                if (this.accountIdentifier != retainedAccount)
+                if (this.current?.Generation != observedGeneration ||
+                    (this.current is null && this.accountIdentifier is not null))
                 {
                     return null;
                 }
