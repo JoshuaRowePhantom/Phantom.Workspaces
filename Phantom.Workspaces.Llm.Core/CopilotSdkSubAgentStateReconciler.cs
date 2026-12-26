@@ -49,7 +49,8 @@ internal sealed class CopilotSdkSubAgentStateReconciler(
                 }
                 return false;
             }
-            if (this.ledger.Head is { } previous && live.ParentId is { } parent && parent != previous)
+            if (live.Ephemeral is not true
+                && this.ledger.Head is { } previous && live.ParentId is { } parent && parent != previous)
             {
                 var events = await replay(this.shutdown.Token).ConfigureAwait(false);
                 foreach (var recovered in OrderReplay(events))
@@ -67,7 +68,8 @@ internal sealed class CopilotSdkSubAgentStateReconciler(
     private void AcceptOrQueue(SessionEvent value, Action<SessionEvent> apply, bool live)
     {
         if (value.Id != Guid.Empty && this.processedEventIds.ContainsKey(value.Id)) return;
-        if (this.ledger.Head is { } previous && value.ParentId is { } parent && parent != previous)
+        if (value.Ephemeral is not true
+            && this.ledger.Head is { } previous && value.ParentId is { } parent && parent != previous)
         {
             if (value.Id != Guid.Empty &&
                 (!this.pendingEvents.TryGetValue(value.Id, out var pending) || live && !pending.Live))
@@ -123,7 +125,9 @@ internal sealed class CopilotSdkSubAgentStateReconciler(
             new(live, start?.AgentId ?? "", start?.Data.ToolCallId,
                 (value as SubagentStartedEvent)?.Data.ToolCallId))) return;
         apply(value);
-        if (value.Id != Guid.Empty) this.ledger.Head = value.Id;
+        // Ephemeral siblings can share a durable parent or originate in a child context.
+        // Keep their identities for deduplication and correlation, not as durable predecessors.
+        if (value.Id != Guid.Empty && value.Ephemeral is not true) this.ledger.Head = value.Id;
     }
 
     // Called from the ordered acceptance callback, while the identity ledger is owned by eventGate.

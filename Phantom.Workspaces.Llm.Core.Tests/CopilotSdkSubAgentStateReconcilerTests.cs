@@ -18,16 +18,19 @@ public sealed class CopilotSdkSubAgentStateReconcilerTests
             Id = Guid.NewGuid(), AgentId = "child",
             Data = new() { ToolCallId = "call", AgentName = "task", AgentDisplayName = "Task", AgentDescription = "test" },
         };
-        var invalidation = new SessionBackgroundTasksChangedEvent { Id = Guid.NewGuid(), ParentId = start.Id, Data = new() };
+        var invalidation = new SessionBackgroundTasksChangedEvent
+        {
+            Id = Guid.NewGuid(), ParentId = start.Id, Ephemeral = true, Data = new(),
+        };
         SessionEvent terminal = outcome == "failed"
             ? new SubagentFailedEvent
             {
-                Id = Guid.NewGuid(), ParentId = invalidation.Id, AgentId = "child",
+                Id = Guid.NewGuid(), ParentId = start.Id, AgentId = "child",
                 Data = new() { ToolCallId = "call", AgentName = "task", AgentDisplayName = "Task", Error = "synthetic failure" },
             }
             : new SubagentCompletedEvent
             {
-                Id = Guid.NewGuid(), ParentId = invalidation.Id, AgentId = "child",
+                Id = Guid.NewGuid(), ParentId = start.Id, AgentId = "child",
                 Data = new() { ToolCallId = "call", AgentName = "task", AgentDisplayName = "Task", Cancelled = outcome == "cancelled" },
             };
         var store = new CopilotSubAgentLifecycleStore();
@@ -114,7 +117,7 @@ public sealed class CopilotSdkSubAgentStateReconcilerTests
     }
 
     [Fact]
-    public async Task CopilotSdkSubAgentStateReconciler_EphemeralGapWithoutReplay_RequestsSnapshot()
+    public async Task CopilotSdkSubAgentStateReconciler_DurableGapWithoutReplay_QueuesUntilPredecessorArrives()
     {
         var first = new SessionBackgroundTasksChangedEvent { Id = Guid.NewGuid(), Data = new SessionBackgroundTasksChangedData() };
         var live = new SessionBackgroundTasksChangedEvent
@@ -134,6 +137,67 @@ public sealed class CopilotSdkSubAgentStateReconcilerTests
             Id = live.ParentId!.Value, ParentId = first.Id, Data = new SessionBackgroundTasksChangedData(),
         }, _ => Task.FromResult<IReadOnlyList<SessionEvent>>([]), e => applied.Add(e.Id)));
         Assert.Equal([first.Id, live.ParentId.Value, live.Id], applied);
+    }
+
+    [Fact]
+    public async Task CopilotSdkSubAgentStateReconciler_EphemeralSiblingsAndChildContext_DoNotReplayOrAdvanceDurableHead()
+    {
+        var first = new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() };
+        var sibling = new SessionBackgroundTasksChangedEvent
+        {
+            Id = Guid.NewGuid(), ParentId = first.Id, Ephemeral = true, Data = new(),
+        };
+        var otherSibling = new SessionBackgroundTasksChangedEvent
+        {
+            Id = Guid.NewGuid(), ParentId = first.Id, Ephemeral = true, Data = new(),
+        };
+        var childContext = new SessionBackgroundTasksChangedEvent
+        {
+            Id = Guid.NewGuid(), ParentId = Guid.NewGuid(), AgentId = "child", Ephemeral = true, Data = new(),
+        };
+        var next = new SessionIdleEvent { Id = Guid.NewGuid(), ParentId = first.Id, Data = new() };
+        var applied = new List<Guid>();
+        using var reconciler = new CopilotSdkSubAgentStateReconciler(
+            _ => Task.FromResult<IReadOnlyList<TaskInfo>>([]), _ => { });
+        Task<IReadOnlyList<SessionEvent>> NoReplay(CancellationToken _) =>
+            throw new Xunit.Sdk.XunitException("Ephemeral traffic must not trigger durable predecessor replay.");
+
+        foreach (var e in new SessionEvent[] { first, sibling, otherSibling, childContext, next, childContext, sibling })
+            Assert.False(await reconciler.ObserveEventAsync(e, NoReplay, value => applied.Add(value.Id)));
+
+        Assert.Equal([first.Id, sibling.Id, otherSibling.Id, childContext.Id, next.Id], applied);
+    }
+
+    [Fact]
+    public async Task CopilotSdkSubAgentStateReconciler_ReplayWithEphemeralSibling_PreservesGapRepairAndLivePromotion()
+    {
+        var first = new SessionIdleEvent { Id = Guid.NewGuid(), Data = new() };
+        var missing = new SessionIdleEvent { Id = Guid.NewGuid(), ParentId = first.Id, Data = new() };
+        var transient = new SessionBackgroundTasksChangedEvent
+        {
+            Id = Guid.NewGuid(), ParentId = missing.Id, Ephemeral = true, Data = new(),
+        };
+        var next = new SessionIdleEvent { Id = Guid.NewGuid(), ParentId = missing.Id, Data = new() };
+        var applied = new List<Guid>();
+        var promoted = new List<Guid>();
+        var replayCount = 0;
+        using var reconciler = new CopilotSdkSubAgentStateReconciler(
+            _ => Task.FromResult<IReadOnlyList<TaskInfo>>([]), _ => { });
+        Task<IReadOnlyList<SessionEvent>> Replay(CancellationToken _)
+        {
+            replayCount++;
+            return Task.FromResult<IReadOnlyList<SessionEvent>>([transient, missing]);
+        }
+        void Apply(SessionEvent e) => applied.Add(e.Id);
+        void Promote(SessionEvent e) => promoted.Add(e.Id);
+
+        Assert.False(await reconciler.ObserveEventAsync(first, Replay, Apply, liveProjection: false));
+        Assert.False(await reconciler.ObserveEventAsync(next, Replay, Apply, liveProjection: false));
+        Assert.False(await reconciler.ObserveEventAsync(transient, Replay, Apply, promote: Promote));
+        Assert.False(await reconciler.ObserveEventAsync(transient, Replay, Apply, promote: Promote));
+        Assert.Equal(1, replayCount);
+        Assert.Equal([first.Id, missing.Id, transient.Id, next.Id], applied);
+        Assert.Equal([transient.Id], promoted);
     }
 
     [Fact]
