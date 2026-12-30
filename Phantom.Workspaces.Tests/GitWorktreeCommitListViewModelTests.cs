@@ -256,7 +256,8 @@ public sealed class GitWorktreeCommitListViewModelTests : IDisposable
         {
             GitWorktreeCommitListViewModel.GitWorkStartedForTests = null;
             releaseWorker.TrySetResult();
-            await headClosed.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            // Drain the test handle even if the test itself was canceled.
+            await headClosed.Task.WaitAsync(TimeSpan.FromSeconds(15), CancellationToken.None);
         }
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refresh);
