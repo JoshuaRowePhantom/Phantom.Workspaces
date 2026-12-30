@@ -153,9 +153,11 @@ public sealed class DevTunnelConnectMintSessionTests
             fixture.Broker, identityRequest, new ManagementHandler(async (message, token) =>
             {
                 Assert.Equal("github", message.Headers.Authorization!.Scheme);
-                Assert.Equal("management identity only", message.Headers.Authorization.Parameter);
+                Assert.Equal(sends == 0 ? "management identity only" : "renewed management identity",
+                    message.Headers.Authorization.Parameter);
                 Assert.Equal("buffered request", await message.Content!.ReadAsStringAsync(token));
                 var response = new HttpResponseMessage(++sends == 1 || rejectAgain ? HttpStatusCode.Unauthorized : HttpStatusCode.OK);
+                fixture.Source.Material = "renewed management identity";
                 presentationScope = AccessPresentationScope.Runtime;
                 if (sends == 2)
                 {
@@ -179,6 +181,8 @@ public sealed class DevTunnelConnectMintSessionTests
         {
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.ApproveUntilCompletedAsync(sending));
             Assert.Equal(2, sends);
+            Assert.Equal(2, fixture.Source.Acquisitions);
+            Assert.Equal(0, fixture.Source.RememberedReads);
             Assert.True(replayContent.Disposed);
             return;
         }
@@ -187,6 +191,7 @@ public sealed class DevTunnelConnectMintSessionTests
         Assert.Equal(rejectAgain ? HttpStatusCode.Unauthorized : HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(2, sends);
         Assert.Equal(2, fixture.Source.Acquisitions);
+        Assert.Equal(0, fixture.Source.RememberedReads);
         Assert.Equal(rejectAgain ? CredentialGenerationInvalidationOutcome.Missing :
                 CredentialGenerationInvalidationOutcome.NoLongerCurrent,
             await first.InvalidateRejectedGenerationAsync(TestContext.Current.CancellationToken));
@@ -226,6 +231,7 @@ public sealed class DevTunnelConnectMintSessionTests
         {
             Assert.Equal(CredentialGenerationInvalidationOutcome.Invalidated,
                 await first.InvalidateRejectedGenerationAsync(TestContext.Current.CancellationToken));
+            fixture.Source.Material = "rotated management identity";
             var rotating = fixture.Broker.AcquireAsync(identityRequest, TestContext.Current.CancellationToken);
             await fixture.ApproveUntilCompletedAsync(rotating);
             replacement = Assert.IsType<AccessSucceeded<DevTunnelIdentityCredentialAccessResult>>(await rotating).Result;
@@ -239,6 +245,7 @@ public sealed class DevTunnelConnectMintSessionTests
         Assert.Equal(AccessErrorCode.InvalidGeneration, exception.ErrorCode);
         Assert.Equal(1, sends);
         Assert.Equal(2, fixture.Source.Acquisitions);
+        Assert.Equal(0, fixture.Source.RememberedReads);
         Assert.True(rejectedContent.Disposed);
         var rejected = Assert.IsType<DevTunnelIdentityCredentialAccessResult>(Assert.Single(observedBroker.AcquiredResults));
         Assert.NotSame(first, rejected);
@@ -249,7 +256,7 @@ public sealed class DevTunnelConnectMintSessionTests
         Assert.Equal(CredentialGenerationInvalidationOutcome.NoLongerCurrent,
             await first.InvalidateRejectedGenerationAsync(TestContext.Current.CancellationToken));
         Assert.NotEqual(first.AccessToken!.MaterialGeneration, replacement.AccessToken!.MaterialGeneration);
-        Assert.Equal("management identity only", Assert.IsType<SensitiveValueUseSucceeded<string>>(
+        Assert.Equal("rotated management identity", Assert.IsType<SensitiveValueUseSucceeded<string>>(
             await replacement.AccessToken!.UseAsync((material, _) => ValueTask.FromResult(material),
                 TestContext.Current.CancellationToken)).Result);
     }
@@ -719,11 +726,24 @@ public sealed class DevTunnelConnectMintSessionTests
     private sealed class Source : IGitHubCredentialAccessSource
     {
         public int Acquisitions { get; private set; }
+        public int RememberedReads { get; private set; }
+        public string Material { get; set; } = "management identity only";
         public ProviderAcquisitionKey? LastAcquisitionKey { get; private set; }
         public char[]? LastMaterial { get; private set; }
         public CredentialAccountIdentifier Account { get; } =
             CredentialIdentityFactory.CreateAccountIdentifier(CredentialProviderKind.GitHub, "authoritative principal");
         public bool EnvironmentExists() => false;
+        public ValueTask<GitHubCredentialMaterial?> ReadExistingCliAsync(CancellationToken cancellationToken)
+        {
+            this.RememberedReads++;
+            // The CLI can still export the same material after the tunnel service has rejected it.
+            return ValueTask.FromResult<GitHubCredentialMaterial?>(new()
+            {
+                Material = "management identity only".ToCharArray(),
+                Account = this.Account,
+            });
+        }
+
         public ValueTask<GitHubCredentialMaterial?> AcquireAsync(
             CredentialSourceKind source,
             ProviderInteractionPermit permit,
@@ -733,7 +753,7 @@ public sealed class DevTunnelConnectMintSessionTests
             Assert.True(permit.AuthorizesProvider(CredentialExecutorKind.GitHub, key));
             this.LastAcquisitionKey = key;
             this.Acquisitions++;
-            this.LastMaterial = "management identity only".ToCharArray();
+            this.LastMaterial = this.Material.ToCharArray();
             return ValueTask.FromResult<GitHubCredentialMaterial?>(new GitHubCredentialMaterial
             {
                 Material = this.LastMaterial,

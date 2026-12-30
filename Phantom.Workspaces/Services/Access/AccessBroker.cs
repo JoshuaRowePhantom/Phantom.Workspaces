@@ -136,6 +136,26 @@ internal sealed class AccessBroker : IAccessBroker
         var pinnedCredential = inspection.Credential;
         CredentialSourceChoiceDescriptor selected = inspection.Sources[0];
         ReleaseMemoryScopeKind? selectedMemory = null;
+        if (request is GitHubCredentialAccessRequest && executor is GitHubCredentialAccessExecutor github &&
+            this.Policy is ReleaseAuthorizationPolicy releasePolicy &&
+            inspection.Sources.SingleOrDefault(source => source is
+                { Kind: CredentialSourceKind.GitHubCli, Usability: CredentialSourceUsability.AcquisitionRequired }) is { } cli &&
+            github.CanReadRememberedCli(cli.Identifier) &&
+            await releasePolicy.AuthorizeRememberedCliAsync(PolicyRequest(request, inspection, cli.Identifier, identifier, 1),
+                cancellationToken).ConfigureAwait(false) is { } remembered)
+        {
+            var outcome = await this.ExecuteCredentialAsync(request, executor, inspection, remembered.Authorization,
+                remembered.Request, null, Guid.NewGuid(), chain, cancellationToken, rememberedCli: remembered).ConfigureAwait(false);
+            if (outcome is not AccessAuthorizationRequired<TResult>)
+            {
+                return outcome;
+            }
+
+            // A remembered attempt cannot silently switch sources after a mismatch or revocation.
+            return await this.StartCredentialRow(request, executor, inspection, cli.Identifier, identifier, chain,
+                cancellationToken).ConfigureAwait(false);
+        }
+
         foreach (var source in inspection.Sources)
         {
             var policyRequest = PolicyRequest(request, inspection, source.Identifier, identifier, 1);
@@ -213,6 +233,9 @@ internal sealed class AccessBroker : IAccessBroker
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, this.lifetime.Token);
         using var rowCancellation = cancellation.Token.Register(() => this.registry.Cancel(identifier));
         long revision = 1;
+        DisplayedCredentialPerform? displayed = null;
+        var saved = false;
+        var peerCompletions = new List<Task<UserAuthorizationCompletion>>();
         try
         {
             while (true)
@@ -220,6 +243,11 @@ internal sealed class AccessBroker : IAccessBroker
                 cancellation.Token.ThrowIfCancellationRequested();
                 var decision = await this.registry.WaitForDecisionAsync(identifier, cancellation.Token).ConfigureAwait(false);
                 revision = decision.Revision;
+                displayed = decision.DisplayedPerform;
+                if (displayed is not null)
+                {
+                    this.registry.ClaimDisplayedPerform(identifier, displayed);
+                }
                 if (decision.State is UserAuthorizationState.Denied or UserAuthorizationState.Cancelled)
                 {
                     completion.TrySetResult(decision.State == UserAuthorizationState.Denied
@@ -228,7 +256,11 @@ internal sealed class AccessBroker : IAccessBroker
                 }
 
                 AccessOutcome<TResult> outcome;
+                ReleaseAuthorization? primaryAuthorization = null;
+                ResolvedCredentialIdentity? resolvedIdentity = null;
                 IReadOnlyList<CredentialSourceChoiceDescriptor>? renewalSources = null;
+                using var peerCancellation = decision.PeerResume is { } peerExecution
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token, peerExecution.AnchorCancellation) : null;
                 try
                 {
                     var inspection = await executor.InspectAsync(request, cancellation.Token).ConfigureAwait(false);
@@ -262,38 +294,64 @@ internal sealed class AccessBroker : IAccessBroker
                     else
                     {
                         var policyRequest = PolicyRequest(request, inspection, source.Identifier, identifier, revision);
-                        var authorization = await this.Policy.CommitAsync(new ReleasePolicyDecision
+                        if (decision.PeerResume is { } resume)
                         {
-                            Request = policyRequest,
-                            Scope = decision.Memory,
-                        }, cancellation.Token).ConfigureAwait(false);
-                        ProviderInteractionPermit? permit = null;
-                        var acquisitionGeneration = Guid.NewGuid();
-                        if (decision.PrimaryAction == UserAuthorizationPrimaryActionKind.Perform &&
-                            source.Usability != CredentialSourceUsability.Usable &&
-                            inspection.AcquisitionKeys.TryGetValue(source.Identifier, out var key))
+                            // The peer may use only the exact generation and authorization admitted for this row.
+                            outcome = policyRequest.Credential != resume.Request.Credential ||
+                                !inspection.CachedGenerations.TryGetValue(source.Identifier, out var generation) ||
+                                generation.Generation != resume.Generation
+                                ? Failure<TResult>(AccessErrorCode.IdentityMismatch)
+                                : await this.ExecuteCredentialAsync(request, executor, inspection, resume.Authorization, resume.Request,
+                                    null, Guid.NewGuid(), chain, peerCancellation!.Token, requiredGeneration: resume.Generation).ConfigureAwait(false);
+                        }
+                        else
                         {
-                            if (key.Source != source.Identifier ||
-                                key.Configuration != inspection.Credential.LogicalIdentifier)
+                            var authorization = await this.Policy.CommitAsync(new ReleasePolicyDecision
                             {
-                                throw new InvalidOperationException("The executor did not declare the selected acquisition identity.");
+                                Request = policyRequest,
+                                Scope = decision.Memory,
+                            }, cancellation.Token).ConfigureAwait(false);
+                            primaryAuthorization = authorization;
+                            saved = displayed is not null && authorization.MemoryIdentifier is not null &&
+                                policyRequest.Credential.AccountIdentifier is not null;
+                            ProviderInteractionPermit? permit = null;
+                            var acquisitionGeneration = Guid.NewGuid();
+                            if (decision.PrimaryAction == UserAuthorizationPrimaryActionKind.Perform &&
+                                source.Usability != CredentialSourceUsability.Usable &&
+                                inspection.AcquisitionKeys.TryGetValue(source.Identifier, out var key))
+                            {
+                                if (key.Source != source.Identifier ||
+                                    key.Configuration != inspection.Credential.LogicalIdentifier)
+                                {
+                                    throw new InvalidOperationException("The executor did not declare the selected acquisition identity.");
+                                }
+
+                                permit = new ProviderInteractionPermit(
+                                    identifier, revision, executor.Kind, acquisitionGeneration, key,
+                                    () => this.IsCurrentExecution(identifier, decision.Revision, acquisitionGeneration),
+                                    new ProviderExecutionAuthorizationBinding
+                                    {
+                                        Policy = this.Policy,
+                                        Authorization = authorization,
+                                        Request = policyRequest,
+                                        AcquisitionKey = key,
+                                    });
                             }
 
-                            permit = new ProviderInteractionPermit(
-                                identifier, revision, executor.Kind, acquisitionGeneration, key,
-                                () => this.IsCurrentExecution(identifier, decision.Revision, acquisitionGeneration),
-                                new ProviderExecutionAuthorizationBinding
+                            outcome = await this.ExecuteCredentialAsync(
+                                request, executor, inspection, authorization, policyRequest, permit, acquisitionGeneration, chain, cancellation.Token,
+                                deferPendingSourceRefresh: displayed is not null,
+                                onFinalized: displayed is null ? null : identity =>
                                 {
-                                    Policy = this.Policy,
-                                    Authorization = authorization,
-                                    Request = policyRequest,
-                                    AcquisitionKey = key,
-                                });
+                                    resolvedIdentity = identity;
+                                    saved = authorization.MemoryIdentifier is not null;
+                                }).ConfigureAwait(false);
                         }
-
-                        outcome = await this.ExecuteCredentialAsync(
-                            request, executor, inspection, authorization, policyRequest, permit, acquisitionGeneration, chain, cancellation.Token).ConfigureAwait(false);
                     }
+                }
+                catch (OperationCanceledException) when (peerCancellation?.IsCancellationRequested == true && !cancellation.IsCancellationRequested)
+                {
+                    outcome = new AccessCancelled<TResult>();
                 }
                 catch (ReleaseIdentityMismatchException)
                 {
@@ -318,11 +376,18 @@ internal sealed class AccessBroker : IAccessBroker
                 }
 
                 cancellation.Token.ThrowIfCancellationRequested();
+                if (peerCancellation?.IsCancellationRequested == true && outcome is AccessSucceeded<TResult> cancelledPeer)
+                {
+                    await cancelledPeer.Result.DisposeAsync().ConfigureAwait(false);
+                    outcome = new AccessCancelled<TResult>();
+                }
                 var state = outcome switch
                 {
                     AccessSucceeded<TResult> => UserAuthorizationState.Completed,
                     AccessDenied<TResult> => UserAuthorizationState.Denied,
-                    AccessAuthorizationRequired<TResult> or AccessReacquisitionRequired<TResult> => UserAuthorizationState.RenewalNeeded,
+                    AccessCancelled<TResult> => UserAuthorizationState.Cancelled,
+                    AccessAuthorizationRequired<TResult> or AccessReacquisitionRequired<TResult> when decision.PeerResume is null =>
+                        UserAuthorizationState.RenewalNeeded,
                     _ => UserAuthorizationState.Failed,
                 };
                 var accepted = this.registry.Complete(identifier, revision, state);
@@ -336,15 +401,49 @@ internal sealed class AccessBroker : IAccessBroker
                 }
 
                 var awaitingRenewal = outcome is AccessReacquisitionRequired<TResult> { AwaitExplicitRenewal: true };
-                if (!accepted || (!awaitingRenewal && !completion.TrySetResult(outcome)))
+                var delivered = false;
+                try
                 {
-                    if (outcome is AccessSucceeded<TResult> succeeded)
+                    if (displayed is not null)
+                    {
+                        if (accepted && outcome is AccessSucceeded<TResult> { Result: GitHubCredentialAccessResult github } &&
+                            request is GitHubCredentialAccessRequest githubRequest && resolvedIdentity is { } identity &&
+                            primaryAuthorization is { } anchor && this.Policy is ReleaseAuthorizationPolicy policy)
+                        {
+                            foreach (var peer in displayed.Peers)
+                            {
+                                if (cancellation.IsCancellationRequested) { break; }
+                                if (this.pendingInspections.TryGetValue(peer.Selection.Identifier, out var pending) &&
+                                    await pending.PreparePeerResumeAsync(githubRequest, identity, github.Lease.MaterialGeneration,
+                                        anchor, policy, peer.Selection, cancellation.Token).ConfigureAwait(false) is { } peerResume &&
+                                    this.registry.TryResumeDisplayedPeer(peer, peerResume, cancellation.Token) is { } peerCompletion)
+                                {
+                                    peerCompletions.Add(peerCompletion);
+                                }
+                            }
+                        }
+                        await Task.WhenAll(peerCompletions).WaitAsync(cancellation.Token).ConfigureAwait(false);
+                        displayed.Result.TrySetResult(new(accepted ? state : UserAuthorizationState.Cancelled, saved, peerCompletions.ToArray()));
+                        displayed = null;
+                    }
+
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    delivered = accepted && !awaitingRenewal && completion.TrySetResult(outcome);
+                }
+                finally
+                {
+                    if (!delivered && outcome is AccessSucceeded<TResult> succeeded)
                     {
                         await succeeded.Result.DisposeAsync().ConfigureAwait(false);
                     }
                 }
 
-                if (state is UserAuthorizationState.Completed or UserAuthorizationState.Denied)
+                if (decision.DisplayedPerform is not null && state == UserAuthorizationState.Completed && delivered)
+                {
+                    await this.RefreshPendingSourcesAsync(cancellation.Token).ConfigureAwait(false);
+                }
+
+                if (state is UserAuthorizationState.Completed or UserAuthorizationState.Denied or UserAuthorizationState.Cancelled)
                 {
                     return;
                 }
@@ -367,6 +466,8 @@ internal sealed class AccessBroker : IAccessBroker
         }
         finally
         {
+            displayed?.Result.TrySetResult(new(cancellation.IsCancellationRequested ? UserAuthorizationState.Cancelled :
+                UserAuthorizationState.Failed, saved, peerCompletions.ToArray()));
             this.pendingInspections.TryRemove(identifier, out _);
         }
     }
@@ -380,7 +481,11 @@ internal sealed class AccessBroker : IAccessBroker
         ProviderInteractionPermit? permit,
         Guid acquisitionGeneration,
         IReadOnlyList<CredentialDependencyKey> chain,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RememberedCliAuthorization? rememberedCli = null,
+        bool deferPendingSourceRefresh = false,
+        Action<ResolvedCredentialIdentity>? onFinalized = null,
+        CredentialMaterialGenerationIdentifier? requiredGeneration = null)
         where TRequest : CredentialAccessRequest<TResult>
         where TResult : ICredentialAccessResult
     {
@@ -390,7 +495,12 @@ internal sealed class AccessBroker : IAccessBroker
             policyRequest, permit is not null,
             (action, token) => this.RequireCredentialAsync(
                 request, executor, inspection, policyRequest.SourceIdentifier, authorization.Scope, chain, action, token),
-            request.PresentationOwner);
+            request.PresentationOwner)
+        {
+            RememberedCli = rememberedCli,
+            DeferPendingSourceRefresh = deferPendingSourceRefresh,
+            RequiredGeneration = requiredGeneration,
+        };
         this.activeExecutions[context.RequestIdentifier] = new ExecutionGeneration
         {
             Revision = context.Revision,
@@ -418,6 +528,7 @@ internal sealed class AccessBroker : IAccessBroker
             if (ready.ResolvedIdentity is { } identity)
             {
                 await this.Policy.FinalizeCredentialIdentityAsync(authorization.Identifier, identity, cancellationToken).ConfigureAwait(false);
+                onFinalized?.Invoke(identity);
                 policyRequest = policyRequest with { Credential = policyRequest.Credential with { AccountIdentifier = identity.AccountIdentifier } };
                 context.PolicyRequest = policyRequest;
             }
@@ -758,6 +869,8 @@ internal sealed class AccessBroker : IAccessBroker
         where TResult : IAccessResult => outcome switch
         {
             CredentialExecutionDenied<TResult> => new AccessDenied<TResult> { Reason = AccessDenialReason.PolicyDenied },
+            CredentialExecutionAuthorizationRequired<TResult> =>
+                new AccessAuthorizationRequired<TResult> { RequestIdentifier = identifier },
             CredentialExecutionMissing<TResult> or CredentialExecutionInteractionRequired<TResult> =>
                 new AccessReacquisitionRequired<TResult> { RequestIdentifier = identifier },
             CredentialExecutionRenewalRequired<TResult> =>
@@ -994,6 +1107,10 @@ internal sealed class AccessBroker : IAccessBroker
     {
         ValueTask<(IReadOnlyList<CredentialSourceChoiceDescriptor> Sources,
             IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource>? Bindings)> InspectAsync(CancellationToken cancellationToken);
+
+        ValueTask<CredentialPeerResume?> PreparePeerResumeAsync(GitHubCredentialAccessRequest primary,
+            ResolvedCredentialIdentity identity, CredentialMaterialGenerationIdentifier generation, ReleaseAuthorization anchor,
+            ReleaseAuthorizationPolicy policy, PendingAuthorizationSelection selection, CancellationToken cancellationToken);
     }
 
     private sealed record ExecutionGeneration
@@ -1009,6 +1126,35 @@ internal sealed class AccessBroker : IAccessBroker
         where TRequest : CredentialAccessRequest<TResult>
         where TResult : ICredentialAccessResult
     {
+        public async ValueTask<CredentialPeerResume?> PreparePeerResumeAsync(GitHubCredentialAccessRequest primary,
+            ResolvedCredentialIdentity identity, CredentialMaterialGenerationIdentifier generation, ReleaseAuthorization anchor,
+            ReleaseAuthorizationPolicy policy, PendingAuthorizationSelection selection, CancellationToken cancellationToken)
+        {
+            if (request is not GitHubCredentialAccessRequest peer || executor is not GitHubCredentialAccessExecutor ||
+                peer.Purpose != primary.Purpose || peer.Use.Kind != primary.Use.Kind ||
+                peer.Use.CohortDestination != primary.Use.CohortDestination ||
+                peer.Credential.LogicalIdentifier != identity.LogicalIdentifier ||
+                !peer.Use.MemoryScopes.Contains(ReleaseMemoryScopeKind.AllUses))
+            {
+                return null;
+            }
+
+            var inspection = await executor.InspectAsync(request, cancellationToken).ConfigureAwait(false);
+            if (!inspection.CachedGenerations.TryGetValue(identity.SourceIdentifier, out var cached) ||
+                cached.Generation != generation || cached.AccountIdentifier != identity.AccountIdentifier)
+            {
+                return null;
+            }
+
+            var bound = PolicyRequest(request, inspection, identity.SourceIdentifier, selection.Identifier, selection.Revision + 1);
+            if (bound.SourceKind != CredentialSourceKind.GitHubCli || bound.Credential.AccountIdentifier != identity.AccountIdentifier)
+            {
+                return null;
+            }
+            var authorization = await policy.AuthorizeFromBroadGrantAsync(anchor, bound, cancellationToken).ConfigureAwait(false);
+            return authorization is null ? null : new(bound, authorization, generation, cancellationToken);
+        }
+
         public async ValueTask<(IReadOnlyList<CredentialSourceChoiceDescriptor> Sources,
             IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource>? Bindings)> InspectAsync(CancellationToken cancellationToken)
         {

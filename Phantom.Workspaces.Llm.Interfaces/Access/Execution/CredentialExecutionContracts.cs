@@ -64,6 +64,8 @@ internal sealed record CredentialExecutionRenewalRequired<TResult> : CredentialE
     where TResult : IAccessResult;
 internal sealed record CredentialExecutionMissing<TResult> : CredentialExecutionOutcome<TResult>
     where TResult : IAccessResult;
+internal sealed record CredentialExecutionAuthorizationRequired<TResult> : CredentialExecutionOutcome<TResult>
+    where TResult : IAccessResult;
 internal sealed record CredentialExecutionDenied<TResult> : CredentialExecutionOutcome<TResult>
     where TResult : IAccessResult;
 internal sealed record CredentialExecutionFailed<TResult> : CredentialExecutionOutcome<TResult>

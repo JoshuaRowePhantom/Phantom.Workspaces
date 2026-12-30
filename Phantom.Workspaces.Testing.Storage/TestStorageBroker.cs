@@ -479,7 +479,7 @@ namespace Phantom.Workspaces.Testing.Storage
 
                 internal void DeleteCurrent(TestStorageCleanupPolicy policy)
                 {
-                    DeleteEntry(Current, Previous!, policy);
+                    DeleteEntry(Current, Previous!, policy, Current.SupportsPosixUnlink());
                 }
 
                 internal void DeleteChild(string name, TestStorageCleanupPolicy policy, bool allowMissing = false,
@@ -491,11 +491,12 @@ namespace Phantom.Workspaces.Testing.Storage
                     {
                         if (directoryOnly && !child.IsDirectory && !child.IsLink)
                             throw new IOException("An owned directory was replaced by a file: " + child.Path);
-                        DeleteEntry(child, Current, policy);
+                        DeleteEntry(child, Current, policy, Current.SupportsPosixUnlink());
                     }
                 }
 
-                private static void DeleteEntry(StorageNode entry, StorageNode parent, TestStorageCleanupPolicy policy)
+                private static void DeleteEntry(StorageNode entry, StorageNode parent, TestStorageCleanupPolicy policy,
+                    bool posixUnlink)
                 {
                     if (entry.IsDirectory && !entry.IsLink)
                     {
@@ -505,7 +506,7 @@ namespace Phantom.Workspaces.Testing.Storage
                         {
                             using var child = StorageNode.Open(System.IO.Path.Combine(entry.Path, System.IO.Path.GetFileName(path)),
                                 entry, locked: true, delete: true);
-                            DeleteEntry(child, entry, policy);
+                            DeleteEntry(child, entry, policy, posixUnlink);
                         }
                     }
                     if (OperatingSystem.IsWindows())
@@ -516,9 +517,7 @@ namespace Phantom.Workspaces.Testing.Storage
                                 throw new UnauthorizedAccessException("Owned file is read-only: " + entry.Path);
                             File.SetAttributes(entry.Path, entry.Attributes & ~FileAttributes.ReadOnly);
                         }
-                        byte disposition = 1;
-                        if (!StorageNode.SetFileInformationByHandle(entry.Handle, 4, ref disposition, 1))
-                            StorageNode.ThrowNative(entry.Path);
+                        entry.DeleteWindows(posixUnlink);
                     }
                     else
                     {
@@ -627,6 +626,37 @@ namespace Phantom.Workspaces.Testing.Storage
                         throw new IOException("Filesystem identity no longer matches issued ownership: " + Path);
                 }
 
+                internal bool SupportsPosixUnlink()
+                {
+                    if (!OperatingSystem.IsWindows()) return false;
+                    const uint fileSupportsPosixUnlinkRename = 0x00000400;
+                    if (!GetVolumeInformationByHandleW(Handle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
+                        out var flags, IntPtr.Zero, 0))
+                        ThrowNative(Path);
+                    return (flags & fileSupportsPosixUnlinkRename) != 0;
+                }
+
+                internal void DeleteWindows(bool posixUnlink)
+                {
+                    if (posixUnlink)
+                    {
+                        // Drop the name when this handle closes, even if another handle shared delete access.
+                        // Legacy disposition can otherwise strand a delete-pending child in its parent.
+                        const uint fileDispositionInfoEx = 21;
+                        const uint delete = 0x1, posixSemantics = 0x2, forceImageSectionCheck = 0x4;
+                        uint flags = delete | posixSemantics | forceImageSectionCheck;
+                        if (!SetFileInformationByHandle(Handle, fileDispositionInfoEx, ref flags, sizeof(uint)))
+                            ThrowNative(Path);
+                    }
+                    else
+                    {
+                        const uint fileDispositionInfo = 4;
+                        byte disposition = 1;
+                        if (!SetFileInformationByHandle(Handle, fileDispositionInfo, ref disposition, sizeof(byte)))
+                            ThrowNative(Path);
+                    }
+                }
+
                 internal static void ThrowNative(string path, int? code = null)
                 {
                     var error = code ?? Marshal.GetLastPInvokeError();
@@ -652,7 +682,15 @@ namespace Phantom.Workspaces.Testing.Storage
                 private static extern bool GetFileInformationByHandle(SafeFileHandle file, out WindowsInformation information);
                 [DllImport("kernel32.dll", SetLastError = true)]
                 [return: MarshalAs(UnmanagedType.Bool)]
-                internal static extern bool SetFileInformationByHandle(SafeFileHandle file, uint kind, ref byte information, uint size);
+                private static extern bool GetVolumeInformationByHandleW(SafeFileHandle file, IntPtr volumeName,
+                    uint volumeNameSize, IntPtr serialNumber, IntPtr maximumComponentLength, out uint flags,
+                    IntPtr fileSystemName, uint fileSystemNameSize);
+                [DllImport("kernel32.dll", SetLastError = true)]
+                [return: MarshalAs(UnmanagedType.Bool)]
+                private static extern bool SetFileInformationByHandle(SafeFileHandle file, uint kind, ref byte information, uint size);
+                [DllImport("kernel32.dll", SetLastError = true)]
+                [return: MarshalAs(UnmanagedType.Bool)]
+                private static extern bool SetFileInformationByHandle(SafeFileHandle file, uint kind, ref uint information, uint size);
                 [DllImport("libc", SetLastError = true)]
                 private static extern int openat(int parent, string path, int flags);
                 [DllImport("libc", SetLastError = true)]

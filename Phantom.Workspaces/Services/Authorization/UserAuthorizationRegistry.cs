@@ -13,6 +13,23 @@ internal sealed record UserAuthorizationDecision
     public required ReleaseMemoryScopeKind Memory { get; init; }
     public required CredentialSourceIdentifier Source { get; init; }
     public required UserAuthorizationPrimaryActionKind PrimaryAction { get; init; }
+    public DisplayedCredentialPerform? DisplayedPerform { get; init; }
+    public CredentialPeerResume? PeerResume { get; init; }
+}
+
+internal sealed record FrozenPerformPeer(PendingAuthorizationSelection Selection, bool ExplicitSource, Func<bool> SelectionIsCurrent);
+
+internal sealed record CredentialPeerResume(
+    ReleasePolicyRequest Request, ReleaseAuthorization Authorization, CredentialMaterialGenerationIdentifier Generation,
+    CancellationToken AnchorCancellation);
+
+internal sealed record DisplayedPerformResult(
+    UserAuthorizationState PrimaryState, bool Saved, IReadOnlyList<Task<UserAuthorizationCompletion>> Peers);
+
+internal sealed class DisplayedCredentialPerform(IReadOnlyList<FrozenPerformPeer> peers)
+{
+    public IReadOnlyList<FrozenPerformPeer> Peers { get; } = peers;
+    public TaskCompletionSource<DisplayedPerformResult> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 }
 
 internal sealed record CredentialCohortIdentity(
@@ -42,7 +59,18 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
 
     public Task ActAsync(
         UserAuthorizationAction action,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) => this.ActCoreAsync(action, null, cancellationToken);
+
+    internal async Task<DisplayedPerformResult> PerformDisplayedAsync(
+        ApplyUserAuthorizationAction action, IReadOnlyList<FrozenPerformPeer> peers)
+    {
+        var perform = new DisplayedCredentialPerform(peers);
+        await this.ActCoreAsync(action, perform, CancellationToken.None).ConfigureAwait(false);
+        return await perform.Result.Task.ConfigureAwait(false);
+    }
+
+    private Task ActCoreAsync(
+        UserAuthorizationAction action, DisplayedCredentialPerform? perform, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         UserAuthorizationSnapshot updated;
@@ -84,11 +112,46 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
             var primaryAction = sourceOption.Usability == CredentialSourceUsability.Usable
                 ? UserAuthorizationPrimaryActionKind.Allow
                 : UserAuthorizationPrimaryActionKind.Perform;
-            updated = Admit(row, state, memoryOption.Identifier, memoryOption.Scope, source, primaryAction);
+            if (perform is not null && (snapshot.State != UserAuthorizationState.Pending ||
+                primaryAction != UserAuthorizationPrimaryActionKind.Perform ||
+                sourceOption.Kind != CredentialSourceKind.GitHubCli || memoryOption.Scope != ReleaseMemoryScopeKind.AllUses))
+            {
+                throw new UserAuthorizationActionRejectedException(UserAuthorizationActionRejection.InvalidSelection);
+            }
+            updated = Admit(row, state, memoryOption.Identifier, memoryOption.Scope, source, primaryAction, perform);
         }
 
         this.Notify(updated);
         return Task.CompletedTask;
+    }
+
+    internal Task<UserAuthorizationCompletion>? TryResumeDisplayedPeer(
+        FrozenPerformPeer peer, CredentialPeerResume resume, CancellationToken cancellationToken)
+    {
+        Task<UserAuthorizationCompletion> completion;
+        UserAuthorizationSnapshot updated;
+        lock (this.gate)
+        {
+            var selection = peer.Selection;
+            if (this.disposed || cancellationToken.IsCancellationRequested ||
+                this.CheckPending(selection, out var row) is not null || !peer.SelectionIsCurrent() ||
+                resume.Request.RequestIdentifier != selection.Identifier || resume.Request.RequestGeneration != selection.Revision + 1 ||
+                (peer.ExplicitSource && selection.Source != resume.Request.SourceIdentifier) ||
+                !row!.Snapshot.SourceOptions.Any(option => option.Identifier == resume.Request.SourceIdentifier))
+            {
+                return null;
+            }
+            var once = row.Snapshot.MemoryOptions.SingleOrDefault(option => option.Scope == ReleaseMemoryScopeKind.AllowOnce);
+            if (once is null || (selection.ExplicitMemory && selection.Memory != once.Identifier))
+            {
+                return null;
+            }
+            updated = Admit(row, UserAuthorizationState.Performing, once.Identifier, once.Scope, resume.Request.SourceIdentifier,
+                UserAuthorizationPrimaryActionKind.Allow, resume: resume);
+            completion = row.Completion.Task;
+        }
+        this.Notify(updated);
+        return completion;
     }
 
     internal IReadOnlyList<PendingAuthorizationResult> DecideDisplayedPending(
@@ -179,7 +242,8 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
 
     private static UserAuthorizationSnapshot Admit(
         Row row, UserAuthorizationState state, ReleaseMemoryOptionIdentifier memory, ReleaseMemoryScopeKind scope,
-        CredentialSourceIdentifier source, UserAuthorizationPrimaryActionKind primaryAction)
+        CredentialSourceIdentifier source, UserAuthorizationPrimaryActionKind primaryAction,
+        DisplayedCredentialPerform? perform = null, CredentialPeerResume? resume = null)
     {
         var updated = row.Snapshot with
         {
@@ -192,6 +256,7 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
             SafeStatus = Status(state),
         };
         row.Snapshot = updated;
+        row.UnclaimedPerform = perform;
         if (row.Completion.Task.IsCompleted && state == UserAuthorizationState.Performing)
         {
             row.Completion = NewCompletion();
@@ -204,6 +269,8 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
             Memory = scope,
             Source = source,
             PrimaryAction = primaryAction,
+            DisplayedPerform = perform,
+            PeerResume = resume,
         });
         if (state != UserAuthorizationState.Performing)
         {
@@ -257,6 +324,17 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
         {
             ObjectDisposedException.ThrowIf(this.disposed, this);
             return this.rows[identifier].Decisions.Reader.ReadAsync(cancellationToken);
+        }
+    }
+
+    internal void ClaimDisplayedPerform(UserAuthorizationRequestIdentifier identifier, DisplayedCredentialPerform perform)
+    {
+        lock (this.gate)
+        {
+            if (this.rows.TryGetValue(identifier, out var row) && row.UnclaimedPerform == perform)
+            {
+                row.UnclaimedPerform = null;
+            }
         }
     }
 
@@ -339,6 +417,11 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
                 SafeStatus = Status(state),
             };
             row.Snapshot = updated;
+            if (state == UserAuthorizationState.Cancelled)
+            {
+                row.UnclaimedPerform?.Result.TrySetResult(new(state, false, []));
+                row.UnclaimedPerform = null;
+            }
             if (state != UserAuthorizationState.RenewalNeeded)
             {
                 row.Completion.TrySetResult(Completion(updated));
@@ -364,6 +447,7 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
             previous = this.rows.Values.Select(row => row.Snapshot).ToArray();
             foreach (var row in this.rows.Values)
             {
+                row.UnclaimedPerform?.Result.TrySetResult(new(UserAuthorizationState.Cancelled, false, []));
                 row.Completion.TrySetResult(Completion(row.Snapshot with { State = UserAuthorizationState.Cancelled }));
                 row.Decisions.Writer.TryComplete();
             }
@@ -416,6 +500,7 @@ public sealed class UserAuthorizationRegistry : IUserAuthorizationRegistry
         public required IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource> InitialCohortSources { get; init; }
         public required IReadOnlyDictionary<CredentialSourceIdentifier, CredentialCohortSource> CohortSources { get; set; }
         public TaskCompletionSource<UserAuthorizationCompletion> Completion { get; set; } = NewCompletion();
+        public DisplayedCredentialPerform? UnclaimedPerform { get; set; }
         public Channel<UserAuthorizationDecision> Decisions { get; } = Channel.CreateUnbounded<UserAuthorizationDecision>(
             new UnboundedChannelOptions { AllowSynchronousContinuations = false });
     }

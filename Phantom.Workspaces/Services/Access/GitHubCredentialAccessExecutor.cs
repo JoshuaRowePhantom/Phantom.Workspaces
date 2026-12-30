@@ -60,6 +60,9 @@ internal interface IGitHubCredentialAccessSource
 {
     bool EnvironmentExists();
 
+    ValueTask<GitHubCredentialMaterial?> ReadExistingCliAsync(CancellationToken cancellationToken) =>
+        ValueTask.FromResult<GitHubCredentialMaterial?>(null);
+
     ValueTask<GitHubCredentialMaterial?> AcquireAsync(
         CredentialSourceKind source,
         ProviderInteractionPermit permit,
@@ -95,6 +98,9 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
     }
 
     public CredentialExecutorKind Kind => CredentialExecutorKind.GitHub;
+
+    internal bool CanReadRememberedCli(CredentialSourceIdentifier source) =>
+        this.GetCache(source).TryBeginRemembered(out _);
 
     public async ValueTask<CredentialInspection> InspectAsync(
         GitHubCredentialAccessRequest request,
@@ -173,7 +179,9 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
         if (policyRequest.Credential.AccountIdentifier is not null &&
             await context.Policy.ValidateAsync(authorization.Identifier, policyRequest, cancellationToken).ConfigureAwait(false) != ReleaseAuthorizationValidation.Valid)
         {
-            return new CredentialExecutionDenied<GitHubCredentialAccessResult>();
+            return context is CredentialExecutionContext { RememberedCli: not null }
+                ? new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>()
+                : new CredentialExecutionDenied<GitHubCredentialAccessResult>();
         }
 
         var cache = this.GetCache(choice.Identifier);
@@ -184,30 +192,87 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
             return new CredentialExecutionMissing<GitHubCredentialAccessResult>();
         }
         var metadata = await cache.InspectGenerationAsync(cancellationToken).ConfigureAwait(false);
+        if (context is CredentialExecutionContext { RequiredGeneration: { } required } && metadata?.Generation != required)
+        {
+            return new CredentialExecutionMissing<GitHubCredentialAccessResult>();
+        }
         var expectedAccount = request.Credential.AccountIdentifier ?? policyRequest.Credential.AccountIdentifier;
         if (metadata is not null && expectedAccount is not null && metadata.AccountIdentifier != expectedAccount)
         {
-            return new CredentialExecutionFailed<GitHubCredentialAccessResult> { ErrorCode = AccessErrorCode.IdentityMismatch, CanRetry = false };
+            return context is CredentialExecutionContext { RememberedCli: not null }
+                ? new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>()
+                : new CredentialExecutionFailed<GitHubCredentialAccessResult> { ErrorCode = AccessErrorCode.IdentityMismatch, CanRetry = false };
         }
         CredentialMaterialGenerationIdentifier generation;
         if (metadata is null)
         {
-            if (interactionPermit is null)
+            if (interactionPermit is null && choice.Kind == CredentialSourceKind.GitHubCli &&
+                context is CredentialExecutionContext { RememberedCli: { } remembered } &&
+                remembered.Request == policyRequest && remembered.Authorization == authorization &&
+                expectedAccount is not null)
+            {
+                if (!cache.TryBeginRemembered(out var observedGeneration))
+                {
+                    return new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>();
+                }
+                using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                bound.CancelAfter(TimeSpan.FromSeconds(15));
+                GitHubCredentialMaterial? read;
+                try
+                {
+                    read = await this.source.ReadExistingCliAsync(bound.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && bound.IsCancellationRequested)
+                {
+                    return new CredentialExecutionMissing<GitHubCredentialAccessResult>();
+                }
+                catch (Exception e) when (e is System.ComponentModel.Win32Exception or HttpRequestException or JsonException)
+                {
+                    return new CredentialExecutionMissing<GitHubCredentialAccessResult>();
+                }
+
+                using var material = read;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (material is null || material.Material.Length == 0 || bound.IsCancellationRequested ||
+                    material.ExpiresOn is { } expiry && expiry <= this.timeProvider.GetUtcNow())
+                {
+                    return new CredentialExecutionMissing<GitHubCredentialAccessResult>();
+                }
+                if (material.Account != expectedAccount)
+                {
+                    return new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>();
+                }
+                if (await context.Policy.ValidateAsync(authorization.Identifier, policyRequest, cancellationToken).ConfigureAwait(false) !=
+                    ReleaseAuthorizationValidation.Valid)
+                {
+                    return new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>();
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (cache.CommitRemembered(material, observedGeneration) is not { } committedGeneration)
+                {
+                    return new CredentialExecutionAuthorizationRequired<GitHubCredentialAccessResult>();
+                }
+                generation = committedGeneration;
+            }
+            else if (interactionPermit is null)
             {
                 return new CredentialExecutionInteractionRequired<GitHubCredentialAccessResult>();
             }
-            var operation = new Acquisition(this, cache, choice.Kind, inspection.AcquisitionKeys[choice.Identifier], context);
-            var acquired = await context.ExecuteProviderAcquisitionAsync(operation, interactionPermit, cancellationToken).ConfigureAwait(false);
-            if (acquired is not ProviderAcquisitionSucceeded committed)
+            else
             {
-                return acquired switch
+                var operation = new Acquisition(this, cache, choice.Kind, inspection.AcquisitionKeys[choice.Identifier], context);
+                var acquired = await context.ExecuteProviderAcquisitionAsync(operation, interactionPermit, cancellationToken).ConfigureAwait(false);
+                if (acquired is not ProviderAcquisitionSucceeded committed)
                 {
-                    ProviderAcquisitionDenied => new CredentialExecutionDenied<GitHubCredentialAccessResult>(),
-                    ProviderAcquisitionFailed failed => new CredentialExecutionFailed<GitHubCredentialAccessResult> { ErrorCode = failed.ErrorCode, CanRetry = true },
-                    _ => new CredentialExecutionInteractionRequired<GitHubCredentialAccessResult>(),
-                };
+                    return acquired switch
+                    {
+                        ProviderAcquisitionDenied => new CredentialExecutionDenied<GitHubCredentialAccessResult>(),
+                        ProviderAcquisitionFailed failed => new CredentialExecutionFailed<GitHubCredentialAccessResult> { ErrorCode = failed.ErrorCode, CanRetry = true },
+                        _ => new CredentialExecutionInteractionRequired<GitHubCredentialAccessResult>(),
+                    };
+                }
+                generation = committed.CommittedGeneration;
             }
-            generation = committed.CommittedGeneration;
         }
         else
         {
@@ -645,6 +710,38 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
             }
         }
 
+        public bool TryBeginRemembered(out CredentialMaterialGenerationIdentifier? generation)
+        {
+            lock (this.gate)
+            {
+                generation = this.current?.Generation;
+                // An empty cache with retained identity was cleared, not cold or naturally expired.
+                // Do not silently restore material after a provider rejection or cache deletion.
+                return generation is not null || this.accountIdentifier is null;
+            }
+        }
+
+        public CredentialMaterialGenerationIdentifier? CommitRemembered(
+            GitHubCredentialMaterial material,
+            CredentialMaterialGenerationIdentifier? observedGeneration)
+        {
+            lock (this.gate)
+            {
+                if (this.current is { } live && !(live.ExpiresOn <= timeProvider.GetUtcNow()))
+                {
+                    return live.Account == material.Account ? live.Generation : null;
+                }
+                if (this.current?.Generation != observedGeneration ||
+                    (this.current is null && this.accountIdentifier is not null))
+                {
+                    return null;
+                }
+                var generation = new CredentialMaterialGenerationIdentifier { Value = Guid.NewGuid() };
+                this.Commit(material, generation);
+                return generation;
+            }
+        }
+
         public void Commit(
             GitHubCredentialMaterial material,
             CredentialMaterialGenerationIdentifier generation)
@@ -782,9 +879,16 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
             {
                 return null;
             }
-            var token = source == CredentialSourceKind.Environment
-                ? Environment.GetEnvironmentVariable("GITHUB_TOKEN")
-                : await ReadCliTokenAsync(cancellationToken).ConfigureAwait(false);
+            return source == CredentialSourceKind.Environment
+                ? await this.VerifyAsync(Environment.GetEnvironmentVariable("GITHUB_TOKEN"), cancellationToken).ConfigureAwait(false)
+                : await this.ReadExistingCliAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public async ValueTask<GitHubCredentialMaterial?> ReadExistingCliAsync(CancellationToken cancellationToken) =>
+            await this.VerifyAsync(await ReadCliTokenAsync(cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+
+        private async ValueTask<GitHubCredentialMaterial?> VerifyAsync(string? token, CancellationToken cancellationToken)
+        {
             if (string.IsNullOrWhiteSpace(token))
             {
                 return null;
@@ -798,7 +902,9 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
                 return null;
             }
             using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false), cancellationToken: cancellationToken).ConfigureAwait(false);
-            if (!document.RootElement.TryGetProperty("id", out var identifier) || !identifier.TryGetInt64(out var account))
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("id", out var identifier) || identifier.ValueKind != JsonValueKind.Number ||
+                !identifier.TryGetInt64(out var account) || account <= 0)
             {
                 return null;
             }
@@ -831,6 +937,7 @@ internal sealed class GitHubCredentialAccessExecutor : ICredentialAccessExecutor
             // A forced CLI choice must not be overridden by gh's environment-token precedence.
             process.StartInfo.Environment.Remove("GH_TOKEN");
             process.StartInfo.Environment.Remove("GITHUB_TOKEN");
+            process.StartInfo.Environment["GH_PROMPT_DISABLED"] = "1";
             process.Start();
             using var cancelled = cancellationToken.Register(() =>
             {

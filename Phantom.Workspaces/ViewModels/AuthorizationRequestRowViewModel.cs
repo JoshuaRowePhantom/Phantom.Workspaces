@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.Input;
 using ToolkitAsyncRelayCommand = CommunityToolkit.Mvvm.Input.AsyncRelayCommand;
 using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Llm.Interfaces.Authorization;
+using Phantom.Workspaces.Services.Authorization;
 
 namespace Phantom.Workspaces.ViewModels;
 
@@ -19,10 +20,13 @@ public sealed class AuthorizationRequestRowViewModel : ViewModelBase
     private bool isDetailsExpanded;
     private bool isPresent;
     private bool explicitMemory;
+    private bool explicitSource;
+    private int selectionVersion;
     private string admissionStatus = string.Empty;
 
     public required IUserAuthorizationRegistry Registry { private get; init; }
     internal Func<AuthorizationRequestRowViewModel, PendingAuthorizationIntent, Action?>? CaptureDisplayedDecision { get; init; }
+    internal Func<AuthorizationRequestRowViewModel, ApplyUserAuthorizationAction, Func<Task>?>? CaptureDisplayedPerform { get; init; }
     public UserAuthorizationRequestIdentifier Identifier => this.snapshot.Identifier;
     public long Revision => this.snapshot.Revision;
     public long PromptGeneration => this.snapshot.PromptGeneration;
@@ -63,8 +67,14 @@ public sealed class AuthorizationRequestRowViewModel : ViewModelBase
     public string DecisionScope => this.HasDecisionScope
         ? this.PrimaryActionLabel == "Allow"
             ? "Allow and Deny also decide eligible matching requests shown here. Allow gives them “This request only”; the selected approval applies only to this row."
-            : "Perform applies only to this row. Deny also decides eligible matching requests shown here."
+            : this.CanPerformDisplayed
+                ? "Perform starts this request. If authorized and successful, it can also resume compatible pending requests shown here."
+                : "Perform applies only to this row. Deny also decides eligible matching requests shown here."
         : string.Empty;
+    private bool CanPerformDisplayed => this.State == UserAuthorizationState.Pending &&
+        this.SelectedSourceOption is { Kind: CredentialSourceKind.GitHubCli, Usability: CredentialSourceUsability.AcquisitionRequired } &&
+        this.SelectedMemoryOption?.Scope == ReleaseMemoryScopeKind.AllUses &&
+        this.CaptureDisplayedPerform is not null;
     public bool IsBootstrapBlocking => this.snapshot.IsBootstrapBlocking;
     public bool CanAct => this.isPresent && !this.isSubmitting && this.snapshot.CanAct &&
         this.State is UserAuthorizationState.Pending or UserAuthorizationState.Failed or UserAuthorizationState.RenewalNeeded;
@@ -75,7 +85,12 @@ public sealed class AuthorizationRequestRowViewModel : ViewModelBase
         get => this.selectedMemory;
         set
         {
-            if (this.SetProperty(ref this.selectedMemory, value)) { this.explicitMemory = true; }
+            if (this.SetProperty(ref this.selectedMemory, value))
+            {
+                this.explicitMemory = true;
+                Interlocked.Increment(ref this.selectionVersion);
+                this.RaisePropertyChanged(nameof(this.DecisionScope));
+            }
         }
     }
     public CredentialSourceIdentifier SelectedSource
@@ -85,6 +100,8 @@ public sealed class AuthorizationRequestRowViewModel : ViewModelBase
         {
             if (this.SetProperty(ref this.selectedSource, value))
             {
+                this.explicitSource = true;
+                Interlocked.Increment(ref this.selectionVersion);
                 this.RaisePropertyChanged(nameof(this.SelectedSourceOption));
                 this.RaisePropertyChanged(nameof(this.PrimaryActionLabel));
                 this.RaisePropertyChanged(nameof(this.PrimaryActionAccessibleName));
@@ -161,10 +178,16 @@ public sealed class AuthorizationRequestRowViewModel : ViewModelBase
             _ => (PendingAuthorizationIntent?)null,
         } : null;
         Action? decide = null;
+        Func<Task>? perform = null;
         if (intent is { } pending && this.CaptureDisplayedDecision is { } capture)
         {
             decide = capture(this, pending);
             if (decide is null) { return; }
+        }
+        else if (action is ApplyUserAuthorizationAction apply && this.CanPerformDisplayed)
+        {
+            perform = this.CaptureDisplayedPerform!(this, apply);
+            if (perform is null) { return; }
         }
         this.isSubmitting = true;
         this.RaisePropertyChanged(nameof(this.CanAct));
@@ -173,6 +196,7 @@ public sealed class AuthorizationRequestRowViewModel : ViewModelBase
         try
         {
             if (decide is not null) { decide(); }
+            else if (perform is not null) { await perform(); }
             else { await this.Registry.ActAsync(action, CancellationToken.None); }
         }
         catch (UserAuthorizationActionRejectedException) { this.AdmissionStatus = "Not submitted: the request changed."; }
@@ -187,6 +211,12 @@ public sealed class AuthorizationRequestRowViewModel : ViewModelBase
 
     internal PendingAuthorizationSelection CaptureSelection() =>
         new(this.Identifier, this.Revision, this.SelectedMemory, this.SelectedSource, this.explicitMemory);
+
+    internal FrozenPerformPeer CapturePerformSelection()
+    {
+        var version = Volatile.Read(ref this.selectionVersion);
+        return new(this.CaptureSelection(), this.explicitSource, () => Volatile.Read(ref this.selectionVersion) == version);
+    }
 
     private void NotifyCommands()
     {

@@ -1812,14 +1812,17 @@ public sealed class RemoteAgentSessionScenarioTests : MainGuiTest
         var disconnected = WaitForDisconnectAsync(proxy.Client);
         await proxy.Transport.DropConnectionsAsync();
         await disconnected;
-        var owner = await fixture.OwnerChatAsync("queue-replay", 0);
-        var ownerQueues = ((IAgentChat)owner).InputQueues;
+        var runtime = await fixture.RuntimeAsync("queue-replay", 0);
+        var ownerQueues = ((IAgentChat)runtime.Chat).InputQueues;
         ownerQueues.CreateQueue(CreateQueue("replayed-one", 0));
         ownerQueues.CreateQueue(CreateQueue("replayed-two", 1));
+        await runtime.DrainPublicationsAsync();
         var applied = WaitForQueueRevisionAsync(proxy.Chat, 2);
+        // Queue change notifications precede the client's replay cursor update.
+        var cursorApplied = WaitForCursorAsync(proxy.Client, runtime.Replay.HighWaterMark);
 
         await proxy.Chat.ReconnectNowAsync(TestContext.Current.CancellationToken);
-        await applied;
+        await Task.WhenAll(applied, cursorApplied);
 
         Assert.Equal(before.Epoch, proxy.Client.LastAppliedCursor!.Value.Epoch);
         Assert.True(proxy.Client.LastAppliedCursor.Value.Sequence >= before.Sequence + 2);
