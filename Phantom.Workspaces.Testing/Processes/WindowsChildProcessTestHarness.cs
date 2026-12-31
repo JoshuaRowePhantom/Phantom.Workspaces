@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -178,18 +179,33 @@ public static class WindowsChildProcessTestHarness
             .Append(" --mechanism ").Append(request.LaunchMechanism)
             .Append(" --timeout-ms ").Append(checked((long)request.Timeout.TotalMilliseconds));
         ProcessInformation processInfo = default;
-        var created = CreateProcess(
-            probePath,
-            commandLine,
-            IntPtr.Zero,
-            IntPtr.Zero,
-            true,
-            CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment,
-            IntPtr.Zero,
-            null,
-            ref startup,
-            out processInfo);
-        int? createError = created ? null : Marshal.GetLastWin32Error();
+        var environment = new ProcessStartInfo().Environment;
+        environment["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false";
+        var environmentBlock = Marshal.StringToHGlobalUni(string.Join('\0', environment
+            .Where(entry => entry.Value is not null)
+            .OrderBy(entry => entry.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(entry => $"{entry.Key}={entry.Value}")) + "\0\0");
+        bool created;
+        int? createError;
+        try
+        {
+            created = CreateProcess(
+                probePath,
+                commandLine,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                true,
+                CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment,
+                environmentBlock,
+                null,
+                ref startup,
+                out processInfo);
+            createError = created ? null : Marshal.GetLastWin32Error();
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(environmentBlock);
+        }
         if (!created)
         {
             return FailedBrokerResult(request, createError);
