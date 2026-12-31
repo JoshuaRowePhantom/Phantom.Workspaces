@@ -466,7 +466,8 @@ internal sealed class AgentChatFactory : IRunningAgentChatFactory, IRestartableR
         CancellationToken runtimeLifetimeCancellationToken,
         bool durableOwnerCommit = true,
         TimeProvider? cleanupTimeProvider = null,
-        Func<CancellationToken, Task>? retirePresentationsAsync = null)
+        Func<CancellationToken, Task>? retirePresentationsAsync = null,
+        Func<Task<AgentChat>, Task<AgentChat>, Task>? beforeAwaitingReplacementForTesting = null)
     {
         Entry original;
         AgentRuntimeQueueCheckpoint checkpoint;
@@ -579,12 +580,17 @@ internal sealed class AgentChatFactory : IRunningAgentChatFactory, IRestartableR
                 },
                 startup.Token,
                 chat => original.ReplacementResourceCleanup = chat.ResourceCleanupCompletion);
+            var waiting = creating.WaitAsync(startup.Token);
+            if (beforeAwaitingReplacementForTesting is not null)
+                await beforeAwaitingReplacementForTesting(creating, waiting).ConfigureAwait(false);
             try
             {
-                replacement = await creating.WaitAsync(startup.Token).ConfigureAwait(false);
+                replacement = await waiting.ConfigureAwait(false);
             }
-            catch (OperationCanceledException error) when (!creating.IsCompleted)
+            catch (OperationCanceledException error) when (waiting.IsCanceled
+                && creating.Status is not (TaskStatus.Canceled or TaskStatus.Faulted))
             {
+                // Cancellation can win the wait even if creation succeeds before we resume.
                 original.ShutdownConfirmed = false;
                 var lateCleanup = CleanupLateReplacementAsync(creating);
                 original.PendingRestartCleanup = lateCleanup;
