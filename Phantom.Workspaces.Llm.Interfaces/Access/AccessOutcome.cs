@@ -25,6 +25,7 @@ public enum AccessErrorCode
     IdentityMismatch,
     InvalidGeneration,
     Disposed,
+    McpOAuthCallbackUnavailable,
 }
 
 public abstract record AccessOutcome<TResult>

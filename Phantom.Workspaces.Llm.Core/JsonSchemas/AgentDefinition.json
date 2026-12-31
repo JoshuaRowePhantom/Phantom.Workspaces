@@ -496,6 +496,16 @@
                   "type": "string",
                   "description": "Optional. Omit for a public client (PKCE). Supports ${SECRET:Name}."
                 },
+                "callbackUrlTemplate": {
+                  "type": ["string", "null"],
+                  "description": "Optional system-browser callback for the approved OAuth client. Use literal HTTP IPv4 loopback with an explicit port or {port} for an OS-assigned port. Omit for automatic loopback."
+                },
+                "callbackUrlTemplateByPlatform": {
+                  "type": "object",
+                  "description": "Optional per-platform overrides for the same OAuth registration.",
+                  "propertyNames": { "enum": ["windows", "macos", "linux"] },
+                  "additionalProperties": { "type": ["string", "null"] }
+                },
                 "tokenUrl": {
                   "type": "string",
                   "description": "Optional explicit token endpoint; normally discovered automatically."

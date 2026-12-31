@@ -122,6 +122,7 @@ public sealed record AgentServices : IServiceProvider
     /// mutations onto its own scheduler. When null, no status is reported.
     /// </summary>
     public Action<string, string>? McpCredentialStatusReporter { get; init; }
+    internal Func<Func<Task>, Func<Task>, Task<IAsyncDisposable>>? PresentMcpOAuthRecovery { get; init; }
 
     internal Func<HttpMessageHandler>? McpHttpMessageHandlerFactory { get; init; }
 

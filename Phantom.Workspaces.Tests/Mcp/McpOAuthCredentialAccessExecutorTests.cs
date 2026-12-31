@@ -20,6 +20,71 @@ namespace Phantom.Workspaces.Tests.Mcp;
 public sealed partial class McpOAuthCredentialAccessExecutorTests
 {
     [Fact]
+    public async Task McpOAuthExecutor_RestartWithoutCallback_ReauthorizesAndRejectsOldState()
+    {
+        await using var fixture = new Fixture();
+        var token = TestContext.Current.CancellationToken;
+        fixture.Browser.Block = true;
+        var firstProgress = new TaskCompletionSource<Func<Task>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var progressCount = 0;
+        var acquisition = McpBrokerClientTransport.AcquireMcpOAuthAsync(
+            fixture.Broker, fixture.Request(), (_, restart) =>
+            {
+                if (++progressCount == 1)
+                    firstProgress.SetResult(restart);
+                return Task.FromResult<IAsyncDisposable>(new RecoveryProgress());
+            }, token);
+
+        await fixture.AllowAsync();
+        await fixture.Browser.Opened.Task.WaitAsync(TimeSpan.FromSeconds(20), token);
+        var initial = System.Web.HttpUtility.ParseQueryString(fixture.Browser.AuthorizationUri!.Query);
+        var firstCallback = fixture.Browser.Callback!;
+        await (await firstProgress.Task.WaitAsync(token))();
+        await fixture.AllowAsync();
+        await fixture.Browser.OpenedAgain.Task.WaitAsync(TimeSpan.FromSeconds(20), token);
+        var fresh = System.Web.HttpUtility.ParseQueryString(fixture.Browser.AuthorizationUri!.Query);
+        Assert.NotEqual(initial["state"], fresh["state"]);
+        Assert.NotEqual(initial["code_challenge"], fresh["code_challenge"]);
+        using var client = new HttpClient();
+        using var stale = await client.GetAsync($"{fresh["redirect_uri"]}?state={Uri.EscapeDataString(initial["state"]!)}&code=old", token);
+        Assert.Equal(HttpStatusCode.BadRequest, stale.StatusCode);
+        using var ambiguous = await client.GetAsync(
+            $"{fresh["redirect_uri"]}?state={Uri.EscapeDataString(fresh["state"]!)}&code=first&%63ode=second", token);
+        Assert.Equal(HttpStatusCode.BadRequest, ambiguous.StatusCode);
+        Assert.Equal(0, fixture.Server.TokenRequests);
+        fixture.Browser.Continue.TrySetResult();
+        await using var result = await acquisition;
+        await fixture.Browser.Callback!;
+        await Assert.ThrowsAsync<HttpRequestException>(() => firstCallback);
+        Assert.Equal(1, fixture.Server.TokenRequests);
+    }
+
+    private sealed class RecoveryProgress : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task McpOAuthExecutor_ConfiguredCallback_UsesSameLiteralRedirectAndPkce()
+    {
+        const string target = "/return+%2B%20%7Bport%7D?b=literal+%2B&a=%41";
+        await using var fixture = new Fixture(callbackTemplate: "http://127.0.0.1:{port}" + target);
+        var token = TestContext.Current.CancellationToken;
+        var acquisition = fixture.Broker.AcquireAsync(fixture.Request(), token);
+        await fixture.AllowAsync();
+        await using var result = Assert.IsType<AccessSucceeded<McpCredentialUseResult>>(await acquisition).Result;
+        await fixture.Browser.Callback!;
+        var authorization = System.Web.HttpUtility.ParseQueryString(fixture.Browser.AuthorizationUri!.Query);
+        Assert.EndsWith(target, authorization["redirect_uri"]);
+        Assert.Equal(authorization["redirect_uri"], fixture.Server.TokenRedirect);
+        Assert.Equal("private-client", authorization["client_id"]);
+        Assert.Equal("private-client", fixture.Server.TokenClient);
+        Assert.Equal("S256", authorization["code_challenge_method"]);
+        var digest = System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(fixture.Server.TokenVerifier!));
+        Assert.Equal(Convert.ToBase64String(digest).TrimEnd('=').Replace('+', '-').Replace('/', '_'), authorization["code_challenge"]);
+    }
+
+    [Fact]
     public async Task McpOAuthExecutor_FirstUse_CommitsReleaseBeforeBrowser()
     {
         await using var fixture = new Fixture();
@@ -390,7 +455,8 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
             Func<Server, HttpMessageHandler>? createHttpHandler = null,
             Func<ICredentialAccessExecutor<McpOAuthCredentialUseRequest, McpCredentialUseResult>,
                 ICredentialAccessExecutor<McpOAuthCredentialUseRequest, McpCredentialUseResult>>? wrapMcpExecutor = null,
-            bool autoConfigure = false)
+            bool autoConfigure = false,
+            string? callbackTemplate = null)
         {
             this.Store = new Store(this.Events);
             this.Server = new Server(this.Events);
@@ -401,6 +467,7 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
                 Endpoint = new Uri("https://resource.test/mcp"),
                 AuthorizationServer = new Uri("https://authority.test/"),
                 AccountEndpoint = new Uri("https://authority.test/userinfo"),
+                CallbackTemplate = McpOAuthCallbackTemplate.Parse(callbackTemplate),
                 ClientAuthentication = confidential
                     ? new ConfidentialOAuthClient
                     {
@@ -526,11 +593,14 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
         internal int OpenCount { get; private set; }
         internal bool Block { get; set; }
         internal Task? Callback { get; private set; }
+        internal Uri? AuthorizationUri { get; private set; }
         internal TaskCompletionSource Opened { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource OpenedAgain { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Continue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void Open(Uri uri)
         {
             this.OpenCount++;
+            this.AuthorizationUri = uri;
             events.Add("browser");
             var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
             var competing = new TcpListener(IPAddress.Loopback, new Uri(query["redirect_uri"]!).Port);
@@ -538,14 +608,15 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
             finally { competing.Stop(); }
             this.Callback = this.CallbackAsync(uri);
             this.Opened.TrySetResult();
+            if (this.OpenCount == 2) { this.OpenedAgain.TrySetResult(); }
         }
         private async Task CallbackAsync(Uri uri)
         {
             var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
-            var redirect = new UriBuilder(query["redirect_uri"]!)
-            {
-                Query = $"code=private-code&state={Uri.EscapeDataString(query["state"]!)}",
-            }.Uri;
+            var registered = query["redirect_uri"]!;
+            var separator = registered.Contains('?') ? '&' : '?';
+            var redirect = McpOAuthCallbackTemplate.LiteralUri(
+                $"{registered}{separator}code=private-code&state={Uri.EscapeDataString(query["state"]!)}");
             if (this.Block)
             {
                 await this.Continue.Task.WaitAsync(TestContext.Current.CancellationToken);
@@ -594,6 +665,9 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
         internal int TokenRequests { get; private set; }
         internal bool SawVerifier { get; private set; }
         internal bool SawClientSecret { get; private set; }
+        internal string? TokenRedirect { get; private set; }
+        internal string? TokenClient { get; private set; }
+        internal string? TokenVerifier { get; private set; }
         internal async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             events.Add("http");
@@ -620,6 +694,9 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
             {
                 this.TokenRequests++;
                 var form = System.Web.HttpUtility.ParseQueryString(await request.Content!.ReadAsStringAsync(cancellationToken));
+                this.TokenRedirect = form["redirect_uri"];
+                this.TokenClient = form["client_id"];
+                this.TokenVerifier = form["code_verifier"];
                 this.SawVerifier = !string.IsNullOrEmpty(form["code_verifier"]);
                 this.SawClientSecret = form["client_secret"] == "private-client-secret";
                 return Json(JsonSerializer.Serialize(new

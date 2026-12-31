@@ -84,6 +84,7 @@ internal sealed class McpOAuthCredentialRequestCatalog : IMcpOAuthCredentialRequ
         }
 
         var mode = tool is PhantomMcpTool typed ? typed.Transport : McpHttpTransport.Streamable;
+        var callback = McpOAuthCallbackTemplate.Select(connection as PhantomOAuthConnection);
         var transport = mode switch
         {
             McpHttpTransport.Sse => HttpTransportMode.Sse,
@@ -93,7 +94,8 @@ internal sealed class McpOAuthCredentialRequestCatalog : IMcpOAuthCredentialRequ
         bool Matches(McpOAuthProviderConfiguration candidate) =>
             candidate.Endpoint == endpoint && MatchesAuthority(candidate.AuthorizationServer, connection, candidate.BindToCallerDeclarations) &&
             MatchesTokenEndpoint(candidate.ExpectedTokenEndpoint, connection.TokenUrl, candidate.BindToCallerDeclarations) &&
-            candidate.TransportMode == transport && MatchesClient(candidate.ClientAuthentication, connection) &&
+            candidate.TransportMode == transport && candidate.CallbackTemplate == callback &&
+            MatchesClient(candidate.ClientAuthentication, connection) &&
             candidate.Scopes.Select(scope => scope.Value).Order(StringComparer.Ordinal)
                 .SequenceEqual((connection.Scopes ?? []).Order(StringComparer.Ordinal));
         var matches = this.GetConfigurations().Where(Matches).Take(2).ToArray();

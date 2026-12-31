@@ -61,6 +61,7 @@ internal sealed class ProviderAcquisitionCoordinator : IProviderAcquisitionCoord
         finally
         {
             Task cancellationTask = Task.CompletedTask;
+            var waitForMcpCleanup = false;
             await acquisition.CommitGate.WaitAsync().ConfigureAwait(false);
             try
             {
@@ -79,6 +80,7 @@ internal sealed class ProviderAcquisitionCoordinator : IProviderAcquisitionCoord
                 if (cancel)
                 {
                     cancellationTask = acquisition.Cancellation.CancelAsync();
+                    waitForMcpCleanup = operation.ExecutorKind == CredentialExecutorKind.McpOAuth;
                 }
             }
             finally
@@ -87,6 +89,8 @@ internal sealed class ProviderAcquisitionCoordinator : IProviderAcquisitionCoord
             }
 
             await cancellationTask.ConfigureAwait(false);
+            if (waitForMcpCleanup)
+                await acquisition.Stopped.Task.ConfigureAwait(false);
         }
     }
 
@@ -225,6 +229,7 @@ internal sealed class ProviderAcquisitionCoordinator : IProviderAcquisitionCoord
             finally
             {
                 acquisition.CommitGate.Release();
+                acquisition.Stopped.TrySetResult();
             }
         }
     }
@@ -234,6 +239,7 @@ internal sealed class ProviderAcquisitionCoordinator : IProviderAcquisitionCoord
         public CancellationTokenSource Cancellation { get; } = new();
         public SemaphoreSlim CommitGate { get; } = new(1, 1);
         public TaskCompletionSource<ProviderAcquisitionOutcome> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ProviderAcquisitionAuthorizationGroup Authorizations { get; } = new();
         public bool Tombstoned { get; set; }
         public bool Finished { get; set; }

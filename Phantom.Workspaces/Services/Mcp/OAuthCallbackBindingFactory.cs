@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Phantom.Workspaces.Llm.Interfaces.Access;
@@ -17,7 +18,8 @@ internal sealed class OAuthCallbackBindingFactory(Func<OAuthCallbackBinding, Can
     internal async ValueTask<OAuthCallbackBinding> BindAsync(
         IProviderAcquisitionOperation operation,
         ProviderInteractionPermit executionProof,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        McpOAuthCallbackTemplate? template = null)
     {
         bool IsAuthorized() => executionProof is not null &&
             operation.ExecutorKind is CredentialExecutorKind.OAuth or CredentialExecutorKind.McpOAuth &&
@@ -26,7 +28,10 @@ internal sealed class OAuthCallbackBindingFactory(Func<OAuthCallbackBinding, Can
             executionProof.Authorizes(operation.RequestIdentifier, operation.Revision, operation.ExecutorKind,
                 operation.AcquisitionGeneration, operation.CompatibilityKey);
         if (!IsAuthorized()) { throw new InvalidOperationException("OAuth callback binding is not authorized."); }
-        var binding = await OAuthCallbackBinding.StartAsync(operation, executionProof, cancellationToken).ConfigureAwait(false);
+        if (template is not null && operation.ExecutorKind != CredentialExecutorKind.McpOAuth)
+            throw new InvalidOperationException("A callback template requires MCP OAuth.");
+        var binding = await OAuthCallbackBinding.StartAsync(operation, executionProof,
+            template ?? McpOAuthCallbackTemplate.Automatic, cancellationToken).ConfigureAwait(false);
         try
         {
             if (onBound is not null) { await onBound(binding, cancellationToken).ConfigureAwait(false); }
@@ -48,6 +53,7 @@ internal sealed class OAuthCallbackBindingFactory(Func<OAuthCallbackBinding, Can
 internal sealed class OAuthCallbackBinding : IAsyncDisposable
 {
     private readonly WebApplication application;
+    private readonly McpOAuthCallbackTemplate template;
     private readonly CredentialExecutorKind executorKind;
     private readonly ProviderAcquisitionKey acquisitionKey;
     private readonly UserAuthorizationRequestIdentifier requestIdentifier;
@@ -67,9 +73,11 @@ internal sealed class OAuthCallbackBinding : IAsyncDisposable
     private OAuthCallbackBinding(
         WebApplication application,
         IProviderAcquisitionOperation operation,
-        ProviderInteractionPermit executionProof)
+        ProviderInteractionPermit executionProof,
+        McpOAuthCallbackTemplate template)
     {
         this.application = application;
+        this.template = template;
         this.executorKind = operation.ExecutorKind;
         this.acquisitionKey = operation.CompatibilityKey;
         this.requestIdentifier = operation.RequestIdentifier;
@@ -94,6 +102,7 @@ internal sealed class OAuthCallbackBinding : IAsyncDisposable
     internal static async ValueTask<OAuthCallbackBinding> StartAsync(
         IProviderAcquisitionOperation operation,
         ProviderInteractionPermit executionProof,
+        McpOAuthCallbackTemplate template,
         CancellationToken cancellationToken)
     {
         var builder = WebApplication.CreateSlimBuilder();
@@ -101,22 +110,27 @@ internal sealed class OAuthCallbackBinding : IAsyncDisposable
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options =>
         {
-            options.Listen(IPAddress.Loopback, 0);
+            options.Listen(IPAddress.Loopback, template.Port);
             options.Limits.MaxRequestBodySize = 0;
             options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(5);
         });
         var application = builder.Build();
-        var binding = new OAuthCallbackBinding(application, operation, executionProof);
+        var binding = new OAuthCallbackBinding(application, operation, executionProof, template);
         application.Run(binding.HandleAsync);
         try
         {
             await application.StartAsync(cancellationToken).ConfigureAwait(false);
             var addresses = application.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses;
             var address = addresses?.SingleOrDefault() ?? throw new InvalidOperationException("OAuth callback binding is unavailable.");
-            binding.redirectUri = new Uri(new Uri(address), "/callback");
+            binding.redirectUri = template.Resolve(new Uri(address).Port);
             binding.cancellationRegistration = cancellationToken.Register(binding.Close);
             cancellationToken.ThrowIfCancellationRequested();
             return binding;
+        }
+        catch (IOException) when (template.Port != 0 && !cancellationToken.IsCancellationRequested)
+        {
+            await binding.DisposeAsync().ConfigureAwait(false);
+            throw new McpOAuthCallbackUnavailableException();
         }
         catch
         {
@@ -198,11 +212,14 @@ internal sealed class OAuthCallbackBinding : IAsyncDisposable
             context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
             return;
         }
-        var callback = new UriBuilder(this.RedirectUri)
+        var rawTarget = context.Features.Get<IHttpRequestFeature>()?.RawTarget;
+        var redirect = this.redirectUri;
+        var callback = redirect is not null && rawTarget is not null ? this.template.Match(redirect, rawTarget) : null;
+        if (callback is null)
         {
-            Path = context.Request.Path.Value,
-            Query = context.Request.QueryString.Value,
-        }.Uri;
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
+        }
         var request = new OAuthCallbackRequest(callback);
         if (!this.requests.Writer.TryWrite(request))
         {

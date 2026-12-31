@@ -79,14 +79,46 @@ internal sealed class McpBrokerClientTransport : IClientTransport, IAsyncDisposa
             var request = services.McpOAuthCredentials?.CreateRequest(
                 tool, requestor, use, services.AccessPresentationScope)
                 ?? throw new InvalidOperationException("MCP OAuth provider configuration is unavailable.");
-            var outcome = await broker.AcquireAsync(request, cancellationToken).ConfigureAwait(false);
-            var result = RequireResult(outcome, cancellationToken);
+            var result = await AcquireMcpOAuthAsync(broker, request, services.PresentMcpOAuthRecovery, cancellationToken)
+                .ConfigureAwait(false);
             credential = result;
             handler = new OpaqueUseHandler(result);
         }
 
-        return await CreateOwnedTransportAsync(endpoint, transportMode, handler, credential, loggerFactory).ConfigureAwait(false);
-    }
+            return await CreateOwnedTransportAsync(endpoint, transportMode, handler, credential, loggerFactory).ConfigureAwait(false);
+        }
+
+        internal static async Task<McpCredentialUseResult> AcquireMcpOAuthAsync(
+            IAccessBroker broker,
+            McpOAuthCredentialUseRequest request,
+            Func<Func<Task>, Func<Task>, Task<IAsyncDisposable>>? presentRecovery,
+            CancellationToken cancellationToken)
+        {
+            if (presentRecovery is null)
+                return RequireResult(await broker.AcquireAsync(request, cancellationToken).ConfigureAwait(false), cancellationToken);
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                using var participant = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var choice = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Task Choose(bool restart)
+                {
+                    choice.TrySetResult(restart);
+                    return Task.CompletedTask;
+                }
+                await using var progress = await presentRecovery(() => Choose(false), () => Choose(true)).ConfigureAwait(false);
+                var acquisition = broker.AcquireAsync(request, participant.Token);
+                if (await Task.WhenAny(acquisition, choice.Task).ConfigureAwait(false) == acquisition)
+                    return RequireResult(await acquisition.ConfigureAwait(false), cancellationToken);
+
+                await participant.CancelAsync().ConfigureAwait(false);
+                if (await acquisition.ConfigureAwait(false) is AccessSucceeded<McpCredentialUseResult> late)
+                    await late.Result.DisposeAsync().ConfigureAwait(false);
+                if (!await choice.Task.ConfigureAwait(false))
+                    throw new OperationCanceledException("MCP sign-in was cancelled.");
+            }
+        }
 
     internal static async Task<IClientTransport> CreateStoredSecretAsync(
         McpTool tool,
@@ -288,6 +320,9 @@ internal sealed class McpBrokerClientTransport : IClientTransport, IAsyncDisposa
             AccessDenied<TResult> => throw new InvalidOperationException("MCP credential access was denied."),
             AccessAuthorizationRequired<TResult> or AccessReacquisitionRequired<TResult> =>
                 throw new InvalidOperationException("MCP credential authorization is required."),
+            AccessFailed<TResult> { ErrorCode: AccessErrorCode.McpOAuthCallbackUnavailable } =>
+                throw new InvalidOperationException("The configured MCP OAuth callback port is unavailable. " +
+                    "Close the application or sign-in using it, then re-enable the MCP server to restart sign-in."),
             _ => throw new InvalidOperationException("MCP credential access failed."),
         };
 

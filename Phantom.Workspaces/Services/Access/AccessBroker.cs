@@ -823,6 +823,8 @@ internal sealed class AccessBroker : IAccessBroker
                 AccessErrorCode.IdentityMismatch => "The credential identity changed.",
                 AccessErrorCode.InvalidGeneration => "The credential generation is no longer usable.",
                 AccessErrorCode.Disposed => "The access service is disposed.",
+                AccessErrorCode.McpOAuthCallbackUnavailable =>
+                    "The configured MCP OAuth callback port is unavailable. Close the competing application or sign-in and retry.",
                 _ => "Credential acquisition failed.",
             },
             CanRetry = canRetry,
