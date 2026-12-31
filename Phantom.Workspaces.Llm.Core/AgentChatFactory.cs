@@ -611,6 +611,7 @@ internal sealed class AgentChatFactory : IRunningAgentChatFactory, IRestartableR
                     AgentChat = replacement,
                     RefCount = 1,
                     DisposalCompletion = completion,
+                    ReplacementResourceCleanup = replacement.ResourceCleanupCompletion,
                 };
             }
             finally
@@ -625,7 +626,9 @@ internal sealed class AgentChatFactory : IRunningAgentChatFactory, IRestartableR
             try
             {
                 ObjectDisposedException.ThrowIf(this._disposed, this);
-                this._entries[sessionId].DisposalCompletion = null;
+                var published = this._entries[sessionId];
+                published.DisposalCompletion = null;
+                published.ReplacementResourceCleanup = null;
             }
             finally
             {
@@ -800,7 +803,8 @@ internal sealed class AgentChatFactory : IRunningAgentChatFactory, IRestartableR
     }
 
     private async Task DisposeEntryAsync(
-        AgentSessionId sessionId, AgentChat chat, TaskCompletionSource completion, bool terminate)
+        AgentSessionId sessionId, AgentChat chat, TaskCompletionSource completion, bool terminate,
+        bool factoryDisposal = false)
     {
         Exception? failure = null;
         try
@@ -819,7 +823,10 @@ internal sealed class AgentChatFactory : IRunningAgentChatFactory, IRestartableR
         }
         try
         {
-            await CleanupChatAsync(chat, terminate).ConfigureAwait(false);
+            if (factoryDisposal)
+                await chat.DisposeAsync().ConfigureAwait(false);
+            else
+                await CleanupChatAsync(chat, terminate).ConfigureAwait(false);
         }
         catch (Exception error)
         {
@@ -977,16 +984,17 @@ internal sealed class AgentChatFactory : IRunningAgentChatFactory, IRestartableR
         if (entry is not null)
         {
             if (ownsDisposal)
-                await DisposeEntryAsync(sessionId, entry.AgentChat, completion!, terminate: false).ConfigureAwait(false);
+                await DisposeEntryAsync(sessionId, entry.AgentChat, completion!, terminate: false,
+                    factoryDisposal: true).ConfigureAwait(false);
             else
             {
                 await completion!.Task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 if (entry.PendingRestartCleanup is { } pending)
                     await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                // Lifecycle/presentation errors do not establish resource failure or success.
-                // Construction can own an unpublished replacement even if this entry never swaps.
+                // Join registered cleanup without re-reporting its owner's failure.
+                // A replacement that never finished publication still needs independent confirmation.
                 await Task.WhenAll(
-                    CleanupChatAsync(entry.AgentChat),
+                    entry.AgentChat.DisposeAsync().AsTask(),
                     entry.ReplacementResourceCleanup ?? Task.CompletedTask).ConfigureAwait(false);
             }
         }

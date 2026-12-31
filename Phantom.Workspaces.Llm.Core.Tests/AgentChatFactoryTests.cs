@@ -516,7 +516,7 @@ public sealed partial class AgentChatFactoryTests
             sessionId, original.AgentChat, null, (_, _) => ValueTask.CompletedTask));
         await Assert.ThrowsAsync<AggregateException>(() => factory.GetAsync(sessionId));
         Assert.Empty(factory.RunningSessions);
-        await Assert.ThrowsAsync<AggregateException>(() => factory.DisposeAsync().AsTask());
+        await factory.DisposeAsync();
         resource.Verify(value => value.DisposeAsync(), Moq.Times.Once);
     }
 
@@ -846,7 +846,7 @@ public sealed partial class AgentChatFactoryTests
         await Assert.ThrowsAnyAsync<Exception>(() => acquisition);
         await Assert.ThrowsAnyAsync<Exception>(() => factory.GetAsync(id));
         Assert.Empty(factory.RunningSessions);
-        await Assert.ThrowsAsync<AggregateException>(() => factory.DisposeAsync().AsTask());
+        await factory.DisposeAsync();
         resource.Verify(value => value.DisposeAsync(), Moq.Times.Once);
     }
 

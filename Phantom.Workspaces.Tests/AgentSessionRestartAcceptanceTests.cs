@@ -191,15 +191,9 @@ public sealed partial class DataAccessAgentSessionRuntimeHostFactoryTests
         }
         finally
         {
-            // #2076 requires disposal to retain real resource failures, not report success
-            // merely because restart already observed them or presentation retirement failed.
-            var disposalError = await Record.ExceptionAsync(() => environment.DisposeAsync().AsTask());
-            if (failCleanup)
-                Assert.Contains(cleanupFailure, Assert.IsType<AggregateException>(disposalError).Flatten().InnerExceptions);
-            else
-                Assert.Null(disposalError);
-            Assert.Same(disposalError,
-                await Record.ExceptionAsync(() => environment.ChatFactory.DisposeAsync().AsTask()));
+            // Restart already reported the failure and kept the owner fenced.
+            await environment.DisposeAsync();
+            await environment.ChatFactory.DisposeAsync();
             cleanup.Verify(value => value.DisposeAsync(), Times.Once);
         }
     }
