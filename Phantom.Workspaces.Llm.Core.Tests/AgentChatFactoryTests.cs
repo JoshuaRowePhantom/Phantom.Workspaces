@@ -11,7 +11,7 @@ using System.Runtime.CompilerServices;
 
 namespace Phantom.Workspaces.Llm.Tests;
 
-public sealed class AgentChatFactoryTests
+public sealed partial class AgentChatFactoryTests
 {
     [Theory]
     [InlineData(false)]
@@ -64,6 +64,10 @@ public sealed class AgentChatFactoryTests
         private readonly Queue<Task> tasks = new();
         private bool paused;
         public TaskCompletionSource Queued { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int QueuedTaskCount
+        {
+            get { lock (this.tasks) return this.tasks.Count; }
+        }
 
         public void Pause()
         {
@@ -400,7 +404,7 @@ public sealed class AgentChatFactoryTests
     public async Task RestartSession_OldShutdownFailureNeverStartsReplacement()
     {
         var sessionId = new AgentSessionId("restart-stop-failure");
-        await using var factory = CreateFactory();
+        var factory = CreateFactory();
         await using var original = await factory.GetOrCreateAsync(sessionId, EchoAgentDefinition);
         var resource = new Moq.Mock<IAsyncDisposable>();
         resource.Setup(value => value.DisposeAsync()).Returns(ValueTask.FromException(new IOException("cannot stop")));
@@ -409,6 +413,8 @@ public sealed class AgentChatFactoryTests
             sessionId, original.AgentChat, null, (_, _) => ValueTask.CompletedTask));
         await Assert.ThrowsAsync<AggregateException>(() => factory.GetAsync(sessionId));
         Assert.Empty(factory.RunningSessions);
+        await factory.DisposeAsync();
+        resource.Verify(value => value.DisposeAsync(), Moq.Times.Once);
     }
 
     [Fact]
@@ -713,7 +719,7 @@ public sealed class AgentChatFactoryTests
     public async Task ExactRuntime_FailedCleanup_BlocksAcquisitionAndEveryTerminationWaiter(bool explicitTermination)
     {
         var id = new AgentSessionId("failed-exact-cleanup");
-        await using var factory = CreateFactory();
+        var factory = CreateFactory();
         await using var lease = await factory.GetOrCreateAsync(id, EchoAgentDefinition);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -737,6 +743,7 @@ public sealed class AgentChatFactoryTests
         await Assert.ThrowsAnyAsync<Exception>(() => acquisition);
         await Assert.ThrowsAnyAsync<Exception>(() => factory.GetAsync(id));
         Assert.Empty(factory.RunningSessions);
+        await factory.DisposeAsync();
         resource.Verify(value => value.DisposeAsync(), Moq.Times.Once);
     }
 
