@@ -9,6 +9,53 @@ namespace Phantom.Workspaces.Llm.Tests;
 public sealed partial class AgentChatFactoryTests
 {
     [Theory]
+    [InlineData("factory")]
+    [InlineData("direct-termination")]
+    [InlineData("exact-termination")]
+    public async Task DisposeAsync_OnlyReportsCleanupFailureItOwns(string owner)
+    {
+        var factory = CreateFactory();
+        var id = new AgentSessionId("cleanup-failure-owner");
+        await using var lease = await factory.GetOrCreateAsync(id, EchoAgentDefinition);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new IOException("Controlled owned resource cleanup failure.");
+        var resource = new Moq.Mock<IAsyncDisposable>();
+        resource.Setup(value => value.DisposeAsync()).Returns(async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            throw failure;
+        });
+        lease.LocalAgentChat.RegisterOwnedResource(resource.Object);
+        var cleanup = owner switch
+        {
+            "factory" => factory.DisposeAsync().AsTask(),
+            "direct-termination" => lease.LocalAgentChat.TerminateAsync(),
+            _ => factory.TerminateExactAsync(id, lease.AgentChat),
+        };
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var disposing = factory.DisposeAsync().AsTask();
+            Assert.False(disposing.IsCompleted);
+            release.TrySetResult();
+            var original = await Assert.ThrowsAsync<AggregateException>(() => cleanup);
+            Assert.Contains(failure, original.Flatten().InnerExceptions);
+            Assert.Same(original, await Record.ExceptionAsync(() => lease.LocalAgentChat.ResourceCleanupCompletion));
+            Assert.Same(owner == "factory" ? original : null, await Record.ExceptionAsync(() => disposing));
+            Assert.False(lease.LocalAgentChat.IsTerminal);
+            resource.Verify(value => value.DisposeAsync(), Moq.Times.Once);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await Record.ExceptionAsync(() => cleanup);
+            await Record.ExceptionAsync(() => factory.DisposeAsync().AsTask());
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RestartSession_FailedReplacementConstruction_RequiresResourceCleanupBeforeRetry(bool failCleanup)
@@ -277,8 +324,6 @@ public sealed partial class AgentChatFactoryTests
             var factoryFailure = await Record.ExceptionAsync(() => factory.DisposeAsync().AsTask());
             if (operation == "factory")
                 Assert.Same(failure, factoryFailure);
-            else if (failCleanup)
-                Assert.Contains(cleanupFailure, Assert.IsType<AggregateException>(factoryFailure).Flatten().InnerExceptions);
             else
                 Assert.Null(factoryFailure);
             resource.Verify(value => value.DisposeAsync(), Moq.Times.Once);
