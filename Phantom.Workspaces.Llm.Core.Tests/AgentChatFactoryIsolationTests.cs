@@ -68,17 +68,20 @@ public sealed partial class AgentChatFactoryTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
     public async Task DisposeAsync_RestartConstructionRace_ConfirmsUnpublishedReplacementCleanup(
-        bool lateConstruction, bool failCleanup)
+        bool lateConstruction, bool failCleanup, bool completeBeforeCatch)
     {
         var store = new FactoryBarrierStore(new InMemoryAgentPersistenceStore())
         {
             BlockRestores = false,
             IgnoreCancellation = true,
+            BlockChildRestoreInstead = completeBeforeCatch,
         };
         var factory = CreateFactory(store);
         var id = new AgentSessionId("blocked");
@@ -104,7 +107,18 @@ public sealed partial class AgentChatFactoryTests
         });
         var restarting = factory.RestartExactAsync(id, original.AgentChat, null,
             (_, _) => ValueTask.CompletedTask, CancellationToken.None,
-            _ => ValueTask.CompletedTask, lifetime.Token);
+            _ => ValueTask.CompletedTask, lifetime.Token,
+            beforeAwaitingReplacementForTesting: completeBeforeCatch ? async (creating, waiting) =>
+            {
+                await store.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(creating.IsCompleted);
+                lifetime.Cancel();
+                await Assert.ThrowsAsync<TaskCanceledException>(
+                    () => waiting.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.True(waiting.IsCanceled);
+                store.Release.TrySetResult();
+                Assert.Same(replacement, await creating.WaitAsync(TimeSpan.FromSeconds(10)));
+            } : null);
         Task? disposing = null;
         try
         {
@@ -113,8 +127,13 @@ public sealed partial class AgentChatFactoryTests
             Assert.NotSame(original.AgentChat, replacement);
             if (lateConstruction)
             {
-                lifetime.Cancel();
-                await Assert.ThrowsAsync<AgentRuntimeRestartCleanupUnconfirmedException>(() => restarting);
+                if (!completeBeforeCatch)
+                    lifetime.Cancel();
+                await Assert.ThrowsAsync<AgentRuntimeRestartCleanupUnconfirmedException>(
+                    () => restarting.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.Empty(factory.RunningSessions);
+                if (completeBeforeCatch)
+                    await cleanupEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             }
             disposing = factory.DisposeAsync().AsTask();
             Assert.False(disposing.IsCompleted);
@@ -149,6 +168,9 @@ public sealed partial class AgentChatFactoryTests
             store.Release.TrySetResult();
             releaseCleanup.TrySetResult();
             await Record.ExceptionAsync(() => restarting);
+            // Avoid stranding a runtime if the restart loses cleanup ownership.
+            if (completeBeforeCatch && disposing is null && replacement is not null)
+                await Record.ExceptionAsync(() => replacement.DisposeAsync().AsTask());
             await Record.ExceptionAsync(() => disposing ?? factory.DisposeAsync().AsTask());
             await original.DisposeAsync();
         }
@@ -886,6 +908,7 @@ public sealed partial class AgentChatFactoryTests
     private sealed class FactoryBarrierStore(InMemoryAgentPersistenceStore backing) : IAgentPersistenceStore
     {
         public bool BlockRestores { get; set; } = true;
+        public bool BlockChildRestoreInstead { get; init; }
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Exception? Failure { get; set; }
@@ -895,7 +918,7 @@ public sealed partial class AgentChatFactoryTests
 
         public async ValueTask<PersistedAgent?> RestoreAsync(RestoreRequest request, CancellationToken cancellationToken = default)
         {
-            if (BlockRestores && request.AgentSessionId == "blocked")
+            if (BlockRestores && !BlockChildRestoreInstead && request.AgentSessionId == "blocked")
             {
                 Interlocked.Increment(ref BlockedRestores);
                 using var registration = cancellationToken.Register(() => CancellationObserved.TrySetResult());
@@ -913,7 +936,14 @@ public sealed partial class AgentChatFactoryTests
             => backing.ReadMessagesAsync(request, cancellationToken);
         public ValueTask AddSubAgentLinkAsync(string parentSessionId, string childSessionId, CancellationToken cancellationToken = default)
             => backing.AddSubAgentLinkAsync(parentSessionId, childSessionId, cancellationToken);
-        public ValueTask<IReadOnlyList<AgentSessionId>> ReadSubAgentChildIdsAsync(string parentSessionId, CancellationToken cancellationToken = default)
-            => backing.ReadSubAgentChildIdsAsync(parentSessionId, cancellationToken);
+        public async ValueTask<IReadOnlyList<AgentSessionId>> ReadSubAgentChildIdsAsync(string parentSessionId, CancellationToken cancellationToken = default)
+        {
+            if (BlockRestores && BlockChildRestoreInstead && parentSessionId == "blocked")
+            {
+                Entered.TrySetResult();
+                await Release.Task;
+            }
+            return await backing.ReadSubAgentChildIdsAsync(parentSessionId, cancellationToken);
+        }
     }
 }
