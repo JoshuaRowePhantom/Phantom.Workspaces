@@ -31,6 +31,10 @@ public sealed class PhantomOAuthConnection : OAuthConnection
     public OAuthAccountIdentifierClaim? AccountIdentifierClaim { get; set; }
     /// <summary>The explicitly configured credential audience, independent of the provider endpoints.</summary>
     public string? Audience { get; set; }
+    /// <summary>Optional literal loopback callback template for system-browser MCP OAuth.</summary>
+    public string? CallbackUrlTemplate { get; set; }
+    /// <summary>Optional callback templates for the same registration on specific platforms.</summary>
+    public Dictionary<string, string?>? CallbackUrlTemplateByPlatform { get; set; }
 
     /// <summary>
     /// Builds a <see cref="PhantomOAuthConnection"/> from a plain <see cref="OAuthConnection"/>,
@@ -54,6 +58,9 @@ public sealed class PhantomOAuthConnection : OAuthConnection
             AccountEndpoint = (source as PhantomOAuthConnection)?.AccountEndpoint,
             AccountIdentifierClaim = (source as PhantomOAuthConnection)?.AccountIdentifierClaim,
             Audience = (source as PhantomOAuthConnection)?.Audience,
+            CallbackUrlTemplate = (source as PhantomOAuthConnection)?.CallbackUrlTemplate,
+            CallbackUrlTemplateByPlatform = source is PhantomOAuthConnection { CallbackUrlTemplateByPlatform: { } overrides }
+                ? new(overrides, StringComparer.Ordinal) : null,
         };
     }
 
@@ -80,6 +87,21 @@ public sealed class PhantomOAuthConnection : OAuthConnection
         if (!string.IsNullOrEmpty(this.Audience))
         {
             result["audience"] = this.Audience;
+        }
+        if (!string.IsNullOrWhiteSpace(this.CallbackUrlTemplate))
+        {
+            result["callbackUrlTemplate"] = this.CallbackUrlTemplate;
+        }
+        if (this.CallbackUrlTemplateByPlatform is { } byPlatform)
+        {
+            var configured = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var (platform, template) in byPlatform)
+            {
+                if (!string.IsNullOrWhiteSpace(template))
+                    configured.Add(platform, template);
+            }
+            if (configured.Count != 0)
+                result["callbackUrlTemplateByPlatform"] = configured;
         }
 
         return result;

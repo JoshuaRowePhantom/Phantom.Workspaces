@@ -28,6 +28,7 @@ internal sealed record McpOAuthProviderConfiguration
     public required CredentialSourceIdentifier Source { get; init; }
     public required CredentialManagerTokenCache Cache { get; init; }
     public OAuthCallbackBindingFactory CallbackBindings { get; init; } = new();
+    public McpOAuthCallbackTemplate CallbackTemplate { get; init; } = McpOAuthCallbackTemplate.Automatic;
     public HttpTransportMode TransportMode { get; init; } = HttpTransportMode.StreamableHttp;
     public Func<HttpMessageHandler> CreateHttpHandler { get; init; } = () => new SocketsHttpHandler { AllowAutoRedirect = false };
 }
@@ -65,7 +66,7 @@ internal sealed partial class McpOAuthCredentialAccessExecutor :
             Provider = CredentialProviderKind.McpOAuth,
             Kind = CredentialKind.OpaqueUse,
             CredentialPartition = configuration.Identifier.Digest,
-            SourceCompatibility = $"{configuration.Source.Digest}:{configuration.TransportMode}:{configuration.ExpectedTokenEndpoint?.AbsoluteUri}",
+            SourceCompatibility = $"{configuration.Source.Digest}:{configuration.TransportMode}:{configuration.ExpectedTokenEndpoint?.AbsoluteUri}{configuration.CallbackTemplate.CompatibilitySuffix}",
             Authority = configuration.AuthorizationServer?.AbsoluteUri ?? "resource-delegated-discovery-v1",
             Audience = configuration.Endpoint.AbsoluteUri,
             ClientPartition = configuration.ClientAuthentication switch
@@ -427,8 +428,17 @@ internal sealed partial class McpOAuthCredentialAccessExecutor :
         }
         var cache = new AcquisitionTokenCache(configuration.Cache, provider.Commits, generation, configuration.AccountEndpoint is null);
         Uri? selectedIssuer = configuration.AuthorizationServer;
-        await using var binding = await configuration.CallbackBindings.BindAsync(
-            operation, commitContext.InteractionPermit, cancellationToken).ConfigureAwait(false);
+        OAuthCallbackBinding ownedBinding;
+        try
+        {
+            ownedBinding = await configuration.CallbackBindings.BindAsync(
+                operation, commitContext.InteractionPermit, cancellationToken, configuration.CallbackTemplate).ConfigureAwait(false);
+        }
+        catch (McpOAuthCallbackUnavailableException)
+        {
+            return new ProviderAcquisitionFailed { ErrorCode = AccessErrorCode.McpOAuthCallbackUnavailable };
+        }
+        await using var binding = ownedBinding;
         lock (this.gate)
         {
             if (this.disposed) { throw new OperationCanceledException(cancellationToken); }
@@ -455,7 +465,7 @@ internal sealed partial class McpOAuthCredentialAccessExecutor :
             TokenCache = cache,
             AuthorizationRedirectDelegate = async (authorizationUri, callbackUri, cancellation) =>
             {
-                if (callbackUri != binding.RedirectUri)
+                if (!string.Equals(callbackUri.ToString(), binding.RedirectUri.ToString(), StringComparison.Ordinal))
                     throw new InvalidOperationException("OAuth callback binding does not match the approved attempt.");
                 await using var attempt = new McpOAuthAttempt(this.browserLauncher, authorizationUri, binding, operation);
                 await attempt.Ready.ConfigureAwait(false);

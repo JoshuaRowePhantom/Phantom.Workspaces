@@ -13,7 +13,6 @@ internal sealed class McpOAuthAttempt : IAsyncDisposable
     private readonly OAuthCallbackBinding binding;
     private readonly ISystemBrowserLauncher browserLauncher;
     private readonly Uri authorizationUri;
-    private readonly Uri redirectUri;
     private readonly string state;
     private readonly UserAuthorizationRequestIdentifier requestIdentifier;
     private readonly long revision;
@@ -36,14 +35,13 @@ internal sealed class McpOAuthAttempt : IAsyncDisposable
     {
         var redirectUri = binding.RedirectUri;
         if (!binding.Authorizes(operation) || !redirectUri.IsLoopback || redirectUri.Scheme != Uri.UriSchemeHttp ||
-            !string.IsNullOrEmpty(redirectUri.Query) || !string.IsNullOrEmpty(redirectUri.Fragment))
+            !string.IsNullOrEmpty(redirectUri.Fragment))
         {
             throw new InvalidOperationException("OAuth requires a local HTTP callback.");
         }
 
         this.browserLauncher = browserLauncher;
         this.binding = binding;
-        this.redirectUri = redirectUri;
         this.requestIdentifier = operation.RequestIdentifier;
         this.revision = operation.Revision;
         this.acquisitionGeneration = operation.AcquisitionGeneration;
@@ -56,8 +54,10 @@ internal sealed class McpOAuthAttempt : IAsyncDisposable
             throw new InvalidOperationException("OAuth attempt requires an OAuth acquisition.");
         }
 
-        this.state = QueryValue(authorizationUri, "state") ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        this.authorizationUri = QueryValue(authorizationUri, "state") is null
+        if (!TryReadQueryValue(authorizationUri, "state", out var suppliedState) || suppliedState == "")
+            throw new InvalidOperationException("OAuth authorization state is invalid.");
+        this.state = suppliedState ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        this.authorizationUri = suppliedState is null
             ? new UriBuilder(authorizationUri)
             {
                 Query = authorizationUri.Query.TrimStart('?') +
@@ -120,7 +120,13 @@ internal sealed class McpOAuthAttempt : IAsyncDisposable
                         token.ThrowIfCancellationRequested();
                         if (this.closed)
                             return;
-                        this.browserLauncher.Open(this.authorizationUri);
+                        lock (this.gate)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (this.closed || !this.binding.IsActive)
+                                throw new OperationCanceledException("OAuth authorization is no longer active.", cancellationToken);
+                            this.browserLauncher.Open(this.authorizationUri);
+                        }
                     }
                 }).ConfigureAwait(false);
             try
@@ -188,9 +194,11 @@ internal sealed class McpOAuthAttempt : IAsyncDisposable
             }
 
             var callback = request.Uri;
-            var matched =
-                callback.AbsolutePath == this.redirectUri.AbsolutePath &&
-                QueryValue(callback, "state") == this.state;
+            var unambiguousCode = TryReadQueryValue(callback, "code", out var code);
+            var unambiguousError = TryReadQueryValue(callback, "error", out var error);
+            var matched = TryReadQueryValue(callback, "state", out var returnedState) && returnedState == this.state &&
+                unambiguousCode && unambiguousError &&
+                (code is null || error is null);
             await request.CompleteAsync(matched).ConfigureAwait(false);
 
             if (!this.binding.IsActive)
@@ -203,7 +211,7 @@ internal sealed class McpOAuthAttempt : IAsyncDisposable
             {
                 if (!this.closed && this.executing && matched)
                 {
-                    if (QueryValue(callback!, "error") is not null || string.IsNullOrEmpty(QueryValue(callback!, "code")))
+                    if (error is not null || string.IsNullOrEmpty(code))
                     {
                         this.completion.TrySetException(new InvalidOperationException("OAuth authorization failed."));
                     }
@@ -235,19 +243,17 @@ internal sealed class McpOAuthAttempt : IAsyncDisposable
         this.onClosed?.Invoke(this);
     }
 
-    private static string? QueryValue(
-        Uri uri,
-        string name)
+    private static bool TryReadQueryValue(Uri uri, string name, out string? value)
     {
+        value = null;
         foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var pair = part.Split('=', 2);
-            if (Uri.UnescapeDataString(pair[0]) == name)
-            {
-                return pair.Length == 2 ? Uri.UnescapeDataString(pair[1].Replace("+", " ")) : "";
-            }
+            var key = System.Web.HttpUtility.UrlDecode(pair[0]);
+            if (!string.Equals(key, name, StringComparison.OrdinalIgnoreCase)) { continue; }
+            if (key != name || value is not null) { return false; }
+            value = pair.Length == 2 ? System.Web.HttpUtility.UrlDecode(pair[1]) : "";
         }
-
-        return null;
+        return true;
     }
 }

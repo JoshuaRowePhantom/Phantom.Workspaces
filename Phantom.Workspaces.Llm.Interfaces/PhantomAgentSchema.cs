@@ -70,7 +70,8 @@ public static class PhantomAgentSchema
             OAuthConnection oauth and not PhantomOAuthConnection
                 when string.Equals(oauth.AuthenticationMode, EntraPinnedAuthenticationMode, StringComparison.OrdinalIgnoreCase) ||
                     data.ContainsKey("accountEndpoint") || data.ContainsKey("accountIdentifierClaim") ||
-                    data.ContainsKey("audience")
+                    data.ContainsKey("audience") || data.ContainsKey("callbackUrlTemplate") ||
+                    data.ContainsKey("callbackUrlTemplateByPlatform")
                 => ReadOAuthConnection(oauth, data),
 
             _ => result,
@@ -85,6 +86,24 @@ public static class PhantomAgentSchema
         Dictionary<string, object?> data)
     {
         var connection = PhantomOAuthConnection.From(source, ReadAuthority(data));
+        if (data.TryGetValue("callbackUrlTemplate", out var template) && template is not null)
+        {
+            if (template is not string textTemplate)
+                throw new FormatException("MCP OAuth callback URL template must be a string.");
+            connection.CallbackUrlTemplate = string.IsNullOrWhiteSpace(textTemplate) ? null : textTemplate;
+        }
+        if (data.TryGetValue("callbackUrlTemplateByPlatform", out var platformTemplates) && platformTemplates is not null)
+        {
+            if (platformTemplates is not Dictionary<string, object?> overrides)
+                throw new FormatException("MCP OAuth platform callback templates must be keyed by platform.");
+            connection.CallbackUrlTemplateByPlatform = new(StringComparer.Ordinal);
+            foreach (var (platform, platformTemplate) in overrides)
+            {
+                if (platform is not ("windows" or "macos" or "linux") || platformTemplate is not (null or string))
+                    throw new FormatException("MCP OAuth platform callback template is unsupported.");
+                connection.CallbackUrlTemplateByPlatform.Add(platform, platformTemplate as string);
+            }
+        }
         connection.AccountEndpoint = data.TryGetValue("accountEndpoint", out var endpoint) && endpoint is string text
             ? text : null;
         connection.Audience = data.TryGetValue("audience", out var audience) && audience is string configuredAudience

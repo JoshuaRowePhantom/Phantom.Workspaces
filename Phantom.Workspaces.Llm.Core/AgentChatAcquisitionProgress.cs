@@ -75,5 +75,36 @@ public sealed class AgentChatAcquisitionProgress : IDisposable
         }
     }
 
+    internal static async Task<IAsyncDisposable> PresentMcpOAuthRecoveryAsync(
+        AgentChat chat, Func<Task> cancel, Func<Task> restart)
+    {
+        var cancelLink = AgentStartupActions.Register(chat, cancel);
+        var restartLink = AgentStartupActions.Register(chat, restart);
+        AgentChatRunningItem? item = null;
+        try
+        {
+            await chat.RunOnForegroundAsync(() =>
+            {
+                item = chat.CreateRunningItem(new AgentChatHistoryItem
+                {
+                    Role = AgentChatHistoryItem.DiagnosticChatRole,
+                    Contents = [new Microsoft.Extensions.AI.TextContent(
+                        "Waiting for MCP sign-in. If the browser rejects the redirect, have the application owner verify " +
+                        "the selected client and its registered callback. Reopening the same request cannot fix a mismatch. " +
+                        "If you edit a saved MCP connection, recreate the session to load the new settings.\n\n" +
+                        $"[Cancel MCP sign-in]({cancelLink}) · [Restart sign-in]({restartLink})")],
+                });
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
+            return new AuthorizationProgress(chat, item!, restartLink, cancelLink);
+        }
+        catch
+        {
+            AgentStartupActions.Remove(chat, cancelLink);
+            AgentStartupActions.Remove(chat, restartLink);
+            throw;
+        }
+    }
+
     public void Dispose() => current.Value = this.previous;
 }

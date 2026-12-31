@@ -15,6 +15,53 @@ namespace Phantom.Workspaces.Tests.Mcp;
 public sealed class McpOAuthCredentialRequestCatalogTests
 {
     [Fact]
+    public void McpOAuthCatalog_PlatformTemplateTakesPrecedenceWithinSelectedRegistration()
+    {
+        var tool = PhantomAgentSchema.McpToolFromJson("""
+            {"kind":"mcp","name":"synthetic","connection":{"kind":"oauth","endpoint":"https://resource.test/mcp",
+             "clientId":"synthetic-client","callbackUrlTemplate":"http://127.0.0.1:{port}/fallback",
+             "callbackUrlTemplateByPlatform":{"windows":"http://127.0.0.1:{port}/windows","linux":" ","macos":"bad"}}}
+            """);
+        var connection = Assert.IsType<PhantomOAuthConnection>(PhantomAgentSchema.McpToolFromJson(tool.ToJson()).Connection);
+        Assert.Equal("synthetic-client", connection.ClientId);
+        Assert.EndsWith("/windows", McpOAuthCallbackTemplate.Select(connection, "windows").Identity);
+        Assert.EndsWith("/fallback", McpOAuthCallbackTemplate.Select(connection, "linux").Identity);
+        Assert.Throws<FormatException>(() => McpOAuthCallbackTemplate.Select(connection, "macos"));
+        connection.CallbackUrlTemplate = null;
+        Assert.Equal(McpOAuthCallbackTemplate.Automatic, McpOAuthCallbackTemplate.Select(connection, "linux"));
+    }
+
+    [Fact]
+    public void McpOAuthCatalog_CallbackTemplateRoundTripsAndPartitionsTheSelectedClient()
+    {
+        const string template = "http://127.0.0.1:{port}/registered+%2B?a=%41";
+        var tool = PhantomAgentSchema.McpToolFromJson("""
+            {"kind":"mcp","name":"synthetic","connection":{"kind":"oauth","endpoint":"https://resource.test/mcp",
+             "clientId":"synthetic-client","callbackUrlTemplate":null}}
+            """);
+        var connection = Assert.IsType<PhantomOAuthConnection>(tool.Connection);
+        var catalog = new McpOAuthCredentialRequestCatalog(new MetadataOnlyStore());
+        var context = StoredSecretAccessExecutorTests.Request();
+        McpOAuthCredentialUseRequest Request(McpTool selected) => catalog.CreateRequest(
+            selected, context.Requestor, context.Use, context.PresentationScope)!;
+        var automatic = Request(tool);
+        Assert.DoesNotContain("callbackUrlTemplate", tool.ToJson());
+        connection.CallbackUrlTemplate = template;
+        var reloaded = PhantomAgentSchema.McpToolFromJson(tool.ToJson());
+        Assert.Equal(template, Assert.IsType<PhantomOAuthConnection>(reloaded.Connection).CallbackUrlTemplate);
+        var configured = Request(reloaded);
+        Assert.Equal("synthetic-client", Assert.IsType<PublicOAuthClient>(configured.ClientAuthentication).Client?.Value);
+        Assert.NotEqual(automatic.ProviderConfiguration, configured.ProviderConfiguration);
+        Assert.NotEqual(automatic.Credential.LogicalIdentifier, configured.Credential.LogicalIdentifier);
+        Assert.Equal(configured.ProviderConfiguration, Request(reloaded).ProviderConfiguration);
+        connection.CallbackUrlTemplate = " \t";
+        Assert.DoesNotContain("callbackUrlTemplate", tool.ToJson());
+        Assert.Equal(automatic.ProviderConfiguration, Request(tool).ProviderConfiguration);
+        connection.CallbackUrlTemplate = " " + template;
+        Assert.Throws<FormatException>(() => Request(tool));
+    }
+
+    [Fact]
     public void McpOAuthCatalog_UnsafePrimaryServerName_UsesAliasWithoutChangingDestinationIdentity()
     {
         var catalog = new McpOAuthCredentialRequestCatalog([Configuration(false)]);

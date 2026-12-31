@@ -71,6 +71,7 @@ internal sealed class McpOAuthProviderConfigurationFactory(
         };
         var scopes = (connection.Scopes ?? []).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)
             .Select(scope => new OAuthScope { Value = scope }).ToArray();
+        var callback = McpOAuthCallbackTemplate.Select(connection as PhantomOAuthConnection);
         var clientPartition = authentication switch
         {
             ConfidentialOAuthClient client => $"confidential:{client.Client.Value}:{client.ClientSecret.Name}",
@@ -82,7 +83,7 @@ internal sealed class McpOAuthProviderConfigurationFactory(
             Provider = CredentialProviderKind.McpOAuth,
             Kind = CredentialKind.OpaqueUse,
             CredentialPartition = "per-tool-v1",
-            SourceCompatibility = $"rfc9728:{transportMode}:{tokenEndpoint?.AbsoluteUri}",
+            SourceCompatibility = $"rfc9728:{transportMode}:{tokenEndpoint?.AbsoluteUri}{callback.CompatibilitySuffix}",
             Authority = authority?.AbsoluteUri ?? "resource-delegated-discovery-v1",
             Audience = endpoint.AbsoluteUri,
             ClientPartition = clientPartition,
@@ -97,6 +98,7 @@ internal sealed class McpOAuthProviderConfigurationFactory(
             ExpectedTokenEndpoint = tokenEndpoint,
             BindToCallerDeclarations = true,
             ClientAuthentication = authentication,
+            CallbackTemplate = callback,
             Scopes = scopes,
             TransportMode = transportMode,
             Source = CredentialIdentityFactory.CreateSourceIdentifier(CredentialProviderKind.McpOAuth, $"per-tool:{identifier.Digest}"),

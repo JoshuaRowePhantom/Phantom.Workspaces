@@ -3761,6 +3761,8 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
         var hostReporter = services?.McpCredentialStatusReporter;
         var mcpServices = resolvedServices with
         {
+            PresentMcpOAuthRecovery = (cancel, restart) =>
+                AgentChatAcquisitionProgress.PresentMcpOAuthRecoveryAsync(this, cancel, restart),
             McpCredentialStatusReporter = (server, status) =>
             {
                 hostReporter?.Invoke(server, status);
