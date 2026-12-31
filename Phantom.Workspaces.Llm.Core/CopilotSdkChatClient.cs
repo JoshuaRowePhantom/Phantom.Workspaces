@@ -1441,7 +1441,6 @@ public sealed class CopilotSdkChatClient : IChatClient, IAsyncDisposable, ISelfI
                     lock (this.subAgentStateGate)
                         if (this.lastObservedSdkTimestamp is null || e.Timestamp > this.lastObservedSdkTimestamp)
                             this.lastObservedSdkTimestamp = e.Timestamp;
-                    // Even ephemeral invalidations participate in the predecessor chain.
                     bool unrepairedGap;
                     try
                     {
