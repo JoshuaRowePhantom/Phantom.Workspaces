@@ -1563,16 +1563,42 @@ internal static class MxcRepositoryTestSupport
                 "Contained asynchronous commands must resolve to an executable, not a command script.");
         }
 
-        var result = await ProcessRunner.RunProcessAsync(new RunProcessParameters(
+        var result = await ProcessRunner.RunProcessAsync(CreateContainedParameters(startInfo, options),
+            options.CancellationToken);
+        return new ProcessResult(
+            result.ExitCode,
+            result.StandardOut,
+            result.StandardError,
+            result.DirectProcessInJob,
+            result.ActiveJobProcessesBeforeCleanup,
+            result.ActiveJobProcessesAfterCleanup);
+    }
+
+    internal static RunProcessParameters CreateContainedParameters(ProcessStartInfo startInfo, InvocationOptions options)
+    {
+        var environment = new Dictionary<string, string>
+        {
+            ["PATH"] = startInfo.Environment["PATH"] ?? string.Empty,
+            ["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "false",
+        };
+        if (options.DotNetCliHome is { } cliHome)
+        {
+            environment["DOTNET_CLI_HOME"] = cliHome;
+            environment["DOTNET_GENERATE_ASPNET_CERTIFICATE"] = "false";
+            environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            environment["DOTNET_NOLOGO"] = "1";
+            environment["MSBUILDDISABLENODEREUSE"] = "1";
+            environment["TEMP"] = Path.GetDirectoryName(cliHome)!;
+            environment["TMP"] = environment["TEMP"];
+        }
+
+        return new RunProcessParameters(
             Command: startInfo.FileName,
             Arguments: startInfo.ArgumentList.ToArray(),
             KillOnClose: KillOnCloseAction.KillTree,
             WorkingDirectory: startInfo.WorkingDirectory,
             Timeout: options.Timeout,
-            EnvironmentVariables: new Dictionary<string, string>
-            {
-                ["PATH"] = startInfo.Environment["PATH"] ?? string.Empty,
-            })
+            EnvironmentVariables: environment)
         {
             WindowsTestOptions = new()
             {
@@ -1582,14 +1608,7 @@ internal static class MxcRepositoryTestSupport
                 BeforeTimeoutCleanupAsync = options.BeforeTimeoutCleanupAsync,
                 TimeoutEvidenceProcessOpener = options.TimeoutEvidenceProcessOpener,
             },
-        }, options.CancellationToken);
-        return new ProcessResult(
-            result.ExitCode,
-            result.StandardOut,
-            result.StandardError,
-            result.DirectProcessInJob,
-            result.ActiveJobProcessesBeforeCleanup,
-            result.ActiveJobProcessesAfterCleanup);
+        };
     }
 
     internal static void AssertExclusivelyOpenable(string path)
@@ -1912,6 +1931,7 @@ internal static class MxcRepositoryTestSupport
 
     internal sealed record InvocationOptions
     {
+        internal string? DotNetCliHome { get; init; }
         internal required TimeSpan Timeout { get; init; }
         internal CancellationToken CancellationToken { get; init; }
         internal TimeProvider TimeProvider { get; init; } = TimeProvider.System;

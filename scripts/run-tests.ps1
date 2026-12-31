@@ -32,6 +32,7 @@ Set-Content -Path $TestResultsPath -Value '' -Encoding utf8
 
 # Dumps belong to the diagnosis/archive workflow, not test-run cleanup.
 . (Join-Path $PSScriptRoot 'test-execution-plan.ps1')
+. (Join-Path $PSScriptRoot 'Invoke-WithDotNetPathOptOut.ps1')
 
 $dotnetArgs = @(
     'test',
@@ -121,7 +122,7 @@ $executionPlan = @(Get-TestExecutionPlan -Target $testTargetPath -Filter ($filte
 # is set the projects are already built, so no restore is needed.
 if (-not $NoBuild)
 {
-    $restoreOutput = & dotnet restore $testTargetPath --nologo 2>&1
+    $restoreOutput = Invoke-WithDotNetPathOptOut { & dotnet restore $testTargetPath --nologo 2>&1 }
     if ($LASTEXITCODE -ne 0)
     {
         $restoreOutput | ForEach-Object { $_.ToString() } | Set-Content -Path $TestResultsPath -Encoding utf8
@@ -140,7 +141,8 @@ foreach ($partition in $executionPlan)
         Add-Content -Path $TestResultsPath -Encoding utf8
     $partitionArgs = @($dotnetArgs) + @($partition.Target, '--blame-hang', '--blame-hang-timeout', $partition.HangTimeout)
     if ($partition.Filter) { $partitionArgs += @('--filter', $partition.Filter) }
-    & dotnet @partitionArgs 2>&1 | Tee-Object -FilePath $TestResultsPath -Append | Out-Null
+    Invoke-WithDotNetPathOptOut { & dotnet @partitionArgs 2>&1 } |
+        Tee-Object -FilePath $TestResultsPath -Append | Out-Null
     if ($LASTEXITCODE -ne 0) { $dotnetExitCode = $LASTEXITCODE }
 }
 $rawOutput = Get-Content -Path $TestResultsPath

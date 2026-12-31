@@ -25,6 +25,7 @@ $RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
 $CacheRoot = [IO.Path]::GetFullPath($CacheRoot)
 $PathOutputFile = [IO.Path]::GetFullPath($PathOutputFile)
 . (Join-Path $PSScriptRoot 'CopilotWrapperPrerequisiteCache.ps1')
+. (Join-Path $PSScriptRoot 'Invoke-WithDotNetPathOptOut.ps1')
 Assert-PrerequisiteLayout `
     $ProjectDirectory $BaseIntermediateOutputPath $CacheRoot $PathOutputFile '' | Out-Null
 
@@ -225,13 +226,13 @@ if ($LASTEXITCODE -ne 0)
 }
 
 Write-Verbose 'Prerequisite stage: toolchain dotnet SDK'
-$dotnetSdkIdentity = (& dotnet --version 2>&1 | Out-String).Trim()
+$dotnetSdkIdentity = (Invoke-WithDotNetPathOptOut { & dotnet --version 2>&1 } | Out-String).Trim()
 if ($LASTEXITCODE -ne 0)
 {
     throw "dotnet --version failed while identifying the wrapper prerequisite toolchain."
 }
 Write-Verbose 'Prerequisite stage: toolchain MSBuild'
-$msbuildIdentity = (& dotnet msbuild -version -nologo 2>&1 | Out-String).Trim()
+$msbuildIdentity = (Invoke-WithDotNetPathOptOut { & dotnet msbuild -version -nologo 2>&1 } | Out-String).Trim()
 if ($LASTEXITCODE -ne 0)
 {
     throw "dotnet msbuild -version failed while identifying the wrapper prerequisite toolchain."
@@ -251,7 +252,9 @@ if ($copilotSdkPackageNodes.Count -ne 1)
 $copilotSdkPackageVersion = [string] $copilotSdkPackageNodes[0].Version
 
 Write-Verbose 'Prerequisite stage: SDK package provenance'
-$globalPackagesOutput = (& dotnet nuget locals global-packages --list 2>&1 | Out-String).Trim()
+$globalPackagesOutput = (Invoke-WithDotNetPathOptOut {
+    & dotnet nuget locals global-packages --list 2>&1
+} | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or
     $globalPackagesOutput -notmatch '(?m)^global-packages:\s*(?<path>.+?)\s*$')
 {
@@ -464,8 +467,10 @@ try
                 "-p:ArtifactsPath=$dotnetArtifactsDirectory"
                 "-p:CopilotWrapperPublishIntermediateRoot=$productionIntermediateDirectory\"
             )
-            $publishResult = & (Join-Path $PSScriptRoot 'Invoke-StreamingNativeProcess.ps1') `
-                -FileName dotnet -ProcessArguments $publishArguments
+            $publishResult = Invoke-WithDotNetPathOptOut {
+                & (Join-Path $PSScriptRoot 'Invoke-StreamingNativeProcess.ps1') `
+                    -FileName dotnet -ProcessArguments $publishArguments
+            }
             $publishLog = $publishResult.Output
             if ($publishResult.ExitCode -ne 0)
             {

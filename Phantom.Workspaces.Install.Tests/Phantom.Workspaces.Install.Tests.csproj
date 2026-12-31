@@ -20,6 +20,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Phantom.Workspaces.Install\Phantom.Workspaces.Install.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
+    <ProjectReference Include="..\packaging\validate\CopilotSdkStartupProbe\CopilotSdkStartupProbe.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Test.WindowsProcessProbe\Phantom.Workspaces.Test.WindowsProcessProbe.csproj" ReferenceOutputAssembly="false" CopyTestHelper="true" />
   </ItemGroup>
   <Import Project="..\scripts\TestHelperOutput.targets" />

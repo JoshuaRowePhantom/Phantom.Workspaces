@@ -1082,6 +1082,8 @@ touch the developer's actual install or processes (respecting "don't kill my pro
   bounds startup, and an outer 90-second process-tree deadline bounds restore, launch, startup
   and teardown. No credentials are passed to the probe, which performs only the SDK startup
   handshake (not a model turn); cached user authentication may still be visible on the host.
+  The bounded launcher and the probe's SDK transport disable .NET first-use global-tool PATH
+  registration in the child's process environment. Payload validation does not edit persisted PATH.
   This does not prove an authenticated chat turn or a deployed remote worker connection.
   Wired into `release.yml` (release gate) and `publish-validation.yml`. Rationale: the SDK resolves
   the CLI strictly from `AppContext.BaseDirectory\runtimes\<rid>\native\copilot.exe` (no PATH
