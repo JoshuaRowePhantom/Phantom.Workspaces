@@ -32,6 +32,9 @@
 .PARAMETER SkipSdkStartupSmoke
     Test-fixture-only escape hatch for synthetic payloads without all SDK-staged native assets.
     Release and installed-payload validation must not set this.
+
+.PARAMETER HostBinaryLocation
+    Stable binary identity for SDK smoke scratch. Defaults to the bundled CLI for direct validation.
 #>
 [CmdletBinding()]
 param(
@@ -42,7 +45,9 @@ param(
     [Parameter()]
     [switch] $SkipStartupSmoke,
     [Parameter()]
-    [switch] $SkipSdkStartupSmoke
+    [switch] $SkipSdkStartupSmoke,
+    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY,
+    [string] $SdkStorageScenario = 'sdk-smoke'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,6 +57,7 @@ if (-not (Test-Path -LiteralPath $PayloadDirectory))
 {
     throw "Payload directory not found: $PayloadDirectory"
 }
+$PayloadDirectory = (Resolve-Path -LiteralPath $PayloadDirectory).ProviderPath
 
 $nativeDir = Join-Path $PayloadDirectory "runtimes\$RuntimeIdentifier\native"
 
@@ -231,16 +237,32 @@ namespace Phantom.Workspaces
 
 if (-not $SkipStartupSmoke -and -not $SkipSdkStartupSmoke)
 {
+    $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
     $probe = Join-Path $PSScriptRoot 'CopilotSdkStartupProbe\CopilotSdkStartupProbe.csproj'
-    $sdkStartup = & $runBounded -FileName 'dotnet' `
-        -ProcessArguments @('run', '--project', $probe, '--configuration', 'Release', '--', $PayloadDirectory) `
-        -TimeoutSeconds 90
-    if ($sdkStartup.ExitCode -ne 0 -or
-        $sdkStartup.StandardOutput -notmatch 'Copilot SDK StartAsync succeeded')
-    {
-        throw "Installed payload Copilot SDK StartAsync failed (exit $($sdkStartup.ExitCode)): $($sdkStartup.StandardOutput) $($sdkStartup.StandardError) (issue #1614)."
+    $binary = if ($HostBinaryLocation) { $HostBinaryLocation } else { $copilotExe }
+    # Keep the existing package cache out of scratch; package assembly paths can exceed
+    # the Windows MSBuild path budget if rooted under a long OS temp directory.
+    $packages = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else {
+        Join-Path ([Environment]::GetFolderPath('UserProfile')) '.nuget\packages'
     }
-    Write-Host "OK  Installed payload Copilot SDK StartAsync succeeded."
+    $packages = [IO.Path]::GetFullPath($packages, (Get-Location).ProviderPath)
+    & (Join-Path $repositoryRoot 'scripts\Invoke-TestStorageScenario.ps1') `
+        -RepositoryRoot $repositoryRoot -HostBinaryLocation $binary -Scenario $SdkStorageScenario -Body {
+        param($storage)
+        $artifacts = $storage.CreateDirectory('b')
+        $sdkStartup = & $runBounded -FileName 'dotnet' -StorageScope $storage `
+            -ProcessArguments @('run', '--project', $probe, '--configuration', 'Release',
+                '--disable-build-servers', '-p:UseSharedCompilation=false',
+                '--artifacts-path', $artifacts, '--', $PayloadDirectory) `
+            -EnvironmentVariables @{ NUGET_PACKAGES = $packages } `
+            -TimeoutSeconds 90
+        if ($sdkStartup.ExitCode -ne 0 -or
+            $sdkStartup.StandardOutput -notmatch 'Copilot SDK StartAsync succeeded')
+        {
+            throw "Installed payload Copilot SDK StartAsync failed (exit $($sdkStartup.ExitCode)): $($sdkStartup.StandardOutput) $($sdkStartup.StandardError) (issue #1614)."
+        }
+        Write-Host "OK  Installed payload Copilot SDK StartAsync succeeded."
+    }
 }
 
 Write-Host "Copilot runtime payload validation passed for $RuntimeIdentifier."

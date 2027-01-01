@@ -36,7 +36,8 @@ param(
     [Parameter()]
     [switch] $SkipStartupSmoke,
     [Parameter()]
-    [switch] $SkipSdkStartupSmoke
+    [switch] $SkipSdkStartupSmoke,
+    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,7 +65,9 @@ try
 
     Write-Host "Extracted $ZipPath -> $extractRoot"
 
-    & $assertPayload -PayloadDirectory $extractRoot -RuntimeIdentifier $RuntimeIdentifier -SkipStartupSmoke:$SkipStartupSmoke -SkipSdkStartupSmoke:$SkipSdkStartupSmoke
+    & $assertPayload -PayloadDirectory $extractRoot -RuntimeIdentifier $RuntimeIdentifier `
+        -SkipStartupSmoke:$SkipStartupSmoke -SkipSdkStartupSmoke:$SkipSdkStartupSmoke `
+        -HostBinaryLocation $HostBinaryLocation -SdkStorageScenario 'sdk-zip'
 
     Write-Host "Release zip runtime payload validation passed for $RuntimeIdentifier ($ZipPath)."
 }
