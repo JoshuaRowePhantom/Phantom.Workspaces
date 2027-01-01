@@ -20,6 +20,43 @@ namespace Phantom.Workspaces.Tests;
 public sealed class AgentSessionWorkspaceTabViewModelTests
 {
     [AvaloniaFact]
+    public async Task RetryStartup_AdoptsOnlyTheNewAttempt()
+    {
+        using var logger = new ObservableLoggerFactory();
+        await using var chat = await AgentFactory.CreateAgentChatAsync(
+            new CreateAgentChatRequest { AgentDefinition = CreateSimpleAgentDefinition() });
+        await using var tab = new AgentSessionWorkspaceTabViewModel { Id = "retry-startup", Title = "Retry startup" };
+        var failed = tab.StartupProgress;
+        failed.Observe(chat);
+        tab.CancelStartup();
+        Assert.Equal(AgentTabState.Failed, tab.State);
+        Assert.Null(failed.ObservedChat);
+
+        tab.ResetFailedLoading();
+        var retry = tab.StartupProgress;
+        Assert.NotSame(failed.DetailLayout, retry.DetailLayout);
+        retry.Observe(chat);
+        var agent = new AgentViewModel(new()
+        {
+            AgentChat = chat,
+            DisplayName = "retry",
+            Description = "",
+            LoggerFactory = logger,
+            ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            StartupProgress = retry,
+        });
+        tab.SetReady(agent, logger);
+
+        Assert.Equal(AgentTabState.Ready, tab.State);
+        Assert.Same(retry.DetailLayout, agent.DetailLayout);
+        Assert.Same(agent, agent.ConversationDetail.OutputContext);
+        Assert.Null(retry.ObservedChat);
+        tab.CancelStartup();
+        Assert.False(tab.StartupCancellation.IsCancellationRequested);
+        Assert.Equal(AgentTabState.Ready, tab.State);
+    }
+
+    [AvaloniaFact]
     public async Task StartupDiagnostics_CompletionDoesNotNotifyButGenuineTurnDoes()
     {
         using var logger = new ObservableLoggerFactory();

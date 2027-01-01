@@ -7,6 +7,35 @@ namespace Phantom.Workspaces.Agent.Gui.ViewModels;
 
 public sealed class AgentStartupProgress : IDisposable
 {
+    internal string DetailKeyPrefix { get; } = Guid.NewGuid().ToString("N");
+    internal ObservableCollection<AgentDetailDocumentItem> DetailContents { get; } = [];
+    internal AgentDetailDockFactory DetailDockFactory { get; }
+    public global::Dock.Model.Controls.IRootDock DetailLayout => this.DetailDockFactory.Layout;
+    internal AgentChatConversationDetailViewModel Conversation { get; }
+    private bool ready;
+
+    public AgentStartupProgress()
+    {
+        this.Conversation = new(this);
+        var document = new AgentDetailDocumentItem($"{this.DetailKeyPrefix}/conversation", "Chat", this.Conversation);
+        this.DetailContents.Add(document);
+        this.DetailDockFactory = new(this.DetailContents);
+        this.DetailDockFactory.SetActiveDetail(document);
+    }
+
+    public bool TryCompleteReady(AgentViewModel agent)
+    {
+        if (this.disposed || this.ready || !ReferenceEquals(agent.ConversationDetail, this.Conversation))
+            return false;
+
+        this.ready = true;
+        this.Conversation.PublishReady(agent);
+        this.Unsubscribe();
+        this.lifecycleItem = null;
+        this.RunningItems.Clear();
+        return true;
+    }
+
     private IAgentChat? observed;
     private AgentChatRunningItem? lifecycleItem;
     private readonly HashSet<AgentChatHistoryItem> observedHistory = new(ReferenceEqualityComparer.Instance);
@@ -16,7 +45,7 @@ public sealed class AgentStartupProgress : IDisposable
     public ObservableCollection<AgentChatRunningItem> RunningItems { get; } = [];
     public void ReportFailure(string safeMessage)
     {
-        if (!this.disposed)
+        if (!this.disposed && !this.ready)
             this.History.Add(new AgentChatHistoryItem
             {
                 Role = AgentChatHistoryItem.DiagnosticChatRole,
@@ -26,7 +55,7 @@ public sealed class AgentStartupProgress : IDisposable
 
     public void Observe(IAgentChat chat)
     {
-        if (this.disposed)
+        if (this.disposed || this.ready)
             return;
         this.Unsubscribe();
         this.observed = chat;
@@ -89,7 +118,7 @@ public sealed class AgentStartupProgress : IDisposable
 
     public void Report(string sessionName, string stage)
     {
-        if (this.disposed)
+        if (this.disposed || this.ready)
             return;
         var description = stage switch
         {

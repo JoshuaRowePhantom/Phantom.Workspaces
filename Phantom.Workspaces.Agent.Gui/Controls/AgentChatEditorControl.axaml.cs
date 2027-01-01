@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using System.ComponentModel;
@@ -9,6 +10,31 @@ namespace Phantom.Workspaces.Agent.Gui.Controls;
 
 public partial class AgentChatEditorControl : UserControl
 {
+    public static readonly StyledProperty<AgentStartupProgress?> StartupProgressProperty =
+        AvaloniaProperty.Register<AgentChatEditorControl, AgentStartupProgress?>(nameof(StartupProgress));
+    public static readonly DirectProperty<AgentChatEditorControl, global::Dock.Model.Controls.IRootDock?> DetailLayoutProperty =
+        AvaloniaProperty.RegisterDirect<AgentChatEditorControl, global::Dock.Model.Controls.IRootDock?>(
+            nameof(DetailLayout), control => control.DetailLayout);
+
+    public AgentStartupProgress? StartupProgress
+    {
+        get => this.GetValue(StartupProgressProperty);
+        set => this.SetValue(StartupProgressProperty, value);
+    }
+
+    private global::Dock.Model.Controls.IRootDock? detailLayout;
+    public global::Dock.Model.Controls.IRootDock? DetailLayout => this.detailLayout;
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == StartupProgressProperty)
+            this.UpdateDetailLayout();
+    }
+
+    private void UpdateDetailLayout() => this.SetAndRaise(DetailLayoutProperty, ref this.detailLayout,
+        (this.DataContext as AgentViewModel)?.DetailLayout ?? this.StartupProgress?.DetailLayout);
+
     private static readonly GridLength DefaultExpandedTreeWidth = new(280);
     private static readonly GridLength ExpandedSplitterWidth = new(24);
     private static readonly GridLength CollapsedWidth = new(0);
@@ -55,6 +81,7 @@ public partial class AgentChatEditorControl : UserControl
 
     private void OnDataContextChanged(object? sender, System.EventArgs e)
     {
+        this.UpdateDetailLayout();
         if (this.subscribedViewModel is not null)
         {
             this.subscribedViewModel.OpenLogWindowRequested -= this.OnOpenLogWindowRequested;
@@ -222,4 +249,3 @@ public partial class AgentChatEditorControl : UserControl
     }
 
 }
-
