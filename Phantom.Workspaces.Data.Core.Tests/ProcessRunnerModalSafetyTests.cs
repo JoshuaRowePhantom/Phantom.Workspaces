@@ -202,13 +202,15 @@ public sealed class ProcessRunnerModalSafetyTests
     }
 
     [Fact]
-    public async Task ProcessRunner_OutputDrainExpiry_CancelsReadsAndPreservesPartialDiagnostics()
+    public async Task ProcessRunner_OutputDrainExpiry_CancelsDrainAndPreservesPartialDiagnostics()
     {
         if (!OperatingSystem.IsWindows())
             return;
 
         var time = new ManualDrainTimeProvider();
         var observer = new RecordingObserver();
+        var reads = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fixtureDeadline = TimeSpan.FromSeconds(30);
         var operation = ProcessRunner.RunProcessAsync(new RunProcessParameters(
             Command: "cmd.exe",
             Arguments:
@@ -224,12 +226,25 @@ public sealed class ProcessRunnerModalSafetyTests
             {
                 Observer = observer,
                 TimeProvider = time,
-                OutputDrainDecorator = HoldDrainUntilCancelledAsync,
+                OutputDrainDecorator = (actualDrain, drainCancellation) =>
+                {
+                    reads.SetResult(actualDrain);
+                    return HoldDrainUntilCancelledAsync(actualDrain, drainCancellation);
+                },
             },
         });
 
-        await time.TimerArmed;
-        time.Expire();
+        await time.TimerArmed.WaitAsync(fixtureDeadline);
+        try
+        {
+            // Expire the held drain only after both real readers have captured the diagnostics.
+            var actualDrain = await reads.Task.WaitAsync(fixtureDeadline);
+            await actualDrain.WaitAsync(fixtureDeadline);
+        }
+        finally
+        {
+            time.Expire();
+        }
 
         var exception = await Assert.ThrowsAsync<TimeoutException>(() => operation);
         Assert.Contains("retained-stdout", exception.Message, StringComparison.Ordinal);
