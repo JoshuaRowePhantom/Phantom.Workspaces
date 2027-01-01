@@ -62,7 +62,8 @@ jobs:
             # Run the startup smoke only for the host RID (win-x64 on the x64 runner).
             $skipSmoke = $rid -ne 'win-x64'
             .\packaging\validate\Assert-CopilotRuntimePayload.ps1 `
-              -PayloadDirectory $publishDir -RuntimeIdentifier $rid -SkipStartupSmoke:$skipSmoke
+              -PayloadDirectory $publishDir -RuntimeIdentifier $rid -SkipStartupSmoke:$skipSmoke `
+              -HostBinaryLocation (Join-Path $publishDir 'Phantom.Workspaces.exe')
             .\packaging\validate\Assert-MxcRuntimePayload.ps1 `
               -PayloadDirectory $publishDir -RuntimeIdentifier $rid `
               -ManagedOutputPath $buildArtifacts

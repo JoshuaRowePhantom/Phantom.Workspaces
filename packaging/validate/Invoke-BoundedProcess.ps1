@@ -8,7 +8,8 @@ param(
     [ValidateRange(1, 600)]
     [int] $TimeoutSeconds,
     [Parameter()]
-    [System.Collections.IDictionary] $EnvironmentVariables = @{}
+    [System.Collections.IDictionary] $EnvironmentVariables = @{},
+    [object] $StorageScope
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +17,7 @@ $startInfo = [System.Diagnostics.ProcessStartInfo]::new($FileName)
 $startInfo.UseShellExecute = $false
 $startInfo.RedirectStandardOutput = $true
 $startInfo.RedirectStandardError = $true
+if ($null -ne $StorageScope) { $StorageScope.ConfigureChildProcess($startInfo) }
 $toolPathOptOut = 'DOTNET_ADD_GLOBAL_TOOLS_TO_PATH'
 $toolPathError = 'Owned child processes must disable .NET global-tool PATH registration before launch.'
 $keyComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
@@ -55,6 +57,13 @@ $process.StartInfo = $startInfo
 $deadline = [System.Threading.CancellationTokenSource]::new(
     [TimeSpan]::FromSeconds($TimeoutSeconds))
 $started = $false
+$drained = $false
+$stdout = $null
+$stderr = $null
+$storageUse = if ($null -ne $StorageScope) {
+    $StorageScope.AcquireUse('Bounded process exit and both output drains')
+} else { $null }
+$primaryFailure = $null
 try
 {
     if (-not $process.Start())
@@ -69,6 +78,7 @@ try
         [void] $process.WaitForExitAsync($deadline.Token).GetAwaiter().GetResult()
         $standardOutput = $stdout.WaitAsync($deadline.Token).GetAwaiter().GetResult()
         $standardError = $stderr.WaitAsync($deadline.Token).GetAwaiter().GetResult()
+        $drained = $true
     }
     catch [System.OperationCanceledException]
     {
@@ -80,23 +90,68 @@ try
         StandardError = $standardError
     }
 }
+catch
+{
+    $primaryFailure = $_.Exception
+    throw
+}
 finally
 {
-    if ($started -and -not $process.HasExited)
+    try
     {
-        try
+        if ($null -ne $storageUse)
         {
-            $process.Kill($true)
-            if (-not $process.WaitForExit(5000))
+            if ($started -and -not $drained)
             {
-                throw "Process '$FileName' did not terminate after its end-to-end deadline."
+                # Exit and both drains share the existing five-second retirement budget.
+                $retirement = [System.Threading.CancellationTokenSource]::new(5000)
+                try
+                {
+                    if (-not $process.HasExited)
+                    {
+                        try { $process.Kill($true) }
+                        catch [System.InvalidOperationException] { if (-not $process.HasExited) { throw } }
+                    }
+                    [void] $process.WaitForExitAsync($retirement.Token).GetAwaiter().GetResult()
+                    if ($null -eq $stdout -or $null -eq $stderr)
+                    {
+                        throw 'Cannot prove both scoped process output streams were drained.'
+                    }
+                    [void] [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]] @($stdout, $stderr)).
+                        WaitAsync($retirement.Token).GetAwaiter().GetResult()
+                }
+                finally { $retirement.Dispose() }
+            }
+            $storageUse.Dispose()
+        }
+        elseif ($started -and -not $process.HasExited)
+        {
+            try
+            {
+                $process.Kill($true)
+                if (-not $process.WaitForExit(5000))
+                {
+                    throw "Process '$FileName' did not terminate after its end-to-end deadline."
+                }
+            }
+            catch [System.InvalidOperationException]
+            {
+                # The process exited between HasExited and Kill.
             }
         }
-        catch [System.InvalidOperationException]
-        {
-            # The process exited between HasExited and Kill.
-        }
     }
-    $deadline.Dispose()
-    $process.Dispose()
+    catch
+    {
+        if ($null -ne $primaryFailure)
+        {
+            throw [AggregateException]::new('Bounded process operation and retirement failed.',
+                [Exception[]] @($primaryFailure, $_.Exception))
+        }
+        throw
+    }
+    finally
+    {
+        $deadline.Dispose()
+        $process.Dispose()
+    }
 }

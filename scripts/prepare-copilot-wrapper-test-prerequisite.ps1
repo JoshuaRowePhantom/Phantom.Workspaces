@@ -540,7 +540,8 @@ try
 
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-CopilotRuntimePayload.ps1') `
                 -PayloadDirectory $publishDirectory `
-                -RuntimeIdentifier $runtimeIdentifier
+                -RuntimeIdentifier $runtimeIdentifier `
+                -HostBinaryLocation (Join-Path $publishDirectory 'Phantom.Workspaces.exe')
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-MxcRuntimePayload.ps1') `
                 -PayloadDirectory $publishDirectory `
                 -RuntimeIdentifier $runtimeIdentifier `
@@ -557,7 +558,8 @@ try
                 $releaseArchiveName
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-CopilotRuntimeZip.ps1') `
                 -ZipPath $zipPath `
-                -RuntimeIdentifier $runtimeIdentifier
+                -RuntimeIdentifier $runtimeIdentifier `
+                -HostBinaryLocation (Join-Path $publishDirectory 'Phantom.Workspaces.exe')
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-MxcRuntimeZip.ps1') `
                 -ZipPath $zipPath `
                 -RuntimeIdentifier $runtimeIdentifier `
