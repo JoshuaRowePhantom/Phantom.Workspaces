@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using System.Linq;
 using AgentSchema;
 using Phantom.Workspaces.Llm.Secrets;
@@ -137,5 +139,151 @@ public sealed class AgentManifestSecretUseMemoryFactoryTests
             Assert.DoesNotContain(secretName, memory.Hash);
             Assert.DoesNotContain(secretName, memory.DisplayString);
         }
+    }
+
+    [Fact]
+    public void AgentManifestSecretUseMemoryFactory_NoManifestNoSessionLineage_ProducesOAuthScopeSet()
+    {
+        // The interactive-OAuth shape: no manifest lineage and (in production) no session identity.
+        var lineage = new AgentManifestSecretUseMemoryFactory.SecretUseLineage(
+            ManifestIdentity: null,
+            ManifestContentHash: null,
+            SessionIdentity: null);
+
+        var memories = new AgentManifestSecretUseMemoryFactory()
+            .Build(lineage, "McpOAuth:github", "Interactive OAuth sign-in for MCP server 'github'");
+
+        var scopes = memories.Select(m => m.Scope).ToArray();
+        Assert.Equal(
+            new[]
+            {
+                SecretUseScope.AllUses,
+                SecretUseScope.AnyManifest,
+                SecretUseScope.KeyInAnyManifest,
+                SecretUseScope.AlwaysAsk,
+            },
+            scopes);
+        Assert.Contains(memories, m => m.DisplayString == "All Uses");
+        Assert.Contains(memories, m => m.DisplayString == "Always Ask");
+        Assert.DoesNotContain(memories, m => m.Scope == SecretUseScope.SessionIdentity);
+    }
+
+    [Fact]
+    public void AgentManifestSecretUseMemoryFactory_ManifestAndSessionLineage_BuildsUnionOfScopes()
+    {
+        var lineage = new AgentManifestSecretUseMemoryFactory.SecretUseLineage(
+            ManifestIdentity: "manifest-id",
+            ManifestContentHash: "content-hash",
+            SessionIdentity: "session-1");
+
+        var memories = new AgentManifestSecretUseMemoryFactory().Build(lineage, "MySecret", "use");
+
+        var scopes = memories.Select(m => m.Scope).ToArray();
+        Assert.Equal(
+            new[]
+            {
+                SecretUseScope.AllUses,
+                SecretUseScope.AnyManifest,
+                SecretUseScope.KeyInAnyManifest,
+                SecretUseScope.ManifestIdentity,
+                SecretUseScope.ManifestContent,
+                SecretUseScope.KeyInManifestContent,
+                SecretUseScope.SessionIdentity,
+                SecretUseScope.KeyInSession,
+                SecretUseScope.AlwaysAsk,
+            },
+            scopes);
+    }
+
+    [Fact]
+    public void AgentManifestSecretUseMemoryFactory_NoManifestLineage_OmitsManifestScopesKeepsSessionScopes()
+    {
+        var lineage = new AgentManifestSecretUseMemoryFactory.SecretUseLineage(
+            ManifestIdentity: null,
+            ManifestContentHash: null,
+            SessionIdentity: "session-1");
+
+        var memories = new AgentManifestSecretUseMemoryFactory().Build(lineage, "MySecret", "use");
+
+        var scopes = memories.Select(m => m.Scope).ToArray();
+        Assert.Equal(
+            new[]
+            {
+                SecretUseScope.AllUses,
+                SecretUseScope.AnyManifest,
+                SecretUseScope.KeyInAnyManifest,
+                SecretUseScope.SessionIdentity,
+                SecretUseScope.KeyInSession,
+                SecretUseScope.AlwaysAsk,
+            },
+            scopes);
+        Assert.DoesNotContain(memories, m => m.Scope == SecretUseScope.ManifestIdentity);
+        Assert.DoesNotContain(memories, m => m.Scope == SecretUseScope.ManifestContent);
+        Assert.DoesNotContain(memories, m => m.Scope == SecretUseScope.KeyInManifestContent);
+    }
+
+    [Fact]
+    public void Build_EveryReturnedMemory_HasNonEmptyFriendlyDisplayString()
+    {
+        // The friendly labels the dialog binds to, keyed by scope. Kept in lockstep with the
+        // factory's private DisplayStrings map (Option A: wording is fixed, do not change).
+        var expectedLabels = new Dictionary<SecretUseScope, string>
+        {
+            [SecretUseScope.AllUses] = "All Uses",
+            [SecretUseScope.AnyManifest] = "Any Manifest",
+            [SecretUseScope.KeyInAnyManifest] = "This Key in Any Manifest",
+            [SecretUseScope.ManifestIdentity] = "This Manifest, Even if Changed",
+            [SecretUseScope.ManifestContent] = "This Manifest",
+            [SecretUseScope.KeyInManifestContent] = "This Key in This Manifest",
+            [SecretUseScope.SessionIdentity] = "This Session",
+            [SecretUseScope.KeyInSession] = "This Key in This Session",
+            [SecretUseScope.AlwaysAsk] = "Always Ask",
+        };
+
+        var lineage = new AgentManifestSecretUseMemoryFactory.SecretUseLineage(
+            ManifestIdentity: "manifest-id",
+            ManifestContentHash: "content-hash",
+            SessionIdentity: "session-1");
+
+        var memories = new AgentManifestSecretUseMemoryFactory().Build(lineage, "MySecret", "use");
+
+        foreach (var memory in memories)
+        {
+            Assert.False(string.IsNullOrEmpty(memory.DisplayString));
+            Assert.Equal(expectedLabels[memory.Scope], memory.DisplayString);
+            Assert.NotEqual(memory.Hash, memory.DisplayString);
+            if (!string.IsNullOrEmpty(memory.Hash))
+            {
+                Assert.DoesNotContain(memory.Hash, memory.DisplayString, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    [Fact]
+    public void AgentManifestSecretUseMemoryFactory_ManifestGrantHonoredFromDerivedSession_NoReprompt()
+    {
+        var factory = new AgentManifestSecretUseMemoryFactory();
+        var manifest = Manifest(EntityId);
+
+        // The manifest launch computes the manifest-scope hashes from the live manifest.
+        var manifestLaunch = factory.Build(manifest, "MySecret", "use");
+        var manifestIdentityHash = manifestLaunch.Single(m => m.Scope == SecretUseScope.ManifestIdentity).Hash;
+        var manifestContentHash = manifestLaunch.Single(m => m.Scope == SecretUseScope.ManifestContent).Hash;
+
+        // A derived, manifest-less session carries the origin manifest's identity + content hash on
+        // its lineage, plus a session id. It must recompute the SAME manifest-scope hashes, so a
+        // manifest-scoped grant matches and the derived session is not re-prompted.
+        var derivedLineage = new AgentManifestSecretUseMemoryFactory.SecretUseLineage(
+            AgentManifestSecretUseMemoryFactory.ReadStableManifestIdentity(manifest),
+            AgentManifestSecretUseMemoryFactory.ComputeManifestContentHash(manifest),
+            SessionIdentity: "derived-session");
+        var derivedLaunch = factory.Build(derivedLineage, "MySecret", "use");
+
+        Assert.Equal(
+            manifestIdentityHash,
+            derivedLaunch.Single(m => m.Scope == SecretUseScope.ManifestIdentity).Hash);
+        Assert.Equal(
+            manifestContentHash,
+            derivedLaunch.Single(m => m.Scope == SecretUseScope.ManifestContent).Hash);
     }
 }

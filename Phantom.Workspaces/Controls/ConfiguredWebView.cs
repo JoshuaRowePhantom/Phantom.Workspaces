@@ -26,7 +26,8 @@ public class ConfiguredWebView : AcceleratorAwareWebView
     static ConfiguredWebView()
     {
         // Get the WebView data folder path based on configuration location
-        userDataFolderPath = ConfigurationPersistenceService.GetWebViewDataFolderPath();
+        userDataFolderPath = (Application.Current as INativeWebViewHost)?.NativeWebViewOptions.UserDataFolder
+            ?? ConfigurationPersistenceService.GetWebViewDataFolderPath();
         
         // Ensure the directory exists
         try

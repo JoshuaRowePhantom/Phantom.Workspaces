@@ -9,7 +9,8 @@ public sealed class OpenEntityShortcutHandler : ShortcutHandler
     public override ValueTask<bool> ShouldApplyTo(
         MainWindowViewModel mainWindowViewModel,
         Shortcut shortcut,
-        SubscribedEntityViewModel entityViewModel)
+        SubscribedEntityViewModel entityViewModel,
+        CancellationToken cancellationToken = default)
     {
         return ValueTask.FromResult(shortcut == Shortcut.Open);
     }
@@ -29,6 +30,12 @@ public sealed class OpenEntityShortcutHandler : ShortcutHandler
             return true;
         }
 
+        if (entityViewModel.IsEntityType("view"))
+        {
+            await mainWindowViewModel.OpenViewTabAsync(entityViewModel);
+            return true;
+        }
+
         await mainWindowViewModel.OpenEntityTabAsync(
             new GetEntityRequest
             {
@@ -36,6 +43,21 @@ public sealed class OpenEntityShortcutHandler : ShortcutHandler
             });
         return true;
     }
+
+    public override async Task<WorkspaceTabViewModel?> TryCreateTabForRestoreAsync(
+        MainWindowViewModel mainWindowViewModel,
+        SubscribedEntityViewModel entityViewModel,
+        string? tabId,
+        string? title,
+        string? dockRegion)
+    {
+        if (!entityViewModel.IsEntityType("view")
+            || tabId?.StartsWith("view-definition-", StringComparison.Ordinal) == true)
+        {
+            return null;
+        }
+
+        return await mainWindowViewModel.CreateViewTabAsync(
+            entityViewModel, tabId, title, dockRegion);
+    }
 }
-
-

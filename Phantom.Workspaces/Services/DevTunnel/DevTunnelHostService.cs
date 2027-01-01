@@ -15,14 +15,18 @@ public sealed class DevTunnelHostService : IDevTunnelHostService
 {
     private readonly IDevTunnelManagementClient managementClient;
     private readonly IDevTunnelRelayHost relayHost;
+    private readonly IAsyncDisposable? managementLifetime;
     private DevTunnelDescriptor? descriptor;
 
     public DevTunnelHostService(
         IDevTunnelManagementClient managementClient,
-        IDevTunnelRelayHost relayHost)
+        IDevTunnelRelayHost relayHost,
+        IAsyncDisposable? managementLifetime = null)
     {
         this.managementClient = managementClient ?? throw new ArgumentNullException(nameof(managementClient));
         this.relayHost = relayHost ?? throw new ArgumentNullException(nameof(relayHost));
+        this.managementLifetime = managementLifetime;
+        this.relayHost.ConnectionStateChanged += this.OnRelayConnectionStateChanged;
     }
 
     public DevTunnelHostStatus Status { get; private set; } = DevTunnelHostStatus.Stopped;
@@ -42,7 +46,7 @@ public sealed class DevTunnelHostService : IDevTunnelHostService
                 .SetSingleForwardedPortAsync(this.descriptor.TunnelId, localPort, protocol, cancellationToken)
                 .ConfigureAwait(false);
 
-            var connectToken = await this.managementClient
+            await this.managementClient
                 .ApplyAccessModeAsync(this.descriptor.TunnelId, configuration.AccessMode, cancellationToken)
                 .ConfigureAwait(false);
 
@@ -59,7 +63,6 @@ public sealed class DevTunnelHostService : IDevTunnelHostService
                 accessPointUrl,
                 this.descriptor.TunnelId,
                 configuration.AccessMode,
-                ConnectToken: connectToken,
                 LastError: null));
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
@@ -69,8 +72,7 @@ public sealed class DevTunnelHostService : IDevTunnelHostService
                 AccessPointUrl: null,
                 this.descriptor?.TunnelId,
                 configuration.AccessMode,
-                ConnectToken: null,
-                exception.Message));
+                LastError: "Dev Tunnel hosting could not complete."));
             throw;
         }
     }
@@ -93,7 +95,6 @@ public sealed class DevTunnelHostService : IDevTunnelHostService
             AccessPointUrl: null,
             this.descriptor?.TunnelId,
             this.Status.AccessMode,
-            ConnectToken: null,
             LastError: null));
     }
 
@@ -104,8 +105,58 @@ public sealed class DevTunnelHostService : IDevTunnelHostService
         // exceptions the SDK produces from its fire-and-forget background work (issue #1301).
         // DisposeAsync on the wrapper is a no-op once StopAsync has torn the SDK host down, but we
         // still call it to transfer ownership cleanly.
-        await this.StopAsync().ConfigureAwait(false);
-        await this.relayHost.DisposeAsync().ConfigureAwait(false);
+        this.relayHost.ConnectionStateChanged -= this.OnRelayConnectionStateChanged;
+        try
+        {
+            await this.StopAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                await this.relayHost.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (this.managementLifetime is not null)
+                {
+                    await this.managementLifetime.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Surfaces the relay host's underlying SDK connection-state transitions (issue #1375) so the UI no
+    /// longer appears healthy while remote hosting is down. A reported <c>Reconnecting</c> moves hosting
+    /// to <see cref="DevTunnelHostState.Reconnecting"/>, a recovered <c>Connected</c> back to
+    /// <see cref="DevTunnelHostState.Hosting"/>, and an abandoned <c>Failed</c> to
+    /// <see cref="DevTunnelHostState.Error"/>. Ignored while stopped/starting, where the relay is not the
+    /// authoritative signal (StartAsync/StopAsync own those transitions).
+    /// </summary>
+    private void OnRelayConnectionStateChanged(object? sender, DevTunnelConnectionState state)
+    {
+        if (this.Status.State is DevTunnelHostState.Stopped or DevTunnelHostState.Starting)
+        {
+            return;
+        }
+
+        switch (state)
+        {
+            case DevTunnelConnectionState.Reconnecting:
+                this.SetStatus(this.Status with { State = DevTunnelHostState.Reconnecting });
+                break;
+            case DevTunnelConnectionState.Connected:
+                this.SetStatus(this.Status with { State = DevTunnelHostState.Hosting, LastError = null });
+                break;
+            case DevTunnelConnectionState.Failed:
+                this.SetStatus(this.Status with
+                {
+                    State = DevTunnelHostState.Error,
+                    LastError = this.Status.LastError ?? "The dev tunnel relay disconnected and could not be re-established.",
+                });
+                break;
+        }
     }
 
     private void SetStatus(DevTunnelHostStatus status)

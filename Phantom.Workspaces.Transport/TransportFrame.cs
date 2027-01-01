@@ -50,11 +50,18 @@ public sealed record TransportFrame
     [JsonPropertyName("message")]
     public string? Message { get; init; }
 
+    [JsonPropertyName("error-details")]
+    public TransportErrorDetails? ErrorDetails { get; init; }
+
     /// <summary>
     /// Connection request (for channel-open and stream-open frames).
     /// </summary>
     [JsonPropertyName("request")]
     public JsonElement? Request { get; init; }
+
+    [JsonPropertyName("acknowledged-lifetime")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AcknowledgedLifetime { get; init; }
 
     /// <summary>
     /// Frame type constants.

@@ -1,8 +1,8 @@
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Phantom.Workspaces.Data;
-using Phantom.Workspaces.Data.Offline;
 using Phantom.Workspaces.Llm.Echo;
+using Phantom.Workspaces.Testing;
 using System.Text.Json;
 
 namespace Phantom.Workspaces.Llm.Tests;
@@ -14,14 +14,14 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_HappyPath_ReturnsAllFourMembers()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         var profile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "host-a"]);
         var user = await SeedEntityAsync(dataAccessLayer, ["entity", "user"], ["users", "alice"]);
         var definitionName = new EntityName("agent-definitions", "researcher");
         await SeedEntityAsync(dataAccessLayer, ["entity", "agent-definition"], ["agent-definitions", "researcher"]);
 
-        var context = new CurrentSessionContext
+        var context = CreateContext() with
         {
             AgentSessionId = AgentSessionId,
             UserComputerProfile = profile,
@@ -43,7 +43,7 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_ResumeOnDifferentProfile_ReportsHostProfileNotSessionStored()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         var firstProfile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "host-a"]);
         var firstUser = await SeedEntityAsync(dataAccessLayer, ["entity", "user"], ["users", "alice"]);
@@ -52,7 +52,7 @@ public sealed class CurrentSessionContextProviderTests
 
         var firstHostResult = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = firstProfile,
@@ -60,7 +60,7 @@ public sealed class CurrentSessionContextProviderTests
             });
         var secondHostResult = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = secondProfile,
@@ -76,7 +76,7 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_IgnoresStaleHostProfileEntityId()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var staleProfile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "stale-host"]);
         await SeedAgentSessionAsync(
             dataAccessLayer,
@@ -87,7 +87,7 @@ public sealed class CurrentSessionContextProviderTests
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = currentProfile,
@@ -99,12 +99,12 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_NullProfileAndUser_MembersAreNull()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext { AgentSessionId = AgentSessionId });
+            CreateContext());
 
         Assert.Equal(JsonValueKind.Null, result.GetProperty("user_computer_profile").ValueKind);
         Assert.Equal(JsonValueKind.Null, result.GetProperty("user").ValueKind);
@@ -114,12 +114,12 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_NoDefinitionReference_DefinitionNull()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext { AgentSessionId = AgentSessionId });
+            CreateContext());
 
         Assert.Equal(JsonValueKind.Null, result.GetProperty("agent_definition").ValueKind);
     }
@@ -127,12 +127,12 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_UnknownSessionId_AgentSessionNull()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var profile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "host-a"]);
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = "no-such-session",
                 UserComputerProfile = profile,
@@ -145,14 +145,14 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_IncludeProfileFalse_OmitsProfileAndUser()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         var profile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "host-a"]);
         var user = await SeedEntityAsync(dataAccessLayer, ["entity", "user"], ["users", "alice"]);
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = profile,
@@ -168,13 +168,13 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_IncludeDefinitionFalse_OmitsDefinition()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         await SeedEntityAsync(dataAccessLayer, ["entity", "agent-definition"], ["agent-definitions", "researcher"]);
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 AgentDefinitionReference = new EntityName("agent-definitions", "researcher"),
@@ -187,10 +187,10 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_ToolMetadata_NameSchemaAndSingleTool()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var provider = new CurrentSessionContextProvider(
             dataAccessLayer,
-            new CurrentSessionContext { AgentSessionId = AgentSessionId });
+            CreateContext());
 
         var tools = await GetToolsAsync(provider);
 
@@ -205,10 +205,10 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task CreateCurrentSessionToolsetFactory_WhenKindMatches_ReturnsCurrentSessionProvider()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var factory = ToolsetFactory.CreateCurrentSessionToolsetFactory(
             dataAccessLayer,
-            new CurrentSessionContext { AgentSessionId = AgentSessionId });
+            CreateContext());
 
         var toolset = await factory.CreateToolsetAsync(
             new AgentSchema.CustomTool { Kind = "current-session", Name = "current-session" },
@@ -220,10 +220,10 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task CreateCurrentSessionToolsetFactory_WhenKindDoesNotMatch_DefersToUnderlying()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var factory = ToolsetFactory.CreateCurrentSessionToolsetFactory(
             dataAccessLayer,
-            new CurrentSessionContext { AgentSessionId = AgentSessionId });
+            CreateContext());
 
         var toolset = await factory.CreateToolsetAsync(
             new AgentSchema.CustomTool { Kind = "web_search", Name = "web_search" },
@@ -235,12 +235,12 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task CreateCurrentSessionToolsetFactory_UsesContextCapturedInClosure()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         var profile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "captured-host"]);
         var factory = ToolsetFactory.CreateCurrentSessionToolsetFactory(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = profile,
@@ -258,7 +258,7 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_HappyPath_ReturnsUserComputerAndProfile()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         var profile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "host-a"]);
         var user = await SeedEntityAsync(dataAccessLayer, ["entity", "user"], ["users", "alice"]);
@@ -266,7 +266,7 @@ public sealed class CurrentSessionContextProviderTests
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = profile,
@@ -282,7 +282,7 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_ReturnedEntities_MatchCurrentIdentity()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         var profile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "host-a"]);
         var user = await SeedEntityAsync(dataAccessLayer, ["entity", "user"], ["users", "alice"]);
@@ -290,7 +290,7 @@ public sealed class CurrentSessionContextProviderTests
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = profile,
@@ -306,7 +306,7 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_ContextWithoutComputer_ResolvesComputerFromProfileReference()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         await SeedEntityAsync(dataAccessLayer, ["entity", "computer"], ["computers", "hostname", "host-c"]);
         var profile = await SeedProfileWithComputerReferenceAsync(
@@ -316,7 +316,7 @@ public sealed class CurrentSessionContextProviderTests
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = profile,
@@ -330,10 +330,10 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_ToolName_IsGetCurrentSession()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var provider = new CurrentSessionContextProvider(
             dataAccessLayer,
-            new CurrentSessionContext { AgentSessionId = AgentSessionId });
+            CreateContext());
 
         var tool = Assert.Single(await GetToolsAsync(provider));
 
@@ -343,10 +343,10 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task CurrentSessionToolset_CombinedChain_ExposesGetCurrentSessionTool()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var chain = ToolsetFactory.CreateCurrentSessionToolsetFactory(
             dataAccessLayer,
-            new CurrentSessionContext { AgentSessionId = AgentSessionId },
+            CreateContext(),
             ToolsetFactory.CreateDefaultToolsetFactory());
 
         var provider = Assert.IsType<CurrentSessionContextProvider>(
@@ -361,7 +361,7 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_CopilotSessionWithResolvedHost_ReturnsPopulatedProfileAndUser()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         await SeedAgentSessionAsync(dataAccessLayer, AgentSessionId, ["agent-sessions", "one"]);
         var profile = await SeedEntityAsync(dataAccessLayer, ["entity", "user-computer-profile"], ["profiles", "host-a"]);
         var user = await SeedEntityAsync(dataAccessLayer, ["entity", "user"], ["users", "alice"]);
@@ -370,7 +370,7 @@ public sealed class CurrentSessionContextProviderTests
         // Mirrors the running-agent / Copilot path once AgentFactory prefers the host-resolved context.
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext
+            CreateContext() with
             {
                 AgentSessionId = AgentSessionId,
                 UserComputerProfile = profile,
@@ -386,11 +386,11 @@ public sealed class CurrentSessionContextProviderTests
     [Fact]
     public async Task GetCurrentSession_UnresolvedHost_ReturnsExplicitNullMembersNotEmptyObject()
     {
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
 
         var result = await InvokeAsync(
             dataAccessLayer,
-            new CurrentSessionContext { AgentSessionId = "unresolved-session" });
+            CreateContext("unresolved-session"));
 
         // Guard against the #1236 regression: members must be present with an explicit JSON null,
         // never dropped so the object renders as "{}".
@@ -405,6 +405,17 @@ public sealed class CurrentSessionContextProviderTests
         Assert.True(result.TryGetProperty("agent_definition", out var definition));
         Assert.Equal(JsonValueKind.Null, definition.ValueKind);
     }
+
+    private static CurrentSessionContext CreateContext(string agentSessionId = AgentSessionId)
+        => new()
+        {
+            AgentSessionId = agentSessionId,
+            OwningProfileEntityId = "host-profile",
+            OwnershipGeneration = 0,
+        };
+
+    private static async Task<IDataAccessLayer> CreateDataAccessLayerAsync()
+        => (await ValidatingEntitySeedFixture.CreateAsync()).DataAccessLayer;
 
     private static async Task<JsonElement> InvokeAsync(
         IDataAccessLayer dataAccessLayer,
@@ -461,12 +472,43 @@ public sealed class CurrentSessionContextProviderTests
         string[] entityName)
     {
         var entityId = new EntityId();
+        var normalizedName = entityTypes.Contains("user", StringComparer.Ordinal)
+            && entityName.Length < 3
+                ? new[] { "users", "username", entityName[^1] }
+                : entityName;
+        var extraProperties = string.Empty;
+        if (entityTypes.Contains("user-computer-profile", StringComparer.Ordinal))
+        {
+            var suffix = Guid.NewGuid().ToString("N");
+            var userName = new[] { "users", "username", $"profile-user-{suffix}" };
+            var computerName = new[] { "computers", "hostname", $"profile-computer-{suffix}" };
+            await WriteEntityAsync(
+                dataAccessLayer,
+                ParseEntity(
+                    new EntityId(),
+                    ["entity", "user"],
+                    userName));
+            await WriteEntityAsync(
+                dataAccessLayer,
+                ParseEntity(
+                    new EntityId(),
+                    ["entity", "computer"],
+                    computerName));
+            extraProperties =
+                $""","computer-reference":{JsonSerializer.Serialize(computerName)},"user-reference":{JsonSerializer.Serialize(userName)}""";
+        }
+        else if (entityTypes.Contains("agent-definition", StringComparer.Ordinal))
+        {
+            extraProperties =
+                ""","definition":{"kind":"prompt","name":"current-session-test","model":{"id":"echo","provider":"echo"},"tools":[]}""";
+        }
+
         using var jsonDocument = JsonDocument.Parse(
             $$"""
             {
               "entity-id": "{{entityId.Value}}",
               "entity-types": {{JsonSerializer.Serialize(entityTypes)}},
-              "names": [{{JsonSerializer.Serialize(entityName)}}]
+              "names": [{{JsonSerializer.Serialize(normalizedName)}}]{{extraProperties}}
             }
             """);
         await WriteEntityAsync(dataAccessLayer, jsonDocument.RootElement.Clone());
@@ -486,13 +528,19 @@ public sealed class CurrentSessionContextProviderTests
         string[] computerReference)
     {
         var entityId = new EntityId();
+        var userId = new EntityId();
+        var userReference = new[] { "users", "username", $"profile-user-{userId.Value:N}" };
+        await WriteEntityAsync(
+            dataAccessLayer,
+            ParseEntity(userId, ["entity", "user"], userReference));
         using var jsonDocument = JsonDocument.Parse(
             $$"""
             {
               "entity-id": "{{entityId.Value}}",
               "entity-types": ["entity", "user-computer-profile"],
               "names": [{{JsonSerializer.Serialize(entityName)}}],
-              "computer-reference": {{JsonSerializer.Serialize(computerReference)}}
+              "computer-reference": {{JsonSerializer.Serialize(computerReference)}},
+              "user-reference": {{JsonSerializer.Serialize(userReference)}}
             }
             """);
         await WriteEntityAsync(dataAccessLayer, jsonDocument.RootElement.Clone());
@@ -505,6 +553,19 @@ public sealed class CurrentSessionContextProviderTests
             CancellationToken.None);
         return getResult.Batches.SelectMany(static batch => batch.Entities).Single();
     }
+
+    private static JsonElement ParseEntity(
+        EntityId entityId,
+        IReadOnlyList<string> entityTypes,
+        IReadOnlyList<string> entityName)
+        => JsonDocument.Parse(
+            $$"""
+            {
+              "entity-id": "{{entityId}}",
+              "entity-types": {{JsonSerializer.Serialize(entityTypes)}},
+              "names": [{{JsonSerializer.Serialize(entityName)}}]
+            }
+            """).RootElement.Clone();
 
     private static async Task WriteEntityAsync(IDataAccessLayer dataAccessLayer, JsonElement entityData)
     {

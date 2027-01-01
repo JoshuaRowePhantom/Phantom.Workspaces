@@ -28,7 +28,7 @@ public sealed class RunningSubAgentDisplay : IRunningSubAgentDisplay, IDisposabl
     private readonly Func<AgentChatCompletionState> getCompletionState;
     private readonly AgentChatRunningItemCollection runningItems;
     private readonly INotifyCollectionChanged subAgentsSource;
-    private readonly Func<IRunningSubAgent, RunningSubAgentDisplay> childFactory;
+    private readonly Func<IRunningSubAgent, IRunningSubAgentDisplay> childFactory;
     private readonly List<SubAgentActivityLine> recentActivity = [];
     private readonly List<ActivityKey> recentActivityKeys = [];
     private readonly ObservableCollection<IRunningSubAgentDisplay> subAgentDisplayItems = [];
@@ -46,7 +46,7 @@ public sealed class RunningSubAgentDisplay : IRunningSubAgentDisplay, IDisposabl
             () => agentChat.CompletionState,
             agentChat.RunningItems,
             (INotifyCollectionChanged)agentChat.SubAgents,
-            subAgent => new RunningSubAgentDisplay((AgentChat)subAgent),
+            CreateChildDisplay,
             agentChat,
             name: agentChat.Name)
     {
@@ -100,7 +100,7 @@ public sealed class RunningSubAgentDisplay : IRunningSubAgentDisplay, IDisposabl
         Func<AgentChatCompletionState> getCompletionState,
         AgentChatRunningItemCollection runningItems,
         INotifyCollectionChanged subAgentsSource,
-        Func<IRunningSubAgent, RunningSubAgentDisplay> childFactory,
+        Func<IRunningSubAgent, IRunningSubAgentDisplay> childFactory,
         AgentChat? agentChat,
         string name = "")
     {
@@ -149,6 +149,14 @@ public sealed class RunningSubAgentDisplay : IRunningSubAgentDisplay, IDisposabl
     public event EventHandler? ActivityChanged;
 
     public event EventHandler? CompletionStateChanged;
+
+    private static IRunningSubAgentDisplay CreateChildDisplay(IRunningSubAgent subAgent)
+        => subAgent switch
+        {
+            AgentChat chat => new RunningSubAgentDisplay(chat),
+            SubAgent { AgentChat: { } chat } => new RunningSubAgentDisplay(chat),
+            _ => new RemoteRunningSubAgentDisplay(subAgent),
+        };
 
     private void OnRunningItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
@@ -312,5 +320,48 @@ public sealed class RunningSubAgentDisplay : IRunningSubAgentDisplay, IDisposabl
         foreach (var display in this.subAgentDisplayItems)
             if (display is IDisposable d)
                 d.Dispose();
+    }
+}
+
+internal sealed class RemoteRunningSubAgentDisplay : IRunningSubAgentDisplay, IDisposable
+{
+    private readonly IRunningSubAgent subAgent;
+    private IReadOnlyList<IRunningSubAgentDisplay> children;
+
+    public RemoteRunningSubAgentDisplay(IRunningSubAgent subAgent)
+    {
+        this.subAgent = subAgent;
+        this.children = subAgent.SubAgents.Select(child => (IRunningSubAgentDisplay)new RemoteRunningSubAgentDisplay(child))
+            .ToArray();
+        subAgent.CompletionStateChanged += this.OnSubAgentChanged;
+    }
+
+    public string AgentId => this.subAgent.AgentId;
+    public string DisplayName => this.subAgent.DisplayName;
+    public string Description => this.subAgent.Description;
+    public string Name => this.subAgent.Name;
+    public AgentChatCompletionState CompletionState => this.subAgent.CompletionState;
+    public IReadOnlyList<SubAgentActivityLine> RecentActivity => [];
+    public IReadOnlyList<IRunningSubAgentDisplay> SubAgents => this.children;
+
+    public event EventHandler? ActivityChanged { add { } remove { } }
+    public event EventHandler? CompletionStateChanged;
+
+    private void OnSubAgentChanged(object? sender, EventArgs e)
+    {
+        foreach (var child in this.children)
+            if (child is IDisposable disposable)
+                disposable.Dispose();
+        this.children = this.subAgent.SubAgents
+            .Select(child => (IRunningSubAgentDisplay)new RemoteRunningSubAgentDisplay(child)).ToArray();
+        this.CompletionStateChanged?.Invoke(this, e);
+    }
+
+    public void Dispose()
+    {
+        this.subAgent.CompletionStateChanged -= this.OnSubAgentChanged;
+        foreach (var child in this.children)
+            if (child is IDisposable disposable)
+                disposable.Dispose();
     }
 }

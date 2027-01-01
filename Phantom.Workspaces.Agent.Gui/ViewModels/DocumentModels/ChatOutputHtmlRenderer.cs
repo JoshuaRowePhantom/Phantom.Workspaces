@@ -11,6 +11,7 @@ using Markdig.Syntax.Inlines;
 using Microsoft.Extensions.AI;
 using Phantom.Workspaces.Agent.Gui.ViewModels;
 using Phantom.Workspaces.Agent.Gui.ViewModels.Visualization;
+using Phantom.Workspaces.Llm;
 
 namespace Phantom.Workspaces.Agent.Gui.ViewModels.DocumentModels;
 
@@ -38,6 +39,8 @@ internal static class ChatOutputHtmlRenderer
     public const string ParentAgentPanelInnerId = "parent-agent-panel-inner";
 
     private static readonly JsonSerializerOptions PrettyJsonOptions = new() { WriteIndented = true };
+    // Attribute assignment must match HTML parser newline normalization on initial insertion.
+    private static readonly JsonSerializerOptions AttributeJsonOptions = new(PrettyJsonOptions) { NewLine = "\n" };
 
     // Tool RESULT display caps (issue #1069). A result whose payload exceeds either threshold is
     // collapsed to a short "(N lines)" / "(N characters)" summary instead of dumping the entire
@@ -51,11 +54,28 @@ internal static class ChatOutputHtmlRenderer
     // WebView, where un-escaped markup would be an injection risk).
     // UsePipeTables enables GitHub-Flavored Markdown pipe tables (| col | col |).
     // UseAutoLinks makes bare https:// and http:// URLs in plain text clickable.
-    private static readonly MarkdownPipeline MarkdownPipeline = new MarkdownPipelineBuilder()
-        .DisableHtml()
-        .UsePipeTables()
-        .UseAutoLinks()
-        .Build();
+    private static readonly MarkdownPipeline MarkdownPipeline = CreateMarkdownPipeline();
+
+    private static MarkdownPipeline CreateMarkdownPipeline()
+    {
+        var builder = new MarkdownPipelineBuilder()
+            .DisableHtml()
+            .UsePipeTables()
+            .UseAutoLinks();
+        builder.Extensions.Add(new ExternalLinksExtension());
+        return builder.Build();
+    }
+
+    private sealed class ExternalLinksExtension : IMarkdownExtension
+    {
+        public void Setup(MarkdownPipelineBuilder pipeline) { }
+
+        public void Setup(MarkdownPipeline pipeline, IMarkdownRenderer renderer)
+        {
+            if (renderer is HtmlRenderer htmlRenderer)
+                htmlRenderer.ObjectRenderers.ReplaceOrAdd<LinkInlineRenderer>(new ExternalLinkInlineRenderer());
+        }
+    }
 
     public static string MessageId(int historyIndex) => $"history-{historyIndex}";
 
@@ -67,7 +87,7 @@ internal static class ChatOutputHtmlRenderer
 
     public static string ContentId(string messageId, int subIndex) => $"{messageId}-{subIndex}";
 
-    public static string RunningItemId(int sequence) => $"run-{sequence}";
+    public static string RunningItemId(string generationId, int sequence) => $"run-{generationId}-{sequence}";
 
     public static string RunningItemContentsId(string runningItemId) => $"{runningItemId}-contents";
 
@@ -92,15 +112,31 @@ internal static class ChatOutputHtmlRenderer
         string bodyContent,
         DateTimeOffset? timestamp = null,
         string? postGroupContent = null,
-        bool suppressRoleHeader = false)
+        bool suppressRoleHeader = true,
+        IReadOnlyList<string>? pendingToolNames = null,
+        string? assistantRunId = null,
+        bool expanded = false,
+        bool retained = false,
+        string? segmentOwner = null)
     {
         var builder = new StringBuilder();
         builder.Append("<div class=\"chat-message ").Append(RoleClass("assistant")).Append("\" id=\"")
-            .Append(groupId).Append("\" data-sticky-base-level=\"1\">");
+            .Append(groupId).Append("\" data-sticky-base-level=\"1\"");
+        if (retained) builder.Append(" data-chat-owned-region");
+        builder.Append('>');
         builder.Append(RenderHeader(groupId, "assistant", timestamp, suppressRoleHeader));
         builder.Append("<div class=\"chat-contents\" id=\"").Append(ContentsContainerId(groupId)).Append("\">");
-        builder.Append("<details class=\"chat-content chat-tool-group\" id=\"").Append(ToolGroupDetailsId(groupId)).Append("\">");
-        builder.Append(RenderToolCallGroupSummary(groupId, toolNames, callCount));
+        builder.Append("<div class=\"chat-tool-group-actions\" role=\"group\" aria-label=\"Tool group actions\"></div>");
+        builder.Append("<details class=\"chat-content chat-tool-group\"");
+        if (assistantRunId is not null || expanded) builder.Append(" open");
+        builder.Append(" id=\"").Append(ToolGroupDetailsId(groupId)).Append('"')
+            .Append(" data-tool-segment-id=\"").Append(HtmlEscape(segmentOwner ?? groupId)).Append('"');
+        if (assistantRunId is not null)
+        {
+            builder.Append(" data-assistant-run-id=\"").Append(HtmlEscape(assistantRunId)).Append('"');
+        }
+        builder.Append('>');
+        builder.Append(RenderToolCallGroupSummary(groupId, toolNames, callCount, pendingToolNames));
         builder.Append("<div class=\"chat-tool-group-body\" id=\"").Append(ToolGroupBodyId(groupId)).Append("\">");
         builder.Append(bodyContent);
         builder.Append("</div></details>");
@@ -115,15 +151,39 @@ internal static class ChatOutputHtmlRenderer
 
     public static string ToolGroupDetailsId(string groupId) => $"{groupId}-details";
 
+    public static string RenderInlineToolSegment(string contentId, string runId,
+        IReadOnlyList<FunctionCallContent> calls, string bodyContent, bool retained = false)
+        => RenderInlineToolSegment(contentId, runId, calls.Count,
+            calls.Select(call => call.Name ?? string.Empty).Distinct(StringComparer.Ordinal).ToList(), bodyContent, retained);
+
+    internal static string RenderInlineToolSegment(string contentId, string runId, int callCount,
+        IReadOnlyList<string> toolNames, string bodyContent, bool retained = false, string? segmentOwner = null)
+    {
+        var groupId = contentId + "-segment";
+        return "<div class=\"chat-tool-segment\" id=\"" + contentId + "\"" +
+            (retained ? " data-chat-owned-region" : "") + ">" +
+            "<div class=\"chat-tool-group-actions\" role=\"group\" aria-label=\"Tool group actions\"></div>" +
+            "<details class=\"chat-content chat-tool-group\" open id=\"" + contentId + "-details\" data-assistant-run-id=\"" +
+            HtmlEscape(runId) + "\" data-tool-segment-id=\"" + HtmlEscape(segmentOwner ?? contentId) + "\">" +
+            RenderToolCallGroupSummary(groupId, toolNames, callCount) +
+            "<div class=\"chat-tool-group-body\" id=\"" + contentId + "-body\">" +
+            bodyContent + "</div></details></div>";
+    }
+
     /// <summary>
     /// Builds the <c>summary</c> element for a tool-call group. Always lists the unique tool names
     /// in first-seen order, formatted <c>tools (a, b)</c> (a single tool renders <c>tools (a)</c>),
     /// followed by the call-count badge.
     /// </summary>
-    public static string RenderToolCallGroupSummary(string groupId, IReadOnlyList<string> toolNames, int callCount)
+    public static string RenderToolCallGroupSummary(string groupId, IReadOnlyList<string> toolNames, int callCount,
+        IReadOnlyList<string>? pendingToolNames = null)
     {
         var builder = new StringBuilder();
-        builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"2\" id=\"").Append(ToolGroupSummaryId(groupId)).Append("\">");
+        builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"2\" id=\"")
+            .Append(ToolGroupSummaryId(groupId)).Append("\" data-segment-call-count=\"")
+            .Append(callCount).Append("\" data-segment-tool-names=\"")
+            .Append(HtmlEscape(JsonSerializer.Serialize(toolNames))).Append("\">");
+        builder.Append("<span class=\"tool-group-label\">");
 
         if (toolNames is { Count: > 0 })
         {
@@ -145,7 +205,8 @@ internal static class ChatOutputHtmlRenderer
             builder.Append("tools");
         }
 
-        builder.Append(" <span class=\"tool-count-badge\">").Append(callCount).Append(" calls</span>");
+        builder.Append("</span> <span class=\"tool-count-badge\">").Append(callCount).Append(" calls</span>");
+        builder.Append(RenderGroupActivity(pendingToolNames));
         builder.Append("<button type=\"button\" class=\"tool-expand-toggle\" data-tool-expand-toggle ")
             .Append("aria-label=\"Expand or collapse all tools\" aria-hidden=\"true\">")
             .Append("\u21F2</button>");
@@ -162,6 +223,26 @@ internal static class ChatOutputHtmlRenderer
     /// <c>details.chat-tool-group-item</c> elements placed directly inside.
     /// </summary>
     public static string RenderToolGroupWrapper(string contentId, int callCount, IReadOnlyList<string> toolNames, string innerHtml)
+        => RenderToolGroupWrapper(contentId, callCount, toolNames, innerHtml, retained: false, expanded: false);
+
+    internal static string RenderToolGroupWrapper(string contentId, int callCount,
+        IReadOnlyList<string> toolNames, string innerHtml, bool retained, bool expanded)
+    {
+        var builder = new StringBuilder();
+        builder.Append("<details class=\"chat-content chat-tool-group-wrapper\" id=\"").Append(contentId).Append('"');
+        if (retained) builder.Append(" data-chat-owned-region");
+        if (expanded) builder.Append(" open");
+        builder.Append('>');
+        builder.Append(RenderToolGroupWrapperSummary(contentId, callCount, toolNames, retained));
+        if (retained) builder.Append("<div class=\"chat-tool-group-body\" id=\"").Append(contentId).Append("-body\">");
+        builder.Append(innerHtml);
+        if (retained) builder.Append("</div>");
+        builder.Append("</details>");
+        return builder.ToString();
+    }
+
+    internal static string RenderToolGroupWrapperSummary(string contentId, int callCount,
+        IReadOnlyList<string> toolNames, bool retained = true)
     {
         var uniqueToolNames = new List<string>();
         foreach (var name in toolNames)
@@ -176,16 +257,16 @@ internal static class ChatOutputHtmlRenderer
         var joinedNames = string.Join(", ", uniqueToolNames.Select(HtmlEscape));
 
         var builder = new StringBuilder();
-        builder.Append("<details class=\"chat-content chat-tool-group-wrapper\" id=\"").Append(contentId).Append("\">");
-        builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"2\">$ ").Append(toolWord)
+        builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"2\"");
+        if (retained) builder.Append(" id=\"").Append(ToolGroupSummaryId(contentId)).Append('"');
+        builder.Append(">$ ").Append(toolWord)
             .Append(" (").Append(joinedNames).Append(')')
             .Append("  (").Append(callCount).Append(" calls)")
+            .Append(RenderGroupActivity())
             .Append("<button type=\"button\" class=\"tool-expand-toggle\" data-tool-expand-toggle ")
             .Append("aria-label=\"Expand or collapse all tools\" aria-hidden=\"true\">")
             .Append("\u21F2</button>")
             .Append("</summary>");
-        builder.Append(innerHtml);
-        builder.Append("</details>");
         return builder.ToString();
     }
 
@@ -203,19 +284,27 @@ internal static class ChatOutputHtmlRenderer
         string? resultJson,
         string? callDetailsJson = null,
         string? resultDetailsJson = null,
-        string? memberIdBase = null)
+        string? memberIdBase = null,
+        bool retained = false,
+        string? deferredCallBody = null,
+        string? deferredResultBody = null,
+        string? invocationKey = null)
     {
         var callSummary = HtmlEscape(name) + "(…)";
         var idBase = memberIdBase ?? contentId;
         var builder = new StringBuilder();
         builder.Append("<details class=\"chat-content chat-tool-group-item\"");
+        if (invocationKey is not null)
+            builder.Append(" data-execution-key=\"").Append(HtmlEscape(invocationKey)).Append('"');
         if (!string.IsNullOrEmpty(contentId))
         {
             builder.Append(" id=\"").Append(contentId).Append("\"");
+            if (retained) builder.Append(" data-chat-owned-region data-chat-occurrence=\"").Append(contentId).Append('"');
         }
 
         builder.Append(">");
-        builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"3\">tool ").Append(callSummary).Append("</summary>");
+        builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"3\">tool ").Append(callSummary)
+            .Append(RenderInvocationActivity()).Append("</summary>");
 
         // Tool-CALL block — gutter host (copy + inspect). The "..." details-gutter was removed (#1038),
         // so reusing data-details-target for the inspect payload is safe (#1039).
@@ -227,18 +316,137 @@ internal static class ChatOutputHtmlRenderer
 
         if (!string.IsNullOrEmpty(idBase))
         {
-            builder.Append(" id=\"").Append(idBase).Append("-call\"");
+            builder.Append(" id=\"").Append(idBase).Append("-call\" data-chat-occurrence=\"")
+                .Append(idBase).Append("-call\"");
         }
 
         builder.Append(" open>");
-        builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"4\">call  ").Append(callSummary).Append("</summary>");
+        builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"4\">call  ").Append(callSummary)
+            .Append(RenderInvocationActivity()).Append("</summary>");
         if (!string.IsNullOrEmpty(callJson))
         {
-            builder.Append("<pre class=\"chat-collapsible-body tool-json-value\">").Append(RenderToolPayload(callJson)).Append("</pre>");
+            builder.Append("<pre class=\"chat-collapsible-body tool-json-value chat-scroll-x\">").Append(RenderToolPayload(callJson)).Append("</pre>");
         }
 
+        builder.Append(deferredCallBody);
         builder.Append("</details>");
 
+        builder.Append(RenderToolResult(idBase, resultJson, resultDetailsJson, deferredResultBody));
+        builder.Append("</details>");
+        return builder.ToString();
+    }
+
+    internal static string RenderOwnedToolCallPair(string pairId, string idBase,
+        FunctionCallContent call, FunctionResultContent? result)
+        => RenderToolContentPair(pairId, idBase, call, result, retained: true);
+
+    private static string RenderToolContentPair(string? pairId, string idBase,
+        FunctionCallContent call, FunctionResultContent? result, bool retained = false)
+    {
+        call = (FunctionCallContent)ChatOutputLazyToolBody.ResolveForRender(call);
+        result = result is null ? null : (FunctionResultContent)ChatOutputLazyToolBody.ResolveForRender(result);
+        var callReference = ChatOutputLazyToolBody.Reference(call);
+        var resultReference = result is null ? null : ChatOutputLazyToolBody.Reference(result);
+        return RenderToolCallPair(pairId, call.Name ?? string.Empty,
+            callReference is null ? PrettyJson(call.Arguments) : "",
+            result is null ? null : resultReference is null ? PrettyJson(result.Result) : "",
+            callReference is null ? SerializeContentJson(call) : null,
+            result is not null && resultReference is null ? SerializeContentJson(result) : null,
+            idBase, retained,
+            deferredCallBody: callReference is null ? null : ChatOutputLazyToolBody.RenderMarker(call, callReference, idBase + "-call"),
+            deferredResultBody: resultReference is null ? null : ChatOutputLazyToolBody.RenderMarker(result!, resultReference, idBase + "-result"),
+            invocationKey: call.AdditionalProperties?.TryGetValue(AgentExecutionActivitySource.InvocationProperty, out var executionKey) == true
+                ? executionKey is JsonElement { ValueKind: JsonValueKind.String } jsonKey ? jsonKey.GetString() : executionKey as string : null);
+    }
+
+    private static string RenderInvocationActivity()
+        => "<span class=\"tool-invocation-status\" data-active=\"false\" role=\"status\" aria-live=\"polite\">" +
+            "<span class=\"tool-invocation-dot\" aria-hidden=\"true\"></span>" +
+            "<span class=\"tool-invocation-label\">(Running)</span></span>";
+
+    private static string RenderGroupActivity(IReadOnlyList<string>? executingNames = null)
+    {
+        var active = executingNames is { Count: > 0 };
+        return " <span class=\"tool-active-status\" data-group-activity data-active=\"" + (active ? "true" : "false") +
+            "\" role=\"status\" aria-live=\"polite\"><span class=\"chat-activity-clock\" data-active=\"" +
+            (active ? "true" : "false") + "\" aria-hidden=\"true\"></span><span class=\"tool-group-activity-label\">" +
+            (active ? "Running: " + HtmlEscape(string.Join(", ", executingNames!)) : "") + "</span></span>";
+    }
+
+    internal static string RenderToolResult(string idBase, FunctionResultContent result)
+        => RenderAvailableToolResult(idBase, (FunctionResultContent)ChatOutputLazyToolBody.ResolveForRender(result));
+
+    private static string RenderAvailableToolResult(string idBase, FunctionResultContent result)
+        => ChatOutputLazyToolBody.Reference(result) is { } reference
+            ? RenderToolResult(idBase, "", null, ChatOutputLazyToolBody.RenderMarker(result, reference, idBase + "-result"))
+            : RenderToolResult(idBase, PrettyJson(result.Result), SerializeContentJson(result));
+
+    internal static ChatOutputToolContentPatch PrepareToolResultPatch(string idBase, long revision, FunctionResultContent result)
+    {
+        result = (FunctionResultContent)ChatOutputLazyToolBody.ResolveForRender(result);
+        var path = idBase + "-result";
+        if (ChatOutputLazyToolBody.Reference(result) is { } reference)
+            return new(path, path, revision, "result", ChatOutputLazyToolBody.RenderMarker(result, reference, path), null);
+        var json = PrettyJson(result.Result);
+        return new(path, path, revision, "result  " + HtmlEscape(SummarizeResult(json)),
+            RenderToolResultBody(json).Html, SerializeContentJson(result, AttributeJsonOptions));
+    }
+
+    internal static string RenderOwnedStandaloneResult(string id, FunctionResultContent result,
+        IToolVisualizerFactory? toolFactory, IAgentStatusSink? statusSink, out bool nativeDetails)
+        => RenderStandaloneResult(id, result, toolFactory, statusSink, ownedResult: true, out nativeDetails);
+
+    private static string RenderStandaloneResult(string id, FunctionResultContent result,
+        IToolVisualizerFactory? toolFactory, IAgentStatusSink? statusSink, bool ownedResult, out bool nativeDetails)
+    {
+        result = (FunctionResultContent)ChatOutputLazyToolBody.ResolveForRender(result);
+        nativeDetails = false;
+        if (ChatOutputLazyToolBody.Reference(result) is { } reference)
+        {
+            nativeDetails = true;
+            return RenderCollapsible(id, "chat-tool", $"tool result: {result.CallId}",
+                ChatOutputLazyToolBody.RenderMarker(result, reference, id), string.Empty, bodyIsHtml: true, ownedResult: ownedResult);
+        }
+        if (toolFactory is not null)
+        {
+            var context = new ToolVisualizationContext(result);
+            var factoryResult = toolFactory.Visualize(context);
+            var interpreted = ToolVisualizationInterpreter.Interpret(factoryResult, id, statusSink);
+            if (interpreted is not null) return string.IsNullOrEmpty(interpreted) ? string.Empty : interpreted;
+        }
+        nativeDetails = true;
+        return RenderCollapsible(id, "chat-tool", $"tool result: {result.CallId}",
+            RenderToolPayload(result.Result), SerializeContentJson(result), bodyIsHtml: true, ownedResult: ownedResult);
+    }
+
+    internal static ChatOutputToolContentPatch PrepareStandaloneResultPatch(string id, long revision, FunctionResultContent result)
+        => PrepareAvailableStandaloneResultPatch(id, revision, (FunctionResultContent)ChatOutputLazyToolBody.ResolveForRender(result));
+
+    private static ChatOutputToolContentPatch PrepareAvailableStandaloneResultPatch(string id, long revision, FunctionResultContent result)
+        => ChatOutputLazyToolBody.Reference(result) is { } reference
+            ? new(id, id, revision, HtmlEscape($"tool result: {result.CallId}"),
+                ChatOutputLazyToolBody.RenderMarker(result, reference, id), null)
+            : new(id, id, revision, HtmlEscape($"tool result: {result.CallId}"),
+                RenderToolPayload(result.Result), SerializeContentJson(result, AttributeJsonOptions));
+
+    internal static ChatOutputToolContentPatch PrepareToolCallPatch(string idBase, long revision, FunctionCallContent call,
+        bool nameChanged = false)
+    {
+        call = (FunctionCallContent)ChatOutputLazyToolBody.ResolveForRender(call);
+        var path = idBase + "-call";
+        if (ChatOutputLazyToolBody.Reference(call) is { } reference)
+            return new(path, path, revision, "call  " + HtmlEscape(call.Name ?? string.Empty) + "(…)",
+                ChatOutputLazyToolBody.RenderMarker(call, reference, path), null,
+                nameChanged ? "tool " + HtmlEscape(call.Name ?? string.Empty) + "(…)" : null);
+        return new(path, path, revision, "call  " + HtmlEscape(call.Name ?? string.Empty) + "(…)",
+            RenderToolPayload(PrettyJson(call.Arguments)), SerializeContentJson(call, AttributeJsonOptions),
+            nameChanged ? "tool " + HtmlEscape(call.Name ?? string.Empty) + "(…)" : null);
+    }
+
+    private static string RenderToolResult(string? idBase, string? resultJson, string? resultDetailsJson,
+        string? deferredBody = null)
+    {
+        var builder = new StringBuilder();
         if (resultJson is not null)
         {
             var resultSummary = SummarizeResult(resultJson);
@@ -252,7 +460,8 @@ internal static class ChatOutputHtmlRenderer
 
             if (!string.IsNullOrEmpty(idBase))
             {
-                builder.Append(" id=\"").Append(idBase).Append("-result\"");
+                builder.Append(" id=\"").Append(idBase).Append("-result\" data-chat-occurrence=\"")
+                    .Append(idBase).Append("-result\"");
             }
 
             builder.Append(" open>");
@@ -260,13 +469,13 @@ internal static class ChatOutputHtmlRenderer
             if (!string.IsNullOrEmpty(resultJson))
             {
                 var (bodyHtml, _) = RenderToolResultBody(resultJson);
-                builder.Append("<pre class=\"chat-collapsible-body tool-json-value\">").Append(bodyHtml).Append("</pre>");
+                builder.Append("<pre class=\"chat-collapsible-body tool-json-value chat-scroll-x\">").Append(bodyHtml).Append("</pre>");
             }
 
+            builder.Append(deferredBody);
             builder.Append("</details>");
         }
 
-        builder.Append("</details>");
         return builder.ToString();
     }
 
@@ -293,13 +502,7 @@ internal static class ChatOutputHtmlRenderer
                 resultLookup?.TryGetValue(call.CallId, out result);
             }
 
-            return RenderToolCallPair(
-                contentId,
-                call.Name ?? string.Empty,
-                PrettyJson(call.Arguments),
-                result is not null ? PrettyJson(result.Result) : null,
-                SerializeContentJson(call),
-                result is not null ? SerializeContentJson(result) : null);
+            return RenderToolContentPair(contentId, contentId, call, result);
         }
         else
         {
@@ -313,14 +516,7 @@ internal static class ChatOutputHtmlRenderer
                     resultLookup?.TryGetValue(call.CallId, out result);
                 }
 
-                innerBuilder.Append(RenderToolCallPair(
-                    null,
-                    call.Name ?? string.Empty,
-                    PrettyJson(call.Arguments),
-                    result is not null ? PrettyJson(result.Result) : null,
-                    SerializeContentJson(call),
-                    result is not null ? SerializeContentJson(result) : null,
-                    $"{contentId}-{memberIndex}"));
+                innerBuilder.Append(RenderToolContentPair(null, $"{contentId}-{memberIndex}", call, result));
                 memberIndex++;
             }
 
@@ -336,12 +532,30 @@ internal static class ChatOutputHtmlRenderer
         IReadOnlyList<(string ElementId, string Html)> contents,
         DateTimeOffset? timestamp = null,
         string? jumpLinkHtml = null,
-        bool suppressRoleHeader = false)
+        bool suppressRoleHeader = false,
+        string? assistantRunId = null,
+        string? retainedInspectTarget = null,
+        string? retainedUsageTarget = null,
+        bool retained = false)
     {
         var builder = new StringBuilder();
         var stickyBaseLevel = string.Equals(roleLabel, "user", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+        var inspectTargetId = retainedInspectTarget is null ? FindTargetId(contents, "data-inspect-target") : HtmlEscape(retainedInspectTarget);
+        var usageTargetId = retainedUsageTarget is null ? FindTargetId(contents, "data-usage-inspect-target") : HtmlEscape(retainedUsageTarget);
         builder.Append("<div class=\"chat-message ").Append(RoleClass(roleLabel)).Append("\" id=\"")
-            .Append(messageId).Append("\" data-sticky-base-level=\"").Append(stickyBaseLevel).Append("\">");
+            .Append(messageId).Append("\" data-sticky-base-level=\"").Append(stickyBaseLevel).Append("\"");
+        if (retained) builder.Append(" data-chat-owned-region");
+        if (assistantRunId is not null)
+            builder.Append(" data-document-run-id=\"").Append(HtmlEscape(assistantRunId)).Append("\"");
+        if (!string.IsNullOrEmpty(inspectTargetId))
+        {
+            builder.Append(" data-message-inspect-target=\"").Append(inspectTargetId).Append("\"");
+        }
+        if (!string.IsNullOrEmpty(usageTargetId))
+        {
+            builder.Append(" data-message-usage-target=\"").Append(usageTargetId).Append("\"");
+        }
+        builder.Append(">");
         builder.Append(RenderHeader(messageId, roleLabel, timestamp, suppressRoleHeader));
         builder.Append("<div class=\"chat-contents\" id=\"").Append(ContentsContainerId(messageId)).Append("\">");
         foreach (var content in contents)
@@ -357,6 +571,42 @@ internal static class ChatOutputHtmlRenderer
 
         builder.Append("</div>");
         return builder.ToString();
+    }
+
+    private static string? FindTargetId(
+        IReadOnlyList<(string ElementId, string Html)> contents,
+        string markerAttribute)
+    {
+        foreach (var content in contents)
+        {
+            var markerIndex = content.Html.IndexOf(markerAttribute, StringComparison.Ordinal);
+            if (markerIndex < 0)
+            {
+                continue;
+            }
+
+            var tagStart = content.Html.LastIndexOf('<', markerIndex);
+            var tagEnd = content.Html.IndexOf('>', markerIndex);
+            if (tagStart < 0 || tagEnd < 0)
+            {
+                return HtmlEscape(content.ElementId);
+            }
+
+            var idIndex = content.Html.IndexOf(" id=\"", tagStart, StringComparison.Ordinal);
+            if (idIndex > tagStart && idIndex < tagEnd)
+            {
+                var valueStart = idIndex + 5;
+                var valueEnd = content.Html.IndexOf('"', valueStart);
+                if (valueEnd > valueStart && valueEnd < tagEnd)
+                {
+                    return content.Html[valueStart..valueEnd];
+                }
+            }
+
+            return HtmlEscape(content.ElementId);
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -412,7 +662,7 @@ internal static class ChatOutputHtmlRenderer
 
 
     public static string RenderRunningItemContainer(string runningItemId)
-        => $"<div class=\"chat-running-item\" id=\"{runningItemId}\"><div class=\"chat-running-contents\" id=\"{RunningItemContentsId(runningItemId)}\"></div></div>";
+        => $"<div class=\"chat-running-item\" id=\"{runningItemId}\" data-chat-owned-region><div class=\"chat-running-contents\" id=\"{RunningItemContentsId(runningItemId)}\"></div></div>";
 
     /// <summary>
     /// Returns an empty string for the <c>tool</c> role — results are bundled into the assistant
@@ -430,13 +680,14 @@ internal static class ChatOutputHtmlRenderer
 
         if (suppressed)
         {
-            return $"<div class=\"chat-header chat-header-suppressed\" id=\"{HeaderId(messageId)}\" hidden></div>";
+            return $"<div class=\"chat-header chat-header-suppressed\" id=\"{HeaderId(messageId)}\" hidden><span class=\"chat-sender\"></span><span class=\"chat-meta\"></span></div>";
         }
 
         var builder = new StringBuilder();
         var stickyLevel = string.Equals(roleLabel, "user", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
         builder.Append("<div class=\"chat-header\" id=\"").Append(HeaderId(messageId)).Append("\" data-sticky-level=\"").Append(stickyLevel).Append("\">");
-        builder.Append("<span>").Append(HtmlEscape(roleLabel)).Append("</span>");
+        builder.Append("<span class=\"chat-sender\">").Append(HtmlEscape(roleLabel)).Append("</span>");
+        builder.Append("<span class=\"chat-meta\">");
         if (timestamp.HasValue)
         {
             builder.Append("<span class=\"chat-timestamp\" data-utc=\"")
@@ -444,7 +695,7 @@ internal static class ChatOutputHtmlRenderer
                 .Append("\"></span>");
         }
 
-        builder.Append("</div>");
+        builder.Append("</span></div>");
         return builder.ToString();
     }
 
@@ -458,6 +709,10 @@ internal static class ChatOutputHtmlRenderer
         {
             return "chat-help-message";
         }
+        if (string.Equals(roleLabel, "system", StringComparison.OrdinalIgnoreCase))
+        {
+            return "chat-system-message";
+        }
         return "chat-assistant-message";
     }
 
@@ -466,6 +721,14 @@ internal static class ChatOutputHtmlRenderer
     /// element, or returns <see langword="null"/> when the block should not be shown (hidden reasoning
     /// or empty text).
     /// </summary>
+    internal static bool IsContentVisible(AIContent content, bool includeReasoning)
+        => content switch
+        {
+            TextReasoningContent reasoning => includeReasoning && !string.IsNullOrWhiteSpace(reasoning.Text),
+            TextContent text => !string.IsNullOrWhiteSpace(text.Text),
+            _ => true,
+        };
+
     public static string? RenderContent(
         string contentId,
         AIContent content,
@@ -475,6 +738,11 @@ internal static class ChatOutputHtmlRenderer
         IToolVisualizerFactory? toolFactory = null,
         IAgentStatusSink? statusSink = null)
     {
+        if (!IsContentVisible(content, includeReasoning))
+        {
+            return null;
+        }
+
         switch (content)
         {
             case TextReasoningContent reasoning:
@@ -492,6 +760,9 @@ internal static class ChatOutputHtmlRenderer
                 return string.IsNullOrWhiteSpace(text.Text) ? null : MarkdownBlock(contentId, "chat-text", text.Text, SerializeContentJson(text));
             case FunctionCallContent call:
             {
+                if (ChatOutputLazyToolBody.Reference(call) is not null ||
+                    call.AdditionalProperties?.ContainsKey(AgentExecutionActivitySource.InvocationProperty) == true)
+                    return RenderToolContentPair(contentId, contentId, call, null);
                 if (toolFactory is not null)
                 {
                     var context = new ToolVisualizationContext(call);
@@ -509,25 +780,19 @@ internal static class ChatOutputHtmlRenderer
             }
 
             case FunctionResultContent result:
-            {
-                if (toolFactory is not null)
-                {
-                    var context = new ToolVisualizationContext(result);
-                    var factoryResult = toolFactory.Visualize(context);
-                    var interpreted = ToolVisualizationInterpreter.Interpret(factoryResult, contentId, statusSink);
-                    if (interpreted is not null)
-                    {
-                        return string.IsNullOrEmpty(interpreted) ? string.Empty : interpreted;
-                    }
-                }
-
-                return RenderCollapsible(contentId, "chat-tool", $"tool result: {result.CallId}", RenderToolPayload(result.Result), SerializeContentJson(result), bodyIsHtml: true);
-            }
+                return RenderStandaloneResult(contentId, result, toolFactory, statusSink, ownedResult: false, out _);
 
             case DataContent data:
                 return IsImageMediaType(data.MediaType)
                     ? TextBlock(contentId, "chat-meta", string.IsNullOrWhiteSpace(data.MediaType) ? "image" : data.MediaType, SerializeContentJson(data))
                     : TextBlock(contentId, "chat-monospace", string.IsNullOrWhiteSpace(data.MediaType) ? "[data]" : $"[{data.MediaType}]", SerializeContentJson(data));
+            case ErrorContent error when isDiagnostic && !string.IsNullOrWhiteSpace(error.Message):
+                return RenderCollapsible(
+                    contentId,
+                    "chat-diagnostic chat-error",
+                    DiagnosticHeader(error.Message!),
+                    DiagnosticBody(error.Message!),
+                    SerializeContentJson(error));
             case ErrorContent error:
                 return TextBlock(contentId, "chat-error", error.Message ?? string.Empty, SerializeContentJson(error));
             case UriContent uri:
@@ -724,7 +989,7 @@ internal static class ChatOutputHtmlRenderer
                     return RenderJsonValue(document.RootElement, indentLevel, continuationIndent);
                 }
             case StringContentType.Markdown:
-                return "<span class=\"tool-json-markdown\">" + MarkdownToHtml(value) + "</span>";
+                return "<span class=\"tool-json-markdown\">" + MarkdownToHtml(value).Html + "</span>";
             case StringContentType.Code:
                 return "<code class=\"tool-json-code\">" + HtmlEscape(value) + "</code>";
             default:
@@ -761,28 +1026,36 @@ internal static class ChatOutputHtmlRenderer
     /// with raw HTML disabled so model output cannot inject markup into the WebView.
     /// </summary>
     private static string MarkdownBlock(string contentId, string cssClass, string text, string detailsJson)
-        => $"<div class=\"chat-content {cssClass}\" data-copy-target data-details-target=\"{HtmlEscape(detailsJson)}\" data-inspect-target id=\"{contentId}\">{MarkdownToHtml(text)}</div>";
-
-    private static string MarkdownToHtml(string text)
     {
-        using var writer = new StringWriter();
-        var renderer = new HtmlRenderer(writer);
-        MarkdownPipeline.Setup(renderer);
-        renderer.ObjectRenderers.ReplaceOrAdd<LinkInlineRenderer>(new ExternalLinkInlineRenderer());
-        var document = Markdown.Parse(text, MarkdownPipeline);
-        renderer.Render(document);
-        writer.Flush();
-        return writer.ToString().TrimEnd('\n', '\r');
+        var formatted = MarkdownToHtml(text, cssClass, contentId);
+        var copyTarget = formatted.IsFallback ? "=\".chat-markdown-fallback-text\"" : "";
+        return $"<div class=\"chat-content {cssClass}\" data-copy-target{copyTarget} data-details-target=\"{HtmlEscape(detailsJson)}\" data-inspect-target id=\"{contentId}\">{formatted.Html}</div>";
     }
 
-    private static string RenderCollapsible(string contentId, string cssClass, string header, string body, string detailsJson, bool bodyIsHtml = false)
+    private static MarkdownFormattingResult MarkdownToHtml(string text, string contentKind = "tool-string", string? contentId = null)
+    {
+        // Ordinary single-line prose needs no Markdown AST. Conservatively delegate syntax,
+        // indentation, escaping and autolinks to Markdig so both paths have identical output.
+        if (text.Length > 0 && char.IsLetter(text[0]) &&
+            !char.IsWhiteSpace(text[^1]) &&
+            text.AsSpan().IndexOfAny("\\`*_{}[]<>&#|~\r\n\t@".AsSpan()) < 0 &&
+            !text.Contains("://", StringComparison.Ordinal) &&
+            !text.Contains("www.", StringComparison.OrdinalIgnoreCase))
+            return new("<p>" + text + "</p>", false);
+        return ChatMarkdownFormatter.Format(text, MarkdownPipeline, contentKind, contentId);
+    }
+
+    private static string RenderCollapsible(string contentId, string cssClass, string header, string body, string detailsJson,
+        bool bodyIsHtml = false, bool ownedResult = false)
     {
         var builder = new StringBuilder();
-        builder.Append("<details class=\"chat-content ").Append(cssClass).Append("\" data-copy-target data-details-target=\"").Append(HtmlEscape(detailsJson)).Append("\" data-inspect-target data-sticky-base-level=\"1\" id=\"").Append(contentId).Append("\">");
+        builder.Append("<details class=\"chat-content ").Append(cssClass).Append('"');
+        if (ownedResult) builder.Append(" data-chat-owned-result data-chat-occurrence=\"").Append(contentId).Append('"');
+        builder.Append(" data-copy-target data-details-target=\"").Append(HtmlEscape(detailsJson)).Append("\" data-inspect-target data-sticky-base-level=\"1\" id=\"").Append(contentId).Append("\">");
         builder.Append("<summary class=\"chat-collapsible-summary\" data-sticky-level=\"0\">").Append(HtmlEscape(header)).Append("</summary>");
         if (!string.IsNullOrEmpty(body))
         {
-            builder.Append("<pre class=\"chat-collapsible-body");
+            builder.Append("<pre class=\"chat-collapsible-body chat-scroll-x");
             if (bodyIsHtml)
             {
                 builder.Append(" tool-json-value");
@@ -870,11 +1143,18 @@ internal static class ChatOutputHtmlRenderer
     private static string UsageMarker(string contentId, string detailsJson)
         => $"<div class=\"chat-content chat-usage\" data-usage-inspect-target data-details-target=\"{HtmlEscape(detailsJson)}\" id=\"{contentId}\"></div>";
 
-    private static string SerializeContentJson(AIContent content)
+    internal sealed record ToolFormattingObserver(Action<AIContent> Inspector, Action Body);
+    internal static readonly AsyncLocal<ToolFormattingObserver?> DisclosureFormattingObserver = new();
+    private static ToolFormattingObserver? FormattingObserver => DisclosureFormattingObserver.Value ??
+        ChatOutputLazyToolBody.CurrentDisclosure.Value?.FormattingObserver;
+
+    private static string SerializeContentJson(AIContent content, JsonSerializerOptions? options = null)
     {
+        if (content is FunctionCallContent or FunctionResultContent)
+            FormattingObserver?.Inspector(content);
         try
         {
-            return JsonSerializer.Serialize(content, PrettyJsonOptions);
+            return JsonSerializer.Serialize(content, options ?? PrettyJsonOptions);
         }
         catch
         {
@@ -911,6 +1191,7 @@ internal static class ChatOutputHtmlRenderer
             return string.Empty;
         }
 
+        FormattingObserver?.Body();
         // Fallback renderer: a pathological tool payload (non-serializable / cyclic arguments,
         // malformed markdown, etc.) must never abort chat rendering. Any non-fatal failure falls
         // back to escaped text so history and live output always render.

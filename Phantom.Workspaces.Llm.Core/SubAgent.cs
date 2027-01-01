@@ -8,10 +8,20 @@ namespace Phantom.Workspaces.Llm;
 /// Implements <see cref="IRunningSubAgent"/> so it can appear in the parent's
 /// <see cref="AgentChat.SubAgents"/> observable collection.
 /// </summary>
-public sealed class SubAgent : IRunningSubAgent
+public sealed class SubAgent : IRunningSubAgent, IAgentChatSubagentsSnapshotProvider
 {
     private readonly IRunningAgentChatFactory? _factory;
     private AgentChatCompletionState? _restoredCompletionState;
+    internal Action<string>? PersistLifecycleState { get; set; }
+    internal string? LifecycleState { get; private set; }
+    internal DateTimeOffset? LifecycleObservedAt { get; set; }
+
+    internal void SetRestoredLifecycleState(string state)
+    {
+        if (this.LifecycleState != state) this.PersistLifecycleState?.Invoke(state);
+        this.LifecycleState = state;
+        this.SetRestoredCompletionState(CopilotSubAgentLifecycleStore.ToCompletionState(state));
+    }
 
     /// <summary>The session ID of the child agent chat.</summary>
     public AgentSessionId SessionId { get; }
@@ -21,7 +31,8 @@ public sealed class SubAgent : IRunningSubAgent
     /// Non-null on the eager path (registered via <see cref="ISubAgentTable.Add"/>);
     /// null on the lazy path until <see cref="AcquireLeaseAsync"/> is called.
     /// </summary>
-    internal AgentChat? AgentChat { get; }
+    internal AgentChat? AgentChat { get; private set; }
+    internal bool RequiresProjectionLease { get; }
 
     /// <summary>Eager path — AgentChat already in hand (from <see cref="ISubAgentTable.Add"/>).</summary>
     internal SubAgent(AgentSessionId sessionId, AgentChat agentChat, IRunningAgentChatFactory? factory)
@@ -29,11 +40,13 @@ public sealed class SubAgent : IRunningSubAgent
         SessionId = sessionId;
         AgentChat = agentChat;
         _factory = factory;
+        agentChat.CompletionStateChanged += this.OnChatCompletionStateChanged;
     }
 
     /// <summary>Lazy path — AgentChat not yet loaded (from RestoreSubAgentsAsync).</summary>
     internal SubAgent(AgentSessionId sessionId, IRunningAgentChatFactory? factory)
     {
+        RequiresProjectionLease = true;
         SessionId = sessionId;
         AgentChat = null;
         _factory = factory;
@@ -52,7 +65,14 @@ public sealed class SubAgent : IRunningSubAgent
     public void SetRestoredCompletionState(AgentChatCompletionState state)
     {
         _restoredCompletionState = state;
+        this.AgentChat?.SetCompletionState(state);
+        this.CompletionStateChanged?.Invoke(this, EventArgs.Empty);
     }
+
+    public event EventHandler? CompletionStateChanged;
+
+    private void OnChatCompletionStateChanged(object? sender, EventArgs args)
+        => this.CompletionStateChanged?.Invoke(this, args);
 
     /// <summary>Test/inspect helper: the restored completion-state override, if any.</summary>
     internal AgentChatCompletionState? RestoredCompletionState => _restoredCompletionState;
@@ -75,24 +95,24 @@ public sealed class SubAgent : IRunningSubAgent
         // for every persisted sub-agent after a GUI restart. Mirror the opt-out that #1150 added
         // to the live-creation path (GetOrCreateAsync).
         var leaseTask = factory.GetAsync(SessionId, registerAsRunningAgent: false, ct);
-        var overrideState = _restoredCompletionState;
-        if (overrideState is null)
-        {
-            // Fast path: no override to apply — return the factory task directly so
-            // continuations schedule identically to the pre-#1186 behaviour and tests
-            // that verify scheduler ordering keep working.
-            return leaseTask;
-        }
-        return ApplyRestoredCompletionStateAsync(leaseTask, overrideState.Value);
+        if (_restoredCompletionState is null) return leaseTask;
+        return ApplyRestoredCompletionStateAsync(leaseTask);
 
-        static async Task<RunningAgentChatLease> ApplyRestoredCompletionStateAsync(
-            Task<RunningAgentChatLease> pending,
-            AgentChatCompletionState state)
+        async Task<RunningAgentChatLease> ApplyRestoredCompletionStateAsync(
+            Task<RunningAgentChatLease> pending)
         {
             var lease = await pending.ConfigureAwait(false);
-            if (lease.AgentChat is { } agentChat)
+            if (lease.LocalAgentChat is { } agentChat)
             {
-                agentChat.SetCompletionState(state, preserveLastUpdatedAt: true);
+                if (!ReferenceEquals(this.AgentChat, agentChat))
+                {
+                    if (this.AgentChat is { } previous)
+                        previous.CompletionStateChanged -= this.OnChatCompletionStateChanged;
+                    this.AgentChat = agentChat;
+                    agentChat.CompletionStateChanged += this.OnChatCompletionStateChanged;
+                }
+                if (this._restoredCompletionState is { } state)
+                    agentChat.SetCompletionState(state, preserveLastUpdatedAt: true);
             }
             return lease;
         }
@@ -108,4 +128,20 @@ public sealed class SubAgent : IRunningSubAgent
         ?? AgentChatCompletionState.Unknown;
     DateTime IRunningSubAgent.LastUpdatedAt => AgentChat?.LastUpdatedAt ?? DateTime.MinValue;
     IReadOnlyList<IRunningSubAgent> IRunningSubAgent.SubAgents => AgentChat?.SubAgents ?? (IReadOnlyList<IRunningSubAgent>)[];
+
+    void IAgentChatSubagentsSnapshotProvider.SubscribeAndCaptureSubagents(
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler changed,
+        Action<IReadOnlyList<IRunningSubAgent>> initialize)
+    {
+        if (this.AgentChat is { } chat)
+            ((IAgentChatSubagentsSnapshotProvider)chat).SubscribeAndCaptureSubagents(changed, initialize);
+        else initialize([]);
+    }
+
+    void IAgentChatSubagentsSnapshotProvider.UnsubscribeSubagents(
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler changed)
+    {
+        if (this.AgentChat is { } chat)
+            ((IAgentChatSubagentsSnapshotProvider)chat).UnsubscribeSubagents(changed);
+    }
 }

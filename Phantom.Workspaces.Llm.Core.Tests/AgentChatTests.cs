@@ -5,8 +5,11 @@ using Microsoft.Extensions.Time.Testing;
 using Moq;
 using MongoDB.Bson;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Interfaces.Access;
+using Phantom.Workspaces.Transport;
 using System.Linq;
 using System.Reflection;
+using System.Security;
 
 namespace Phantom.Workspaces.Llm.Tests;
 
@@ -87,6 +90,72 @@ public sealed class AgentChatTests
             ClientOverride = client,
             DisplayNameOverride = "test-chat",
         }).GetAwaiter().GetResult();
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task CompleteRunningItem_ContainerIdentity_PreservesReferenceAndHistoryWritingSemantics(
+        bool identifyContainer,
+        bool writeToHistory)
+    {
+        await using var chat = CreateChat();
+        await chat.HistoryPopulated;
+        var promoted = new AgentChatHistoryItem
+        {
+            Role = ChatRole.Assistant,
+            AssistantRunId = "container-identity",
+            Contents = [new TextContent("equal payload")],
+        };
+        var equal = promoted with { };
+        var tail = promoted with { Contents = [new TextContent("tail")] };
+        Assert.Equal(promoted, equal);
+        Assert.NotSame(promoted, equal);
+        var running = chat.CreateRunningItem(promoted, equal, tail);
+        Assert.Null(running.AssistantRunId);
+        if (identifyContainer)
+            running.AssistantRunId = "container-identity";
+        Assert.Equal(identifyContainer ? "container-identity" : null, running.AssistantRunId);
+        chat.History.AddRange([promoted, promoted]);
+        var completions = new List<AgentChatHistoryItem>();
+        chat.TurnCompleted += (_, item) => completions.Add(item);
+
+        chat.CompleteRunningItem(running, writeToHistory);
+
+        AgentChatHistoryItem[] appended = !writeToHistory ? []
+            : identifyContainer ? [equal, tail] : [promoted, equal, tail];
+        AgentChatHistoryItem[] expected = [promoted, promoted, .. appended];
+        Assert.Equal(expected.Length, chat.History.Count);
+        for (var index = 0; index < expected.Length; index++)
+            Assert.Same(expected[index], chat.History[index]);
+        Assert.Equal(appended.Length, completions.Count);
+        for (var index = 0; index < appended.Length; index++)
+            Assert.Same(appended[index], completions[index]);
+        Assert.Empty(chat.RunningItems);
+    }
+
+    [Fact]
+    public async Task CurrentModelId_WhenModelClientChanges_UpdatesAndRaisesModelChanged()
+    {
+        var modelClient = new ModelTestChatClient("echo");
+        await using var chat = CreateChat(modelClient);
+        var modelChangedCount = 0;
+        chat.ModelChanged += (_, _) => modelChangedCount++;
+
+        await modelClient.SetModelIdAsync("gpt-5.6-sol", CancellationToken.None);
+
+        Assert.Equal("gpt-5.6-sol", chat.CurrentModelId);
+        Assert.Equal(1, modelChangedCount);
+    }
+
+    [Fact]
+    public async Task CurrentModelId_WithoutModelClient_ReturnsAgentDefinitionModel()
+    {
+        await using var chat = CreateChat();
+
+        Assert.Equal("echo", chat.CurrentModelId);
     }
 
     private static async Task WaitForConditionAsync(
@@ -252,6 +321,7 @@ public sealed class AgentChatTests
             }
             """);
 
+        await chat.Initialization;
         Assert.Collection(
             chat.Tools.OrderBy(static tool => tool.Kind),
             item =>
@@ -296,6 +366,7 @@ public sealed class AgentChatTests
             """,
             client);
 
+        await chat.Initialization;
         Assert.Equal(2, chat.Tools.Count);
 
         using var requestTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -334,6 +405,7 @@ public sealed class AgentChatTests
             """,
             client);
 
+        await chat.Initialization;
         var requestTool = chat.Tools.Single(static tool => tool.Kind == "web_request");
         await chat.SetToolEnabledAsync(requestTool.Id, enabled: false);
 
@@ -370,11 +442,97 @@ public sealed class AgentChatTests
             }
             """);
 
+        await chat.Initialization;
         var tool = Assert.Single(chat.Tools);
         Assert.Equal("not-a-real-tool", tool.Kind);
         Assert.False(tool.IsEnabled);
         Assert.Contains("No tool provider is mapped", tool.Status ?? string.Empty, StringComparison.Ordinal);
         Assert.Empty(tool.Children);
+    }
+
+    private static AgentChat CreateChatWithTools(
+        IReadOnlyList<Tool> tools,
+        IChatClient? client = null)
+    {
+        // Placeholder tools (UnresolvedToolResourceTool) cannot be loaded from JSON — the AgentSchema
+        // loader drops unknown kinds — so the definition is built from JSON and the tools are attached
+        // programmatically, mirroring how AgentFactory materializes them (issue #1417).
+        var agentDefinition = (PromptAgent)AgentDefinitionLoader.LoadAgentFromJson(DefaultAgentDefinitionJson);
+        agentDefinition.Tools = [.. tools];
+        var persistenceStore = new InMemoryAgentPersistenceStore();
+        return AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = agentDefinition,
+            ConfiguredStore = persistenceStore,
+            ClientOverride = client ?? new DeterministicTestChatClient(),
+            DisplayNameOverride = "test-chat",
+        }).GetAwaiter().GetResult();
+    }
+
+    [Fact]
+    public async Task InitializeAsync_WhenDefinitionHasUnresolvedPlaceholderTool_EmitsDiagnostic()
+    {
+        await using var chat = CreateChatWithTools(
+            [new UnresolvedToolResourceTool { ResourceId = "mcp-server-entity", ResourceName = "IcM" }]);
+
+        await WaitForConditionAsync(
+            chat.History,
+            () => chat.History.Any(item =>
+                item.Role == AgentChatHistoryItem.DiagnosticChatRole
+                && item.Contents.OfType<ErrorContent>().Any(error =>
+                    error.Message.Contains("mcp-server-entity:IcM", StringComparison.Ordinal))),
+            "a diagnostic naming the unresolved tool resource to appear in history");
+
+        var diagnostic = chat.History.Single(item =>
+            item.Role == AgentChatHistoryItem.DiagnosticChatRole
+            && item.Contents.OfType<ErrorContent>().Any());
+        var error = Assert.Single(diagnostic.Contents.OfType<ErrorContent>());
+        Assert.Contains("mcp-server-entity:IcM", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InitializeAsync_WhenDefinitionHasUnresolvedPlaceholderTool_DoesNotExposeItToModel()
+    {
+        var client = new DeterministicTestChatClient();
+        await using var chat = CreateChatWithTools(
+            [new UnresolvedToolResourceTool { ResourceId = "mcp-server-entity", ResourceName = "IcM" }],
+            client);
+
+        await chat.Initialization;
+
+        // The placeholder must never appear in the UI tool tree.
+        Assert.DoesNotContain(chat.Tools, tool => tool.Kind == UnresolvedToolResourceTool.KindValue);
+
+        using var requestTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        chat.EnqueueUserMessage("hello");
+        await client.WaitForRequestAsync(requestTimeout.Token);
+
+        // The placeholder produced no AIContextProvider, so no tool is exposed to the model.
+        var exposedTools = client.LastRequestOptions?.Tools ?? [];
+        Assert.Empty(exposedTools);
+    }
+
+    [Fact]
+    public async Task InitializeAsync_WhenDefinitionHasUnresolvedPlaceholderTool_DoesNotAbortSession()
+    {
+        var resolvedTool = new CustomTool { Kind = "web_search", Description = "Search docs" };
+        await using var chat = CreateChatWithTools(
+            [resolvedTool, new UnresolvedToolResourceTool { ResourceId = "mcp-server-entity", ResourceName = "IcM" }]);
+
+        await chat.Initialization;
+
+        // The resolved tool still attaches despite the unresolved placeholder.
+        var searchTool = Assert.Single(chat.Tools, tool => tool.Kind == "web_search");
+        Assert.True(searchTool.IsEnabled);
+
+        // And the diagnostic for the unresolved resource is still surfaced.
+        await WaitForConditionAsync(
+            chat.History,
+            () => chat.History.Any(item =>
+                item.Role == AgentChatHistoryItem.DiagnosticChatRole
+                && item.Contents.OfType<ErrorContent>().Any(error =>
+                    error.Message.Contains("mcp-server-entity:IcM", StringComparison.Ordinal))),
+            "a diagnostic naming the unresolved tool resource to appear in history");
     }
 
     [Fact]
@@ -420,6 +578,7 @@ public sealed class AgentChatTests
             }
             """);
 
+        await chat.Initialization;
         var root = Assert.Single(chat.Tools);
         Assert.Equal("filesystem", root.Kind);
         Assert.Equal("filesystem", root.Name);
@@ -450,6 +609,7 @@ public sealed class AgentChatTests
             """,
             client);
 
+        await chat.Initialization;
         chat.EnqueueUserMessage("hello");
         using var requestTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         await client.WaitForRequestAsync(requestTimeout.Token);
@@ -502,6 +662,7 @@ public sealed class AgentChatTests
             """,
             agentServices: services);
 
+        await chat.Initialization;
         var root = Assert.Single(chat.Tools);
         Assert.Equal("custom_kind", root.Kind);
         Assert.Single(root.Children);
@@ -737,15 +898,10 @@ public sealed class AgentChatTests
     }
 
     [Fact]
-    public async Task StreamingInProgress_SurfacesToolCallAndResultInHistoryBeforeCompletion()
+    public async Task StreamingInProgress_SurfacesSealedCallAndMutableResultBeforeCompletion()
     {
-        // Mid-turn promotion (fix #305) promotes stable items to History as soon as a role
-        // boundary makes them stable. Once the tool result arrives, CoalesceAsync appends a blank
-        // assistant placeholder, making both the FunctionCallContent turn and the tool-result turn
-        // stable (stableCount = 2). Both are promoted to History immediately, while only the blank
-        // placeholder remains as the active tail in RunningItems.
-        // This test verifies that both items are observable in History before the final "Done."
-        // update is released, i.e. while the run is still in progress.
+        // A presentation placeholder does not seal a provider segment. Both tools remain
+        // observable mid-turn, but only the role-sealed call is safe to promote to History.
         var client = new DeterministicTestChatClient();
         var stream = client.EnqueueStreamingResponse();
         stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "Let me check. "));
@@ -768,22 +924,27 @@ public sealed class AgentChatTests
 
         using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
 
-        // Both stable items (assistant turn with FunctionCallContent, and the tool-result turn)
-        // are promoted to History mid-stream once the tool result arrives. Verify they appear in
-        // History before the gated final update is released.
         await WaitForConditionAsync(
             chat.History,
-            () => chat.History.Any(h => h.Contents.OfType<FunctionCallContent>().Any(c => c.CallId == "call-1"))
-                && chat.History.Any(h => h.Contents.OfType<FunctionResultContent>().Any(c => c.CallId == "call-1")),
-            "tool call and result to be promoted to history before final update is released",
+            () => chat.History.Any(h => h.Contents.OfType<FunctionCallContent>().Any(c => c.CallId == "call-1")),
+            "sealed tool call to be promoted before final update is released",
             cts.Token);
 
-        // The running item should hold only the blank assistant placeholder (the active tail).
-        Assert.Single(chat.RunningItems);
+        var running = Assert.Single(chat.RunningItems);
+        await WaitForConditionAsync(
+            running.Items,
+            () => running.Items.Any(h => h.Contents.OfType<FunctionCallContent>().Any(c => c.CallId == "call-1"))
+                && running.Items.Any(h => h.Contents.OfType<FunctionResultContent>().Any(c => c.CallId == "call-1")),
+            "call and mutable result to remain visible before final update is released",
+            cts.Token);
+        Assert.DoesNotContain(chat.History, h => h.Contents.OfType<FunctionResultContent>().Any());
+        Assert.Same(chat.History.Single(h => h.Contents.OfType<FunctionCallContent>().Any()), running.Items[0]);
 
         blockedFinal.MarkReady();
         blockedComplete.MarkReady();
         await WaitForConditionAsync(chat.RunningItems, () => chat.RunningItems.Count == 0, "run to complete", cts.Token);
+        Assert.Equal("found 3 widgets", Assert.Single(chat.History.SelectMany(h => h.Contents)
+            .OfType<FunctionResultContent>()).Result);
     }
 
     [Fact]
@@ -919,7 +1080,7 @@ public sealed class AgentChatTests
             () => RunningItemContents(chat).OfType<TextContent>().Any(content => content.Text.Contains("thinking", StringComparison.Ordinal)),
             "run to stream initial content");
 
-        chat.Interrupt();
+        await chat.InterruptAsync(CancellationToken.None);
 
         await WaitForConditionAsync(
             [chat.RunningItems, chat.History],
@@ -974,7 +1135,7 @@ public sealed class AgentChatTests
             () => RunningItemContents(chat).OfType<TextContent>().Any(c => c.Text.Contains("thinking", StringComparison.Ordinal)),
             "first run to stream initial content");
 
-        chat.Interrupt();
+        await chat.InterruptAsync(CancellationToken.None);
 
         await WaitForConditionAsync(
             [chat.RunningItems, chat.History],
@@ -1083,7 +1244,7 @@ public sealed class AgentChatTests
             () => RunningItemContents(chat).OfType<TextContent>().Any(content => content.Text.Contains("partial answer", StringComparison.Ordinal)),
             "run to stream initial content");
 
-        chat.Interrupt();
+        await chat.InterruptAsync(CancellationToken.None);
 
         await WaitForConditionAsync(
             [chat.History, chat.RunningItems],
@@ -1345,6 +1506,32 @@ public sealed class AgentChatTests
                 item.Contents.OfType<ErrorContent>().Any());
         var error = Assert.Single(diagnosticErrorTurn.Contents.OfType<ErrorContent>());
         Assert.Contains("budget limit", error.Message);
+    }
+
+    [Fact]
+    public async Task ProviderException_RemoteWorkerCause_IsVisibleInDiagnosticErrorContent()
+    {
+        var client = new DeterministicTestChatClient();
+        var stream = client.EnqueueStreamingResponse();
+        stream.EnqueueException(new TransportException("Worker listener could not open.",
+            TransportErrorDetails.FromException(new InvalidOperationException(
+                "synthetic worker failure", new ArgumentException("synthetic inner cause")))));
+        await using var chat = CreateChat(client);
+
+        chat.EnqueueUserMessage("hello");
+        await WaitForConditionAsync(
+            chat.History,
+            () => chat.History.Any(item => item.Role == AgentChatHistoryItem.DiagnosticChatRole
+                && item.Contents.OfType<ErrorContent>().Any()),
+            "remote worker failure to appear in caller chat");
+
+        var diagnostic = Assert.Single(chat.History, item =>
+            item.Role == AgentChatHistoryItem.DiagnosticChatRole
+            && item.Contents.OfType<ErrorContent>().Any());
+        var message = Assert.Single(diagnostic.Contents.OfType<ErrorContent>()).Message;
+        Assert.Contains("InvalidOperationException", message);
+        Assert.Contains("synthetic worker failure", message);
+        Assert.Contains("synthetic inner cause", message);
     }
 
     [Fact]
@@ -1820,27 +2007,33 @@ public sealed class AgentChatTests
     }
 
     [Fact]
-    public async Task InitializeAsync_WithQueuedInputBeforeReady_LeavesNoOrphanRunningItem()
+    public async Task InitializeAsync_WithQueuedInputBeforeReady_WaitsForToolsBeforeFirstTurn()
     {
         var invoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = CreateEchoClient();
         var provider = new ScriptedToolsetContextProvider(
             tools: [new WebSearchTool()],
             invoked: invoked,
             release: release.Task);
-        var (createTask, chat) = StartChatWithScriptedToolset(provider, CreateEchoClient());
+        var (createTask, chat) = StartChatWithScriptedToolset(provider, client);
         await using var _ = chat;
 
-        // Enqueue user input while tool initialization is still gated (i.e. before "ready").
+        // Enqueue user input while tool initialization is still gated. The message remains queued,
+        // and no model request starts with an incomplete tool list.
         await invoked.Task;
         chat.EnqueueUserMessage("early");
-        await WaitForConditionAsync(
-            chat.History,
-            () => chat.History.Any(item => item.Role == ChatRole.Assistant),
-            "queued message to be answered before tool init completes");
+        await Task.Factory.StartNew(
+            static () => { },
+            CancellationToken.None,
+            TaskCreationOptions.DenyChildAttach,
+            chat.ForegroundSchedulerForTesting);
+        Assert.False(client.WaitForRequestAsync().IsCompleted);
 
         release.TrySetResult();
         await createTask;
+        using var requestTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await client.WaitForRequestAsync(requestTimeout.Token);
         await WaitForConditionAsync(
             chat.RunningItems,
             () => chat.RunningItems.Count == 0,
@@ -1851,7 +2044,7 @@ public sealed class AgentChatTests
     }
 
     [Fact]
-    public async Task InitializeMcpTools_WhileProcessingQueuedInput_DoesNotRaceRunningItems()
+    public async Task InitializeMcpTools_QueuedInputRunsAfterInitializationWithoutRacingRunningItems()
     {
         var invoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1864,15 +2057,16 @@ public sealed class AgentChatTests
 
         await invoked.Task;
         chat.EnqueueUserMessage("ping");
+        release.TrySetResult();
+
+        // Initialization and the queued turn complete in order without a concurrent-mutation
+        // exception or leftover running item.
+        await createTask;
+        await chat.Initialization;
         await WaitForConditionAsync(
             chat.History,
             () => chat.History.Any(item => item.Role == ChatRole.Assistant),
-            "queued run to complete during gated tool init");
-
-        release.TrySetResult();
-
-        // Completes without a concurrent-mutation exception and leaves no leftover running item.
-        await createTask;
+            "queued run to complete after tool init");
         await WaitForConditionAsync(
             chat.RunningItems,
             () => chat.RunningItems.Count == 0,
@@ -1973,6 +2167,7 @@ public sealed class AgentChatTests
         var (createTask, chat) = StartChatWithScriptedToolset(provider);
         await using var _ = chat;
         await createTask;
+        await chat.Initialization;
 
         var diagnostics = chat.History.Select(DiagnosticText).ToArray();
         Assert.Contains(diagnostics, text =>
@@ -2034,6 +2229,8 @@ public sealed class AgentChatTests
         };
         await using var chat = await AgentChat.CreateAsync(request, Capture);
 
+        await chat.Initialization;
+
         Assert.Contains(seenRunningTexts, text => text == "Loading toolset kind_a");
         Assert.Contains(seenRunningTexts, text => text == "Loading toolset kind_b");
         Assert.DoesNotContain(seenRunningTexts, text => text.Contains("Agent ready", StringComparison.Ordinal));
@@ -2043,6 +2240,185 @@ public sealed class AgentChatTests
         Assert.Equal(
             2,
             diagnostics.Count(text => text.Contains("Opened toolset", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task CreateAsync_ExposesInitializationTask_CompletesAfterBackgroundMcpInitFinishes()
+    {
+        // #1430: CreateAsync must return as soon as the chat object and history are available; the
+        // toolset/MCP initialization runs in the background and is observable via Initialization.
+        var invoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new ScriptedToolsetContextProvider(
+            tools: [new WebSearchTool()],
+            invoked: invoked,
+            release: release.Task);
+        var (createTask, chat) = StartChatWithScriptedToolset(provider, CreateEchoClient());
+        await using var _ = chat;
+
+        // CreateAsync completes without waiting for the gated background tool initialization.
+        await createTask;
+        await invoked.Task;
+        Assert.False(chat.Initialization.IsCompleted);
+
+        // Once the background work is released, the Initialization task completes and the tools land.
+        release.TrySetResult();
+        await chat.Initialization;
+        Assert.True(chat.Initialization.IsCompletedSuccessfully);
+        Assert.Contains(chat.Tools, root => root.Kind == "scripted_kind");
+    }
+
+    [Fact]
+    public async Task InitializeMcpToolsAsync_PerServer_CreatesRunningItemAndUpdatesStatusAsItProgresses()
+    {
+        // #1430: each background load operation gets its own running item whose status advances from
+        // "loading" while in progress to the "opened tools" summary once it finishes.
+        var invoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new ScriptedToolsetContextProvider(
+            tools: [new WebSearchTool()],
+            invoked: invoked,
+            release: release.Task);
+        var (createTask, chat) = StartChatWithScriptedToolset(provider, CreateEchoClient());
+        await using var _ = chat;
+
+        await createTask;
+
+        // While the operation is in progress the per-operation running item shows a live "loading"
+        // status.
+        await invoked.Task;
+        await WaitForConditionAsync(
+            chat.RunningItems,
+            () => chat.RunningItems.Any(item => FirstDiagnosticText(item) == "Loading toolset scripted_kind"),
+            "a per-operation 'loading' running item to appear while initialization is in progress");
+
+        // Completing the operation updates that same running item to the opened-tools summary and
+        // then drains it.
+        release.TrySetResult();
+        await chat.Initialization;
+        await WaitForConditionAsync(
+            chat.RunningItems,
+            () => chat.RunningItems.Count == 0,
+            "the per-operation running item to drain once initialization completes");
+        Assert.Contains(
+            chat.History.Select(DiagnosticText),
+            text => text.Contains("Opened toolset", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task InitializeMcpToolsAsync_SingleServerFails_ProducesFailedRunningItemButChatStaysUsable()
+    {
+        // #1430: a single toolset/server failing must surface a failed running item without faulting
+        // Initialization or making the chat unusable.
+        var failure = new InvalidOperationException("toolset boom");
+        var provider = new ScriptedToolsetContextProvider(failure: failure);
+        var (createTask, chat) = StartChatWithScriptedToolset(provider, CreateEchoClient());
+        await using var _ = chat;
+
+        await createTask;
+
+        // The background initialization completes successfully (failures are caught per-operation).
+        await chat.Initialization;
+        Assert.True(chat.Initialization.IsCompletedSuccessfully);
+        Assert.Contains(
+            chat.History.Select(DiagnosticText),
+            text => text.Contains("Failed to load toolset 'scripted_kind'", StringComparison.Ordinal)
+                && text.Contains("toolset boom", StringComparison.Ordinal));
+
+        // The chat is still usable: a queued turn is processed and answered.
+        chat.EnqueueUserMessage("still-there");
+        await WaitForConditionAsync(
+            chat.History,
+            () => chat.History.Any(item => item.Role == ChatRole.Assistant),
+            "the chat to answer a queued turn after a single server failed");
+    }
+
+    [Fact]
+    public async Task InitializeMcpRuntimeToolAsync_InteractiveOAuth_ProducesGatheringCredentialsRunningItem()
+    {
+        // #1430: while an OAuth MCP server resolves its credentials during background connection, a
+        // "gathering credentials" running item is surfaced so the otherwise-ready session shows the
+        // in-flight authentication. The credential catalog signals and then throws so the assertion
+        // is deterministic and no network connection is attempted.
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var catalog = new Mock<IMcpOAuthCredentialRequestCatalog>();
+        catalog.Setup(value => value.CreateRequest(
+                It.IsAny<McpTool>(), It.IsAny<AccessRequestor>(),
+                It.IsAny<CredentialUseDescriptor>(), It.IsAny<AccessPresentationScope>()))
+            .Callback(() => reached.TrySetResult())
+            .Throws(new InvalidOperationException("credential configuration failed (test)."));
+
+        var seenRunningTexts = new List<string>();
+        var gatheringCredentialsObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Capture(AgentChat chat)
+            => ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged +=
+                (_, e) =>
+                {
+                    if (e.NewItems is null)
+                    {
+                        return;
+                    }
+
+                    foreach (AgentChatRunningItem item in e.NewItems)
+                    {
+                        lock (seenRunningTexts)
+                        {
+                            var text = FirstDiagnosticText(item);
+                            seenRunningTexts.Add(text);
+                            if (text.Contains("Gathering credentials for oauth-server", StringComparison.Ordinal))
+                            {
+                                gatheringCredentialsObserved.TrySetResult();
+                            }
+                        }
+                    }
+                };
+
+        var agentDefinition = (PromptAgent)AgentDefinitionLoader.LoadAgentFromJson(DefaultAgentDefinitionJson);
+        agentDefinition.Tools =
+        [
+            new McpTool
+            {
+                ServerName = "oauth-server",
+                Connection = new OAuthConnection
+                {
+                    Endpoint = "https://example.test/mcp",
+                    ClientId = "public-test-client",
+                },
+            },
+        ];
+        var request = new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = agentDefinition,
+            ConfiguredStore = new InMemoryAgentPersistenceStore(),
+            ClientOverride = CreateEchoClient(),
+            DisplayNameOverride = "test-chat",
+            AgentServices = new AgentServices
+            {
+                AccessBroker = Mock.Of<IAccessBroker>(),
+                McpOAuthCredentials = catalog.Object,
+            },
+        };
+
+        await using var chat = await AgentChat.CreateAsync(request, Capture);
+
+        // The background init reached credential resolution, and Initialization completes (the OAuth
+        // failure is caught per-server).
+        await chat.Initialization;
+        Assert.True(reached.Task.IsCompletedSuccessfully);
+
+        // Initialization does not await the foreground collection notification.
+        await gatheringCredentialsObserved.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        List<string> Snapshot()
+        {
+            lock (seenRunningTexts)
+            {
+                return [.. seenRunningTexts];
+            }
+        }
+
+        Assert.Contains(Snapshot(),
+            text => text.Contains("Gathering credentials for oauth-server", StringComparison.Ordinal));
     }
 
     private static string GetText(IReadOnlyList<AIContent> contents)
@@ -2169,6 +2545,44 @@ public sealed class AgentChatTests
             public object? GetService(Type serviceType, object? serviceKey = null) => null;
             public void Dispose() { }
         }
+    }
+
+    private sealed class ModelTestChatClient(string modelId) : IChatClient, Llm.SlashCommands.IModelSlashCommandClient
+    {
+        private readonly DeterministicTestChatClient inner = new();
+
+        public event EventHandler? ModelChanged;
+
+        public string ModelId { get; private set; } = modelId;
+
+        public Task SetModelIdAsync(string newModelId, CancellationToken cancellationToken)
+        {
+            this.ModelId = newModelId;
+            this.ModelChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<GitHub.Copilot.ModelInfo>> ListModelsAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<GitHub.Copilot.ModelInfo>>([]);
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => this.inner.GetResponseAsync(messages, options, cancellationToken);
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => this.inner.GetStreamingResponseAsync(messages, options, cancellationToken);
+
+        public object? GetService(Type serviceType, object? serviceKey = null)
+            => serviceType == typeof(Llm.SlashCommands.IModelSlashCommandClient)
+                ? this
+                : this.inner.GetService(serviceType, serviceKey);
+
+        public void Dispose() => this.inner.Dispose();
     }
 
     [Fact]
@@ -2528,31 +2942,95 @@ public sealed class AgentChatTests
     }
 
     [Fact]
-    public void RaiseTransientNotification_WithText_DoesNotModifyHistory()
+    public async Task RunSlashCommand_TransientResult_IsNotPersistedToStore()
     {
-        var chat = CreateChat();
-        var received = new List<string>();
-        chat.TransientNotification += (_, text) => received.Add(text);
+        // Issue #1396: transient slash-command results are shown as non-persisted diagnostic
+        // notes. They must land in the visible in-memory History but must NOT be written to
+        // the configured store.
+        var agentDefinition = AgentDefinitionLoader.LoadAgentFromJson(DefaultAgentDefinitionJson);
+        var store = new InMemoryAgentPersistenceStore();
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = agentDefinition,
+            ConfiguredStore = store,
+            ClientOverride = new DeterministicTestChatClient(),
+            DisplayNameOverride = "test-chat",
+        });
 
-        chat.RaiseTransientNotification("hello");
+        chat.EnqueueTransientDiagnostic("Active model: gpt-5");
 
-        Assert.Empty(chat.History);
-        Assert.Single(received);
-        Assert.Equal("hello", received[0]);
+        await WaitForConditionAsync(
+            chat.History,
+            () => chat.History.Any(h => h.Role == AgentChatHistoryItem.DiagnosticChatRole),
+            "transient diagnostic note to appear in history");
+
+        var note = chat.History.Single(h => h.Role == AgentChatHistoryItem.DiagnosticChatRole);
+        Assert.Contains("Active model: gpt-5", note.Contents.OfType<TextContent>().Single().Text);
+
+        // The note must not have been written to the store.
+        var persisted = await store.ReadMessagesAsync(
+            new ReadMessagesRequest { AgentSessionId = chat.AgentSessionId },
+            CancellationToken.None);
+        Assert.DoesNotContain(persisted, m =>
+            m.Contents.OfType<TextContent>().Any(c => c.Text.Contains("Active model: gpt-5")));
     }
 
     [Fact]
-    public void RaiseTransientNotification_WithWhitespace_IsNoop()
+    public async Task AgentChat_AfterReload_DoesNotContainTransientDiagnosticNotes()
     {
-        var chat = CreateChat();
-        var received = new List<string>();
-        chat.TransientNotification += (_, text) => received.Add(text);
+        // Issue #1396: a transient diagnostic note must not reappear after a reload, which
+        // rebuilds History from ConfiguredStore.ReadMessagesAsync via LoadInitialHistory.
+        var agentDefinition = AgentDefinitionLoader.LoadAgentFromJson(DefaultAgentDefinitionJson);
+        var store = new InMemoryAgentPersistenceStore();
 
-        chat.RaiseTransientNotification(string.Empty);
-        chat.RaiseTransientNotification("   ");
+        var client = new DeterministicTestChatClient();
+        var stream = client.EnqueueStreamingResponse();
+        stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "world")
+        {
+            FinishReason = ChatFinishReason.Stop,
+        });
+        stream.Complete();
 
-        Assert.Empty(received);
-        Assert.Empty(chat.History);
+        string sessionId;
+        await using (var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = agentDefinition,
+            ConfiguredStore = store,
+            ClientOverride = client,
+            DisplayNameOverride = "test-chat",
+        }))
+        {
+            sessionId = chat.AgentSessionId;
+
+            // A real turn so the session is persisted with user + assistant messages.
+            chat.EnqueueUserMessage("hello");
+            await WaitForConditionAsync(
+                chat.History,
+                () => chat.History.Count == 2 && chat.History[^1].Role == ChatRole.Assistant,
+                "assistant response to complete");
+
+            // Transient diagnostic note — must NOT be persisted.
+            chat.EnqueueTransientDiagnostic("Model set to: gpt-5");
+            await WaitForConditionAsync(
+                chat.History,
+                () => chat.History.Any(h => h.Role == AgentChatHistoryItem.DiagnosticChatRole),
+                "transient diagnostic note to appear in history");
+        }
+
+        // Reload the same session from the same store.
+        await using var reloaded = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentSessionId = sessionId,
+            AgentDefinition = null,
+            ConfiguredStore = store,
+        });
+
+        await reloaded.HistoryPopulated;
+
+        // The persisted user + assistant messages survive; the transient diagnostic note does not.
+        Assert.DoesNotContain(reloaded.History, h => h.Role == AgentChatHistoryItem.DiagnosticChatRole);
+        Assert.Contains(reloaded.History, h => h.Role == ChatRole.User);
+        Assert.Contains(reloaded.History, h => h.Role == ChatRole.Assistant);
     }
 
     [Fact]

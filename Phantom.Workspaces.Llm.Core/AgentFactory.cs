@@ -10,7 +10,9 @@ using OpenAI;
 using Phantom.Workspaces.Llm.Copilot;
 using Phantom.Workspaces.Llm.Echo;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Llm.Secrets;
+using Phantom.Workspaces.Transport.Logging;
 using System.Collections;
 using System.Collections.Generic;
 using System.ClientModel;
@@ -139,7 +141,12 @@ public static class AgentFactory
             return supplied with { AgentSessionId = sessionId };
         }
 
-        return new CurrentSessionContext { AgentSessionId = sessionId };
+        return new CurrentSessionContext
+        {
+            AgentSessionId = sessionId,
+            OwningProfileEntityId = "unbound",
+            OwnershipGeneration = 0,
+        };
     }
 
     /// <summary>
@@ -208,7 +215,7 @@ public static class AgentFactory
     /// <param name="agent">The agent definition to create a client from.</param>
     /// <returns>A tuple of (ChatClient, display name).</returns>
     /// <exception cref="InvalidOperationException">If the agent is invalid or provider is unsupported.</exception>
-    public static ChatClientResult CreateChatClient(AgentDefinition agent)
+    public static ChatClientResult CreateChatClient(AgentDefinition? agent)
         => CreateChatClient(agent, services: null, queueManager: null);
 
     /// <summary>
@@ -223,66 +230,27 @@ public static class AgentFactory
     /// </param>
     /// <returns>The resolved chat client and its display name.</returns>
     public static ChatClientResult CreateChatClient(
-        AgentDefinition agent,
+        AgentDefinition? agent,
         AgentServices? services,
         AgentInputQueueManager? queueManager = null,
-        IApiKeyResolver? apiKeyResolver = null,
         ISubAgentChatRegistry? subAgentChatRegistry = null,
         SubAgentDispatcherDependencies? dispatcherDependencies = null)
     {
-        var resolver = apiKeyResolver ?? EnvironmentApiKeyResolver.Instance;
-
-        // #1186: A restored hosted Copilot sub-agent stub can carry a persisted
-        // AgentDefinition with no Model (either the definition is missing entirely,
-        // or the persisted PromptAgent's Model round-tripped as null because the
-        // child was hosted by the Copilot CLI and never had its own model). Falling
-        // through to the null-model throw hangs startup (see #1186). Route those
-        // stubs through the same fast-path that CopilotSubAgentRouter uses so
-        // constructing a chat client for a restored sub-agent stub never faults.
-        if (agent is null || (agent as PromptAgent)?.Model is null)
+        if (((agent as PromptAgent)?.Model?.Connection is ApiKeyConnection connection
+            && !string.IsNullOrWhiteSpace(connection.ApiKey)
+            || agent is not null && new SecretUsageScanner().Scan(agent).Count > 0)
+            && !IsRemoteModel((agent as PromptAgent)?.Model, services))
         {
-            return new ChatClientResult(new CopilotSubAgentChatClient(), "GitHub Copilot Sub-Agent");
+            throw new InvalidOperationException("Credentialed client construction requires CreateChatClientAsync.");
         }
-
-        var model = (agent as PromptAgent)?.Model;
-        if (model is null)
-        {
-            throw new InvalidOperationException("Agent definition does not specify a model.");
-        }
-
-        var provider = model.Provider?.ToLowerInvariant() ?? "unknown";
-
-        // The sub-agent receiver provider must resolve before the model-ID validation: it mirrors
-        // a CLI-hosted sub-agent whose model is chosen by the CLI, so its definition legitimately
-        // carries no model ID (see CopilotSubAgentRouter.SubAgentDefinition). Requiring an
-        // ID here made every real sub-agent creation throw, killing the session event dispatch
-        // loop and silently dropping all further live output (issue #912).
-        if (provider == "github-copilot-subagent")
-        {
-            return new ChatClientResult(new CopilotSubAgentChatClient(), "GitHub Copilot Sub-Agent");
-        }
-
-        if (string.IsNullOrEmpty(model.Id))
-        {
-            throw new InvalidOperationException("Agent definition does not specify a model ID.");
-        }
-
-        if (string.Equals(model.Id, "test", StringComparison.OrdinalIgnoreCase))
-        {
-            return new ChatClientResult(new TestProviderChatClient(), "Test Chat Client");
-        }
-
-        return provider switch
-        {
-            "echo" => new ChatClientResult(new EchoChatClient(), "Echo Chat Client"),
-            "github-models" => WrapWithMiddleware(CreateGitHubModelsClient(model, resolver), queueManager),
-            "github-copilot" => CreateGitHubCopilotResult(agent, model, services, queueManager, resolver, subAgentChatRegistry),
-            "openai" or "azure-openai" => CreateGitHubCopilotByokResult(agent, provider, model, services, queueManager, resolver, subAgentChatRegistry),
-            "ollama" => WrapWithMiddleware(CreateOllamaClient(model, services), queueManager),
-            "sub-agent-dispatcher" => CreateSubAgentDispatcherResult(services, dispatcherDependencies),
-            _ => throw new InvalidOperationException(
-                $"Unknown or unsupported provider: {provider}. Supported: echo, test, github-models, github-copilot, github-copilot-subagent, sub-agent-dispatcher, ollama, openai, azure-openai"),
-        };
+        return CreateChatClientAsync(
+                agent,
+                services,
+                queueManager,
+                subAgentChatRegistry,
+                dispatcherDependencies)
+            .GetAwaiter()
+            .GetResult();
     }
 
     /// <summary>
@@ -295,21 +263,17 @@ public static class AgentFactory
     /// providers are wrapped with <see cref="ToolResultSteeringMiddleware"/> and the GitHub Copilot
     /// client receives it directly for its <c>QueueStateChanged</c> steering path.
     /// </param>
-    /// <param name="apiKeyResolver">Optional API key resolver for test injection.</param>
     /// <param name="subAgentChatRegistry">Optional sub-agent chat registry.</param>
     /// <param name="cancellationToken">A token to cancel the client creation operation.</param>
     /// <returns>The resolved chat client and its display name.</returns>
     public static async Task<ChatClientResult> CreateChatClientAsync(
-        AgentDefinition agent,
+        AgentDefinition? agent,
         AgentServices? services,
         AgentInputQueueManager? queueManager = null,
-        IApiKeyResolver? apiKeyResolver = null,
         ISubAgentChatRegistry? subAgentChatRegistry = null,
         SubAgentDispatcherDependencies? dispatcherDependencies = null,
         CancellationToken cancellationToken = default)
     {
-        var resolver = apiKeyResolver ?? EnvironmentApiKeyResolver.Instance;
-
         // #1186: See CreateChatClient for rationale — restored hosted sub-agent
         // stubs with empty AgentDefinitions must reach the sub-agent fast-path
         // rather than throwing the null-model guard on startup.
@@ -341,23 +305,158 @@ public static class AgentFactory
             return new ChatClientResult(new TestProviderChatClient(), "Test Chat Client");
         }
 
-        model = await CreateClientModelWithResolvedSecretPlaceholdersAsync(
-            agent,
-            model,
-            services,
-            cancellationToken).ConfigureAwait(false);
-
-        return provider switch
+        if (IsRemoteModel(model, services))
         {
-            "echo" => new ChatClientResult(new EchoChatClient(), "Echo Chat Client"),
-            "github-models" => WrapWithMiddleware(await CreateGitHubModelsClientAsync(model, services, resolver, cancellationToken).ConfigureAwait(false), queueManager),
-            "github-copilot" => await CreateGitHubCopilotResultAsync(agent, model, services, queueManager, resolver, subAgentChatRegistry, cancellationToken).ConfigureAwait(false),
-            "openai" or "azure-openai" => await CreateGitHubCopilotByokResultAsync(agent, provider, model, services, queueManager, resolver, subAgentChatRegistry, cancellationToken).ConfigureAwait(false),
-            "ollama" => WrapWithMiddleware(CreateOllamaClient(model, services), queueManager),
-            "sub-agent-dispatcher" => CreateSubAgentDispatcherResult(services, dispatcherDependencies),
-            _ => throw new InvalidOperationException(
-                $"Unknown or unsupported provider: {provider}. Supported: echo, test, github-models, github-copilot, github-copilot-subagent, sub-agent-dispatcher, ollama, openai, azure-openai"),
-        };
+            return CreateRemoteModelClient(PrepareRemoteModelDefinition(agent), services, queueManager, subAgentChatRegistry);
+        }
+
+        if (provider is "github-models" or "github-copilot" or "openai" or "azure-openai"
+            && model.Connection is ApiKeyConnection { ApiKey: { } configuredKey }
+            && !string.IsNullOrWhiteSpace(configuredKey)
+            && (!configuredKey.StartsWith("${", StringComparison.Ordinal) || !configuredKey.EndsWith('}')))
+        {
+            throw new InvalidOperationException("Inline model credentials are not supported. Use a secret or environment reference.");
+        }
+
+        ISecretPlaceholderResolver? ownedResolver = null;
+        if (provider is "github-models" or "github-copilot" or "openai" or "azure-openai"
+            && services?.SecretPlaceholderResolver is null
+            && new SecretUsageScanner().Scan(agent).Count > 0)
+        {
+            var clone = PhantomAgentSchema.AgentDefinitionFromJson(agent.ToJson())
+                ?? throw new InvalidOperationException("The agent definition could not be cloned.");
+            var prepared = await MaterializeSecretsIfNeededAsync(
+                clone, services, null, null, cancellationToken).ConfigureAwait(false);
+            agent = prepared.Definition!;
+            services = prepared.Services;
+            model = ((PromptAgent)agent).Model!;
+            ownedResolver = services?.SecretPlaceholderResolver as ISecretPlaceholderResolver;
+        }
+
+        try
+        {
+            return provider switch
+            {
+                "echo" => new ChatClientResult(new EchoChatClient(), "Echo Chat Client"),
+                "github-models" => WrapWithMiddleware(await CreateGitHubModelsClientAsync(agent, model, services, ownedResolver, cancellationToken).ConfigureAwait(false), queueManager),
+                "github-copilot" => await CreateGitHubCopilotResultAsync(agent, model, services, queueManager, ownedResolver, subAgentChatRegistry, cancellationToken).ConfigureAwait(false),
+                "openai" or "azure-openai" => await CreateGitHubCopilotByokResultAsync(agent, provider, model, services, queueManager, ownedResolver, subAgentChatRegistry, cancellationToken).ConfigureAwait(false),
+                "ollama" => WrapWithMiddleware(CreateOllamaClient(model, services), queueManager),
+                "sub-agent-dispatcher" => CreateSubAgentDispatcherResult(services, dispatcherDependencies),
+                _ => throw new InvalidOperationException(
+                    $"Unknown or unsupported provider: {provider}. Supported: echo, test, github-models, github-copilot, github-copilot-subagent, sub-agent-dispatcher, ollama, openai, azure-openai"),
+            };
+        }
+        catch
+        {
+            if (ownedResolver is not null)
+            {
+                await ownedResolver.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
+        }
+    }
+
+    private static bool IsRemoteModel(
+        Model? model,
+        AgentServices? services)
+    {
+        if (model is null || model.Provider?.ToLowerInvariant() is not ("github-copilot" or "openai" or "azure-openai")
+            || string.Equals(model.Id, "test", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var name = model.Options?.AdditionalProperties?.TryGetValue("executor", out var executor) == true
+            ? executor as string
+            : null;
+        if (services?.ExecutorBindings is not Core.Manifest.ExecutorBindings bindings)
+        {
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                throw new InvalidOperationException("The configured model executor binding is unavailable.");
+            }
+            return false;
+        }
+
+        var descriptor = bindings.ResolveComponent(name);
+        if (CopilotSdkChatClient.IsLocalDescriptor(descriptor))
+        {
+            return false;
+        }
+        if (services.ExecutorTransportFactoryRegistry is not Phantom.Workspaces.Transport.ITransportFactoryRegistry)
+        {
+            throw new InvalidOperationException("Remote model execution requires its configured transport registry.");
+        }
+
+        var providerReference = model.Options?.AdditionalProperties?.TryGetValue("remoteProvider", out var configuredProvider) == true
+            ? configuredProvider as string
+            : null;
+        var requiresProvider = model.Provider?.ToLowerInvariant() is "openai" or "azure-openai"
+            || model.Connection is ApiKeyConnection { Endpoint: { Length: > 0 } };
+        if ((requiresProvider || !string.IsNullOrWhiteSpace(providerReference))
+            && !Core.Transport.Chat.CopilotSessionTransportFrames.IsValidProviderReference(providerReference))
+        {
+            throw new InvalidOperationException("Remote model execution requires a valid worker-local provider reference.");
+        }
+        return true;
+    }
+
+    private static AgentDefinition PrepareRemoteModelDefinition(AgentDefinition definition)
+    {
+        var clone = PhantomAgentSchema.AgentDefinitionFromJson(definition.ToJson())
+            ?? throw new InvalidOperationException("The remote agent definition could not be cloned.");
+        var model = ((PromptAgent)clone).Model!;
+        model.Connection = new ApiKeyConnection();
+        if (model.Options?.AdditionalProperties is { } options)
+        {
+            foreach (var key in options.Keys.ToArray())
+            {
+                if (key is not ("executor" or "remoteProvider" or "thinking")
+                    || options[key] is string value && value.Contains("${SECRET:", StringComparison.Ordinal))
+                {
+                    options.Remove(key);
+                }
+            }
+        }
+        return clone;
+    }
+
+    private static ChatClientResult CreateRemoteModelClient(
+        AgentDefinition definition,
+        AgentServices? services,
+        AgentInputQueueManager? queueManager,
+        ISubAgentChatRegistry? subAgentChatRegistry)
+    {
+        var model = ((PromptAgent)definition).Model!;
+        var displayName = $"Remote GitHub Copilot ({model.Id})";
+        var client = new CopilotSdkChatClient(
+            model.Id!,
+            displayName,
+            gitHubToken: null,
+            loggerFactory: services?.LoggerFactory,
+            queueManager: queueManager,
+            modelOptions: model.Options,
+            subAgentChatRegistry: subAgentChatRegistry,
+            slashCommandRegistry: services?.SlashCommandRegistry as SlashCommands.ISlashCommandRegistry,
+            builtinToolPolicy: ExtractBuiltinToolPolicy(definition, services),
+            executionTrustContext: services?.AgentExecutionTrustContext as Trust.AgentExecutionTrustContext
+                ?? services?.ExecutionTrustContext as Trust.AgentExecutionTrustContext,
+            accessBroker: services?.AccessBroker,
+            credentialLineage: CreateCredentialLineage(definition, services),
+            accessPresentationScope: services?.AccessPresentationScope ?? AccessPresentationScope.Runtime,
+            credentialRequestor: services?.AccessRequestor,
+            credentialUse: services?.AccessUse,
+            accessPresentationScopeProvider: services?.AccessPresentationScopeProvider);
+        if (services?.CopilotClientFactory is ICopilotClientFactory factory)
+        {
+            client.SetCopilotClientFactoryForTest(factory);
+        }
+        client.ConfigureExecutorRouting(
+            services?.ExecutorBindings as Core.Manifest.ExecutorBindings,
+            services?.ExecutorTransportFactoryRegistry as Phantom.Workspaces.Transport.ITransportFactoryRegistry,
+            requiresRemoteProvider: true);
+        return new ChatClientResult(client, displayName);
     }
 
     // Constructs the SubAgentDispatcherChatClient for the "sub-agent-dispatcher" provider from the
@@ -424,44 +523,17 @@ public static class AgentFactory
             inner.displayName);
     }
 
-    private static ChatClientResult CreateGitHubCopilotResult(
-        AgentDefinition agent,
-        Model model,
-        AgentServices? services,
-        AgentInputQueueManager? queueManager,
-        IApiKeyResolver resolver,
-        ISubAgentChatRegistry? subAgentChatRegistry = null)
-    {
-        var builtinToolPolicy = ExtractBuiltinToolPolicy(agent, services);
-        var (client, displayName) = CreateGitHubCopilotClient(model, services, queueManager, resolver, subAgentChatRegistry, builtinToolPolicy);
-        return new ChatClientResult(client, displayName);
-    }
-
     private static async Task<ChatClientResult> CreateGitHubCopilotResultAsync(
         AgentDefinition agent,
         Model model,
         AgentServices? services,
         AgentInputQueueManager? queueManager,
-        IApiKeyResolver resolver,
+        IAsyncDisposable? ownedResolver,
         ISubAgentChatRegistry? subAgentChatRegistry,
         CancellationToken cancellationToken)
     {
         var builtinToolPolicy = ExtractBuiltinToolPolicy(agent, services);
-        var (client, displayName) = await CreateGitHubCopilotClientAsync(model, services, queueManager, resolver, subAgentChatRegistry, builtinToolPolicy, cancellationToken).ConfigureAwait(false);
-        return new ChatClientResult(client, displayName);
-    }
-
-    private static ChatClientResult CreateGitHubCopilotByokResult(
-        AgentDefinition agent,
-        string provider,
-        Model model,
-        AgentServices? services,
-        AgentInputQueueManager? queueManager,
-        IApiKeyResolver resolver,
-        ISubAgentChatRegistry? subAgentChatRegistry = null)
-    {
-        var builtinToolPolicy = ExtractBuiltinToolPolicy(agent, services);
-        var (client, displayName) = CreateGitHubCopilotByokClient(provider, model, services, queueManager, resolver, subAgentChatRegistry, builtinToolPolicy);
+        var (client, displayName) = await CreateGitHubCopilotClientAsync(agent, model, services, queueManager, ownedResolver, subAgentChatRegistry, builtinToolPolicy, cancellationToken).ConfigureAwait(false);
         return new ChatClientResult(client, displayName);
     }
 
@@ -471,12 +543,12 @@ public static class AgentFactory
         Model model,
         AgentServices? services,
         AgentInputQueueManager? queueManager,
-        IApiKeyResolver resolver,
+        IAsyncDisposable? ownedResolver,
         ISubAgentChatRegistry? subAgentChatRegistry,
         CancellationToken cancellationToken)
     {
         var builtinToolPolicy = ExtractBuiltinToolPolicy(agent, services);
-        var (client, displayName) = await CreateGitHubCopilotByokClientAsync(provider, model, services, queueManager, resolver, subAgentChatRegistry, builtinToolPolicy, cancellationToken).ConfigureAwait(false);
+        var (client, displayName) = await CreateGitHubCopilotByokClientAsync(agent, provider, model, services, queueManager, ownedResolver, subAgentChatRegistry, builtinToolPolicy, cancellationToken).ConfigureAwait(false);
         return new ChatClientResult(client, displayName);
     }
 
@@ -509,9 +581,11 @@ public static class AgentFactory
             var template = manifest.Template
                 ?? throw new InvalidOperationException("Agent manifest does not specify a template agent definition.");
 
-            definition = AgentDefinition.FromJson(template.ToJson())
+            definition = PhantomAgentSchema.AgentDefinitionFromJson(template.ToJson())
                 ?? throw new InvalidOperationException("Failed to clone the agent manifest template.");
         }
+
+        StampOriginManifestLineage(definition, manifest);
 
         var toolResources = manifest.Resources?.OfType<ToolResource>().ToArray() ?? [];
         if (toolResources.Length == 0)
@@ -534,14 +608,44 @@ public static class AgentFactory
         {
             var tool = await toolResourceFactory
                 .ResolveToolResourceAsync(toolResource, cancellationToken)
-                .ConfigureAwait(false)
-                ?? throw new InvalidOperationException(
-                    $"Tool resource '{toolResource.Id}:{toolResource.Name}' could not be resolved.");
+                .ConfigureAwait(false);
 
-            promptAgent.Tools.Add(tool);
+            // A null resolution means a runtime data gap (e.g. a renamed/deleted mcp-server entity),
+            // not a configuration error. Rather than aborting the whole session, keep the unresolved
+            // resource in the tools list as an in-band placeholder so the session still loads, every
+            // other tool still attaches, and AgentChat can surface a diagnostic naming the missing
+            // resource (issue #1417). Genuine configuration errors above (missing factory, non-prompt
+            // template) remain fatal.
+            promptAgent.Tools.Add(tool ?? new UnresolvedToolResourceTool
+            {
+                ResourceId = toolResource.Id,
+                ResourceName = toolResource.Name,
+            });
         }
 
         return definition;
+    }
+
+    /// <summary>
+    /// Stamps the manifest's stable identity and content hash into
+    /// <see cref="AgentDefinition.Metadata"/> so a later manifest-less session launch (reopen, or a
+    /// sibling session derived from the same manifest) recomputes the same manifest-scope consent
+    /// hashes. Mirrors the <c>Metadata["trust-profile"]</c> pattern; no secrets are touched here.
+    /// </summary>
+    private static void StampOriginManifestLineage(AgentDefinition definition, AgentManifest manifest)
+    {
+        var manifestId = AgentManifestSecretUseMemoryFactory.ReadStableManifestIdentity(manifest);
+        var contentHash = AgentManifestSecretUseMemoryFactory.ComputeManifestContentHash(manifest);
+
+        definition.Metadata ??= new Dictionary<string, object>();
+        if (SafeApprovalLabel.FromName(manifest.DisplayName ?? manifest.Name) is { } name)
+            definition.Metadata[AgentManifestSecretUseMemoryFactory.OriginManifestNameMetadataKey] = name.Value;
+        if (!string.IsNullOrEmpty(manifestId))
+        {
+            definition.Metadata[AgentManifestSecretUseMemoryFactory.OriginManifestIdMetadataKey] = manifestId;
+        }
+
+        definition.Metadata[AgentManifestSecretUseMemoryFactory.OriginManifestContentHashMetadataKey] = contentHash;
     }
 
     /// <summary>
@@ -567,50 +671,85 @@ public static class AgentFactory
                 }, ct).ConfigureAwait(false)
             : createAgentChatRequest.AgentDefinition;
 
-        if (agentManifest is not null
-            && requestedAgentDefinition is not null
-            && services?.SecretProvider is ISecretProvider secretProvider)
+        var originalSecretResolver = services?.SecretPlaceholderResolver;
+        (requestedAgentDefinition, services) = await MaterializeSecretsIfNeededAsync(
+            requestedAgentDefinition,
+            services,
+            agentManifest,
+            createAgentChatRequest.AgentSessionId,
+            ct).ConfigureAwait(false);
+
+        var ownedSecretResolver = !ReferenceEquals(originalSecretResolver, services?.SecretPlaceholderResolver)
+            ? services?.SecretPlaceholderResolver as ISecretPlaceholderResolver : null;
+        try
         {
-            var materialized = await new AgentDefinitionSecretMaterializer()
-                .MaterializeAsync(agentManifest, requestedAgentDefinition, secretProvider, ct)
-                .ConfigureAwait(false);
-            requestedAgentDefinition = materialized.Definition;
-            services = services with { SecretPlaceholderResolver = materialized.Resolver };
+        var executionTrustContext = services?.RemoteAgentSessionRuntimeIntent is not null
+            ? services.AgentExecutionTrustContext
+                as Phantom.Workspaces.Llm.Trust.AgentExecutionTrustContext
+            : await ResolveExecutionTrustContextAsync(
+                requestedAgentDefinition,
+                createAgentChatRequest.TrustProfileProvider
+                    ?? services?.TrustProfileResolver as Phantom.Workspaces.Llm.Trust.ITrustProfileProvider,
+                services,
+                ct);
+        if (executionTrustContext is not null)
+        {
+            services = (services ?? new AgentServices()) with
+            {
+                AgentExecutionTrustContext = executionTrustContext,
+                ExecutionTrustContext = executionTrustContext,
+            };
         }
 
-        await EnforceTrustProfileAsync(
-            requestedAgentDefinition,
-            createAgentChatRequest.TrustProfileProvider);
-
-        IAgentPersistenceStore configuredStore = services?.AgentPersistenceStoreOverride
-            ?? new InMemoryAgentPersistenceStore();
-
-        // Try to extract chat-history tool from agent definition (skipped if override is provided)
-        if (services?.AgentPersistenceStoreOverride is null
-            && requestedAgentDefinition is PromptAgent promptAgent
+        ChatHistoryProviderDefinition? definition = null;
+        if (requestedAgentDefinition is PromptAgent promptAgent
             && promptAgent.Tools != null)
         {
             var chatHistoryTool = promptAgent.Tools.OfType<CustomTool>()
                 .FirstOrDefault(t => t.Kind == "chat-history" || t.Name == "chat-history");
-            
-            if (chatHistoryTool?.Options != null && 
-                chatHistoryTool.Options.TryGetValue("connection", out var connectionObj) && 
+
+            if (chatHistoryTool?.Options != null &&
+                chatHistoryTool.Options.TryGetValue("connection", out var connectionObj) &&
                 connectionObj is IDictionary<string, object> connectionDict)
             {
                 try
                 {
                     // Convert the connection options to JSON then deserialize as ChatHistoryProviderDefinition
                     var connectionJson = System.Text.Json.JsonSerializer.Serialize(connectionDict);
-                    var definition = ChatHistoryProviderDefinition.FromJson(connectionJson);
-                    var storeFactory = createAgentChatRequest.PersistenceStoreFactory
-                        ?? AgentPersistenceStoreFactory.CreateAsync;
-                    configuredStore = await storeFactory(definition, ct).ConfigureAwait(false);
+                    definition = ChatHistoryProviderDefinition.FromJson(connectionJson);
                 }
                 catch (Exception ex)
                 {
-                    // Log warning but don't fail - fall back to in-memory
-                    System.Diagnostics.Debug.WriteLine($"Failed to create chat history provider from agent definition: {ex.Message}");
+                    // Log warning but don't fail - fall through to null -> in-memory via the default delegate
+                    System.Diagnostics.Debug.WriteLine($"Failed to parse chat-history connection options: {ex.Message}");
+                    definition = null;
                 }
+            }
+        }
+
+        IAgentPersistenceStore configuredStore;
+        var hasFreshPersistenceFallback = false;
+        if (services?.AgentPersistenceStoreOverride is { } explicitOverride)
+        {
+            // Higher-precedence seam: the explicit store override short-circuits the factory
+            // entirely (kept for backwards compatibility with existing test/DI wiring).
+            configuredStore = explicitOverride;
+        }
+        else
+        {
+            var storeFactory = createAgentChatRequest.PersistenceStoreFactory
+                ?? DefaultPersistenceStoreFactory;
+            try
+            {
+                configuredStore = await storeFactory(definition, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Any failure during store creation (including cancellation) is swallowed to keep
+                // the session alive; fall back to an in-memory store (#698).
+                System.Diagnostics.Debug.WriteLine($"Failed to create persistence store: {ex.Message}");
+                configuredStore = new InMemoryAgentPersistenceStore();
+                hasFreshPersistenceFallback = true;
             }
         }
 
@@ -637,11 +776,14 @@ public static class AgentFactory
                 AgentDefinition = requestedAgentDefinition,
                 AgentSessionId = createAgentChatRequest.AgentSessionId,
                 AgentServices = effectiveServices,
+                ExecutionTrustContext = executionTrustContext,
                 ConfiguredStore = configuredStore,
+                HasFreshPersistenceFallback = hasFreshPersistenceFallback,
                 ClientOverride = services?.ChatClientOverride,
-                CancellationToken = CancellationToken.None,
+                CancellationToken = ct,
                 ForegroundScheduler = createAgentChatRequest.ForegroundScheduler,
                 TimeProvider = createAgentChatRequest.TimeProvider ?? TimeProvider.System,
+                OwnedResources = ownedSecretResolver is null ? null : [ownedSecretResolver],
             });
 
         // Complete the late-bound reference so AgentSessionToolset tools can access the parent chat.
@@ -649,7 +791,104 @@ public static class AgentFactory
             agentChatRef.Chat = chat;
 
         return chat;
+        }
+        catch
+        {
+            if (ownedSecretResolver is not null)
+            {
+                await ownedSecretResolver.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
+        }
     }
+
+    // #1405: Shared, idempotent secret-materialization gate. The #1401 fix originally lived inline in
+    // CreateAgentChatAsync only; the GUI foreground open-session path (OpenAgentSessionShortcutHandler
+    // -> RunningAgentChatTable.AcquireAsync -> AgentChatFactory.GetOrCreateAsync) bypasses
+    // CreateAgentChatAsync, so ${SECRET:...} placeholders reached the MCP transport raw with no
+    // consent dialog. Routing every creation path through this single helper guarantees
+    // materialization/consent runs exactly once per creation regardless of entry point.
+    //
+    // Idempotent: AgentDefinitionSecretMaterializer.MaterializeAsync early-returns an empty resolver
+    // when the scanner finds zero ${SECRET:...} usages (an already-materialized definition carries
+    // only opaque handles), and the resolver guard below short-circuits when a resolver is already
+    // attached to services — so an already-materialized definition is never re-scanned or re-prompted.
+    internal static async Task<(AgentDefinition? Definition, AgentServices? Services)>
+        MaterializeSecretsIfNeededAsync(
+            AgentDefinition? definition,
+            AgentServices? services,
+            AgentManifest? manifest,
+            string? agentSessionId,
+            CancellationToken ct)
+    {
+        if (definition is null)
+        {
+            return (definition, services);
+        }
+        if (IsRemoteModel((definition as PromptAgent)?.Model, services))
+        {
+            definition = PrepareRemoteModelDefinition(definition);
+        }
+        if (services?.SecretPlaceholderResolver is not null)
+        {
+            return (definition, services);
+        }
+        if (services?.AccessBroker is not IAccessBroker accessBroker)
+        {
+            var partition = new SecretUsageScanner().PartitionByOwner(definition);
+            if (partition.RequiredCore.Count > 0)
+            {
+                throw new SecretMaterializationRefusedException("Credential access requires a configured access broker.");
+            }
+            return (definition, (services ?? new AgentServices()) with
+            {
+                DeferredSecretReferences = partition.DeferredMcpServer
+                    .Select(usage => $"${{SECRET:{usage.SecretName}}}")
+                    .Distinct(StringComparer.Ordinal).ToArray(),
+            });
+        }
+
+        var origin = AgentManifestSecretUseMemoryFactory.CreateLineage(manifest, definition, agentSessionId);
+        var lineage = services.AccessUse?.Lineage ?? services.AccessLineage ?? new CredentialUseLineage
+        {
+            Session = origin.SessionIdentity is { } session ? CredentialIdentityFactory.CreateLineageIdentifier("session", session) : null,
+            Manifest = origin.ManifestIdentity is { } identity ? CredentialIdentityFactory.CreateLineageIdentifier("manifest", identity) : null,
+            ManifestContent = origin.ManifestContentHash is { } content ? CredentialIdentityFactory.CreateLineageIdentifier("manifest-content", content) : null,
+        };
+        lineage = lineage with
+        {
+            ApprovalOrigin = lineage.ApprovalOrigin ?? CreateApprovalOrigin(manifest, definition, services, origin.ManifestIdentity),
+        };
+        var materialized = await new AgentDefinitionSecretMaterializer()
+            .MaterializeAsync(
+                definition,
+                accessBroker,
+                lineage,
+                ct,
+                services.AccessPresentationScope,
+                services.AccessRequestor,
+                services.AccessUse,
+                () => services.AccessPresentationScope)
+            .ConfigureAwait(false);
+        return (materialized.Definition, services with
+        {
+            AccessLineage = lineage,
+            AccessUse = services.AccessUse is { } suppliedUse ? suppliedUse with { Lineage = lineage } : null,
+            SecretPlaceholderResolver = materialized.Resolver,
+            DeferredSecretReferences = materialized.DeferredSecretReferences,
+        });
+    }
+
+    // Default persistence-store factory used when CreateAgentChatRequest.PersistenceStoreFactory is
+    // not supplied. A null definition (agent has no chat-history tool) maps to an in-memory store;
+    // a non-null definition is delegated to AgentPersistenceStoreFactory.CreateAsync, whose null
+    // invariant (ArgumentNullException) is intentionally preserved for direct callers.
+    private static ValueTask<IAgentPersistenceStore> DefaultPersistenceStoreFactory(
+        ChatHistoryProviderDefinition? definition,
+        CancellationToken cancellationToken)
+        => definition is null
+            ? new ValueTask<IAgentPersistenceStore>(AgentPersistenceStoreFactory.CreateInMemory())
+            : AgentPersistenceStoreFactory.CreateAsync(definition, cancellationToken);
 
     private static ReasoningEffort ResolveReasoningEffort(AgentDefinition agent)
     {
@@ -703,9 +942,10 @@ public static class AgentFactory
         try
         {
             IChatClient client;
-            if (services?.LogHttpRequests == true)
+            if (services?.LoggerFactory is { } factory
+                && TransportMetadataLoggingOptions.FromEnvironment().Enabled)
             {
-                var logger = services.LoggerFactory!.CreateLogger<HttpRequestLoggingHandler>();
+                var logger = factory.CreateLogger<HttpRequestLoggingHandler>();
                 var handler = new HttpRequestLoggingHandler(logger)
                 {
                     InnerHandler = new HttpClientHandler(),
@@ -725,49 +965,19 @@ public static class AgentFactory
             var displayName = $"Ollama ({modelId} at {endpoint})";
             return (client, displayName);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             throw new InvalidOperationException(
-                $"Failed to create Ollama client for model '{modelId}' at '{endpoint}': {ex.Message}", ex);
-        }
-    }
-
-    private static (IChatClient client, string displayName) CreateGitHubModelsClient(Model model, IApiKeyResolver resolver)
-    {
-        var connection = model.Connection as ApiKeyConnection
-            ?? throw new InvalidOperationException("GitHub provider requires an ApiKeyConnection.");
-
-        var endpoint = string.IsNullOrWhiteSpace(connection.Endpoint)
-            ? GitHubModelsInferenceEndpoint
-            : connection.Endpoint;
-
-        var apiKey = resolver.ResolveApiKey(connection.ApiKey, "github-models");
-        var modelId = model.Id
-            ?? throw new InvalidOperationException("GitHub provider requires a model id.");
-
-        try
-        {
-            var openAiClient = new OpenAIClient(
-                new ApiKeyCredential(apiKey),
-                new OpenAIClientOptions
-                {
-                    Endpoint = new Uri(endpoint, UriKind.Absolute),
-                });
-
-            IChatClient client = openAiClient.GetChatClient(modelId).AsIChatClient();
-            var displayName = $"GitHub Models ({modelId} at {endpoint})";
-            return (client, displayName);
-        }
-        catch (Exception ex)
-        {
-            throw new InvalidOperationException(
-                $"Failed to create GitHub Models client for model '{modelId}' at '{endpoint}': {ex.Message}",
-                ex);
+                "Failed to create the Ollama client.");
         }
     }
 
     private static async Task<(IChatClient client, string displayName)> CreateGitHubModelsClientAsync(
-        Model model, AgentServices? services, IApiKeyResolver resolver, CancellationToken cancellationToken)
+        AgentDefinition agent,
+        Model model,
+        AgentServices? services,
+        IAsyncDisposable? ownedResolver,
+        CancellationToken cancellationToken)
     {
         var connection = model.Connection as ApiKeyConnection
             ?? throw new InvalidOperationException("GitHub provider requires an ApiKeyConnection.");
@@ -779,158 +989,49 @@ public static class AgentFactory
         var modelId = model.Id
             ?? throw new InvalidOperationException("GitHub provider requires a model id.");
 
-        return await WithRequiredApiKeyForSdkAsync(
-            services,
-            resolver,
-            connection.ApiKey,
-            "github-models",
-            cancellationToken,
-            apiKey =>
+        var binding = await AcquireModelCredentialAsync(agent, model, services, connection.ApiKey, cancellationToken).ConfigureAwait(false);
+        if (binding.Lease is null)
+        {
+            throw new AgentCredentialAccessException();
+        }
+        try
+        {
+            var credentials = new AgentCredentialLeaseSet(
+                binding.Lease,
+                model.Options,
+                services?.SecretPlaceholderResolver as ISecretPlaceholderResolver);
+            return await credentials.UseAsync((apiKey, _, _) =>
             {
-                try
-                {
-                    var openAiClient = new OpenAIClient(
-                        new ApiKeyCredential(apiKey),
-                        new OpenAIClientOptions
-                        {
-                            Endpoint = new Uri(endpoint, UriKind.Absolute),
-                        });
-
-                    IChatClient client = openAiClient.GetChatClient(modelId).AsIChatClient();
-                    var displayName = $"GitHub Models ({modelId} at {endpoint})";
-                    return (client, displayName);
-                }
-                catch (Exception ex)
-                {
-                    throw new InvalidOperationException(
-                        $"Failed to create GitHub Models client for model '{modelId}' at '{endpoint}': {ex.Message}",
-                        ex);
-                }
-            }).ConfigureAwait(false);
-    }
-
-    // Creates the built-in GitHub Copilot client. The factory resolves only model.Connection here
-    // (an optional GitHub token); model.Options is forwarded verbatim to the client, which
-    // interprets provider-specific keys itself (issue #896). model.Id is a value forwarded to the
-    // chat client; it is never inspected to route provider selection.
-    private static (IChatClient client, string displayName) CreateGitHubCopilotClient(
-        Model model,
-        AgentServices? services,
-        AgentInputQueueManager? queueManager = null,
-        IApiKeyResolver? resolver = null,
-        ISubAgentChatRegistry? subAgentChatRegistry = null,
-        CopilotBuiltinToolPolicy? builtinToolPolicy = null)
-    {
-        resolver ??= EnvironmentApiKeyResolver.Instance;
-
-        var modelId = model.Id
-            ?? throw new InvalidOperationException("GitHub Copilot provider requires a model id.");
-
-        if (model.Connection is ApiKeyConnection connWithEndpoint && !string.IsNullOrWhiteSpace(connWithEndpoint.Endpoint))
-        {
-            // github-copilot + explicit endpoint == Copilot SDK BYOK against an OpenAI-compatible
-            // endpoint (e.g. local Ollama). The wire provider defaults to "openai" (matching the
-            // schema's providerType default) so there is no ambiguous endpoint-presence heuristic
-            // (cf. issue #896). Delegating here keeps the schema and runtime in agreement (#1106).
-            return CreateGitHubCopilotByokClient("openai", model, services, queueManager, resolver, subAgentChatRegistry, builtinToolPolicy);
+                var openAiClient = new OpenAIClient(
+                    new ApiKeyCredential(apiKey!),
+                    new OpenAIClientOptions
+                    {
+                        Endpoint = new Uri(endpoint, UriKind.Absolute),
+                    });
+                IChatClient client = new CredentialBoundModelChatClient(
+                    openAiClient.GetChatClient(modelId).AsIChatClient(),
+                    credentials,
+                    binding.Owner,
+                    ownedResolver);
+                return Task.FromResult((client, $"GitHub Models ({modelId} at {endpoint})"));
+            }, cancellationToken).ConfigureAwait(false);
         }
-
-        // Authenticate as a Copilot user, optionally with an explicit GitHub token. When no token
-        // is provided the SDK falls back to the logged-in Copilot user.
-        var gitHubToken = model.Connection switch
+        catch
         {
-            ApiKeyConnection apiKeyConn when !string.IsNullOrWhiteSpace(apiKeyConn.ApiKey)
-                => resolver.ResolveApiKey(apiKeyConn.ApiKey, "github-copilot"),
-            _ => null,
-        };
-        var displayName = $"GitHub Copilot ({modelId})";
-
-        var client = new CopilotSdkChatClient(
-            modelId,
-            displayName,
-            gitHubToken,
-            services?.LoggerFactory,
-            queueManager: queueManager,
-            modelOptions: model.Options,
-            subAgentChatRegistry: subAgentChatRegistry,
-            accountUpsertService: services?.AccountUpsertService,
-            slashCommandRegistry: services?.SlashCommandRegistry as SlashCommands.ISlashCommandRegistry,
-            builtinToolPolicy: builtinToolPolicy);
-
-        if (services?.CopilotClientFactory is ICopilotClientFactory factory)
-        {
-            client.SetCopilotClientFactoryForTest(factory);
+            if (binding.Owner is not null)
+            {
+                await binding.Owner.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
         }
-
-        return (client, displayName);
-    }
-
-    // Creates a BYOK Copilot client for the openai / azure-openai providers. The factory resolves
-    // model.Connection into the endpoint + credential pair; the wire knobs (wireApi, wireModel,
-    // headers) stay in model.Options, which is forwarded verbatim and interpreted by the Copilot
-    // SDK via CopilotSdkChatClient.CreateProviderConfig (issue #896).
-    private static (IChatClient client, string displayName) CreateGitHubCopilotByokClient(
-        string provider,
-        Model model,
-        AgentServices? services,
-        AgentInputQueueManager? queueManager = null,
-        IApiKeyResolver? resolver = null,
-        ISubAgentChatRegistry? subAgentChatRegistry = null,
-        CopilotBuiltinToolPolicy? builtinToolPolicy = null)
-    {
-        resolver ??= EnvironmentApiKeyResolver.Instance;
-
-        var modelId = model.Id
-            ?? throw new InvalidOperationException($"The {provider} provider requires a model id.");
-
-        var conn = model.Connection as ApiKeyConnection
-            ?? throw new InvalidOperationException($"The {provider} provider requires an ApiKeyConnection.");
-
-        var endpoint = conn.Endpoint;
-        if (string.IsNullOrWhiteSpace(endpoint))
-        {
-            throw new InvalidOperationException($"The {provider} provider requires a connection endpoint.");
-        }
-
-        var resolvedApiKey = string.IsNullOrWhiteSpace(conn.ApiKey)
-            ? null
-            : resolver.ResolveApiKey(conn.ApiKey, provider);
-
-        var byokOptions = new CopilotByokOptions
-        {
-            Provider = provider,
-            BaseUrl = endpoint,
-            ApiKey = resolvedApiKey,
-        };
-
-        // gitHubToken stays null — no GitHub auth is required in BYOK mode.
-        var displayName = $"GitHub Copilot BYOK ({modelId} @ {endpoint})";
-
-        var client = new CopilotSdkChatClient(
-            modelId,
-            displayName,
-            gitHubToken: null,
-            services?.LoggerFactory,
-            byokOptions: byokOptions,
-            queueManager: queueManager,
-            modelOptions: model.Options,
-            subAgentChatRegistry: subAgentChatRegistry,
-            slashCommandRegistry: services?.SlashCommandRegistry as SlashCommands.ISlashCommandRegistry,
-            builtinToolPolicy: builtinToolPolicy);
-
-        if (services?.CopilotClientFactory is ICopilotClientFactory factory)
-        {
-            client.SetCopilotClientFactoryForTest(factory);
-        }
-
-        return (client, displayName);
     }
 
     private static async Task<(IChatClient client, string displayName)> CreateGitHubCopilotClientAsync(
+        AgentDefinition agent,
         Model model,
         AgentServices? services,
         AgentInputQueueManager? queueManager,
-        IApiKeyResolver resolver,
+        IAsyncDisposable? ownedResolver,
         ISubAgentChatRegistry? subAgentChatRegistry,
         CopilotBuiltinToolPolicy? builtinToolPolicy,
         CancellationToken cancellationToken)
@@ -944,52 +1045,80 @@ public static class AgentFactory
             // endpoint (e.g. local Ollama). Route through the BYOK client with the "openai" wire
             // provider (schema default); see #1106.
             return await CreateGitHubCopilotByokClientAsync(
-                "openai", model, services, queueManager, resolver, subAgentChatRegistry, builtinToolPolicy, cancellationToken).ConfigureAwait(false);
+                agent, "openai", model, services, queueManager, ownedResolver, subAgentChatRegistry, builtinToolPolicy, cancellationToken).ConfigureAwait(false);
         }
 
-        if (model.Connection is ApiKeyConnection apiKeyConn && !string.IsNullOrWhiteSpace(apiKeyConn.ApiKey))
-        {
-            return await WithOptionalApiKeyForSdkAsync(
-                services,
-                resolver,
-                apiKeyConn.ApiKey,
-                "github-copilot",
-                cancellationToken,
-                CreateClient).ConfigureAwait(false);
-        }
-
-        return CreateClient(null);
-
-        (IChatClient client, string displayName) CreateClient(string? gitHubToken)
+        var binding = await AcquireModelCredentialAsync(
+            agent,
+            model,
+            services,
+            (model.Connection as ApiKeyConnection)?.ApiKey,
+            cancellationToken).ConfigureAwait(false);
+        try
         {
             var displayName = $"GitHub Copilot ({modelId})";
             var client = new CopilotSdkChatClient(
                 modelId,
                 displayName,
-                gitHubToken,
+                binding.Lease,
                 services?.LoggerFactory,
                 queueManager: queueManager,
                 modelOptions: model.Options,
                 subAgentChatRegistry: subAgentChatRegistry,
                 accountUpsertService: services?.AccountUpsertService,
                 slashCommandRegistry: services?.SlashCommandRegistry as SlashCommands.ISlashCommandRegistry,
-                builtinToolPolicy: builtinToolPolicy);
+                builtinToolPolicy: builtinToolPolicy,
+                executionTrustContext: services?.AgentExecutionTrustContext
+                    as Phantom.Workspaces.Llm.Trust.AgentExecutionTrustContext
+                    ?? services?.ExecutionTrustContext
+                        as Phantom.Workspaces.Llm.Trust.AgentExecutionTrustContext,
+                accessBroker: services?.AccessBroker,
+                credentialLineage: CreateCredentialLineage(agent, services),
+                secretPlaceholderResolver: services?.SecretPlaceholderResolver as ISecretPlaceholderResolver,
+                credentialOwner: binding.Owner,
+                ownedSecretResolver: ownedResolver,
+                accessPresentationScope: services?.AccessPresentationScope ?? AccessPresentationScope.Runtime,
+                credentialRequestor: services?.AccessRequestor,
+                credentialUse: services?.AccessUse,
+                accessPresentationScopeProvider: services?.AccessPresentationScopeProvider);
 
             if (services?.CopilotClientFactory is ICopilotClientFactory factory)
             {
                 client.SetCopilotClientFactoryForTest(factory);
             }
 
+            ConfigureModelExecutorRouting(client, services);
+
             return (client, displayName);
+        }
+        catch
+        {
+            if (binding.Owner is not null)
+            {
+                await binding.Owner.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
         }
     }
 
+    // Issue #1443 (per-component-executor-binding): thread the shared executor-bindings map and
+    // transport registry into the constructed Copilot SDK client so a model.options.executor binding
+    // can be honoured by transporting only the innermost SDK session. When either is absent, or the
+    // model's resolved descriptor is local, the client keeps its in-process CLI session.
+    private static void ConfigureModelExecutorRouting(CopilotSdkChatClient client, AgentServices? services)
+    {
+        client.ConfigureExecutorRouting(
+            services?.ExecutorBindings as Core.Manifest.ExecutorBindings,
+            services?.ExecutorTransportFactoryRegistry as Phantom.Workspaces.Transport.ITransportFactoryRegistry);
+    }
+
     private static async Task<(IChatClient client, string displayName)> CreateGitHubCopilotByokClientAsync(
+        AgentDefinition agent,
         string provider,
         Model model,
         AgentServices? services,
         AgentInputQueueManager? queueManager,
-        IApiKeyResolver resolver,
+        IAsyncDisposable? ownedResolver,
         ISubAgentChatRegistry? subAgentChatRegistry,
         CopilotBuiltinToolPolicy? builtinToolPolicy,
         CancellationToken cancellationToken)
@@ -1006,23 +1135,15 @@ public static class AgentFactory
             throw new InvalidOperationException($"The {provider} provider requires a connection endpoint.");
         }
 
-        return string.IsNullOrWhiteSpace(conn.ApiKey)
-            ? CreateClient(null)
-            : await WithOptionalApiKeyForSdkAsync(
-                services,
-                resolver,
-                conn.ApiKey,
-                provider,
-                cancellationToken,
-                CreateClient).ConfigureAwait(false);
-
-        (IChatClient client, string displayName) CreateClient(string? resolvedApiKey)
+        var binding = await AcquireModelCredentialAsync(
+            agent, model, services, conn.ApiKey, cancellationToken).ConfigureAwait(false);
+        try
         {
             var byokOptions = new CopilotByokOptions
             {
                 Provider = provider,
                 BaseUrl = endpoint,
-                ApiKey = resolvedApiKey,
+                ApiKeyLease = binding.Lease,
             };
 
             var displayName = $"GitHub Copilot BYOK ({modelId} @ {endpoint})";
@@ -1036,14 +1157,37 @@ public static class AgentFactory
                 modelOptions: model.Options,
                 subAgentChatRegistry: subAgentChatRegistry,
                 slashCommandRegistry: services?.SlashCommandRegistry as SlashCommands.ISlashCommandRegistry,
-                builtinToolPolicy: builtinToolPolicy);
+                builtinToolPolicy: builtinToolPolicy,
+                executionTrustContext: services?.AgentExecutionTrustContext
+                    as Phantom.Workspaces.Llm.Trust.AgentExecutionTrustContext
+                    ?? services?.ExecutionTrustContext
+                        as Phantom.Workspaces.Llm.Trust.AgentExecutionTrustContext,
+                accessBroker: services?.AccessBroker,
+                credentialLineage: CreateCredentialLineage(agent, services),
+                secretPlaceholderResolver: services?.SecretPlaceholderResolver as ISecretPlaceholderResolver,
+                credentialOwner: binding.Owner,
+                ownedSecretResolver: ownedResolver,
+                accessPresentationScope: services?.AccessPresentationScope ?? AccessPresentationScope.Runtime,
+                credentialRequestor: services?.AccessRequestor,
+                credentialUse: services?.AccessUse,
+                accessPresentationScopeProvider: services?.AccessPresentationScopeProvider);
 
             if (services?.CopilotClientFactory is ICopilotClientFactory factory)
             {
                 client.SetCopilotClientFactoryForTest(factory);
             }
 
+            ConfigureModelExecutorRouting(client, services);
+
             return (client, displayName);
+        }
+        catch
+        {
+            if (binding.Owner is not null)
+            {
+                await binding.Owner.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
         }
     }
 
@@ -1291,228 +1435,222 @@ public static class AgentFactory
         }
     }
 
-    private static async Task EnforceTrustProfileAsync(
+    internal static async Task<Phantom.Workspaces.Llm.Trust.AgentExecutionTrustContext?> ResolveExecutionTrustContextAsync(
         AgentDefinition? agentDefinition,
-        Phantom.Workspaces.Llm.Trust.ITrustProfileProvider? trustProfileProvider)
+        Phantom.Workspaces.Llm.Trust.ITrustProfileProvider? trustProfileProvider,
+        AgentServices? services,
+        CancellationToken cancellationToken)
     {
         if (agentDefinition is null || trustProfileProvider is null)
         {
-            return;
+            return null;
         }
 
-        var trustProfile = await Phantom.Workspaces.Llm.Trust.AgentTrustProfileResolver
-            .ResolveAsync(agentDefinition, trustProfileProvider);
+        var profileReference = Phantom.Workspaces.Llm.Trust.AgentTrustProfileResolver
+            .GetProfileReference(agentDefinition);
+        Phantom.Workspaces.Llm.Trust.TrustProfile? trustProfile;
+        string? revision = null;
+        if (!string.IsNullOrWhiteSpace(profileReference)
+            && trustProfileProvider is Phantom.Workspaces.Llm.Trust.IVersionedTrustProfileProvider versionedProvider)
+        {
+            var resolved = await versionedProvider
+                .ResolveVersionedAsync(profileReference, cancellationToken)
+                .ConfigureAwait(false);
+            trustProfile = resolved.Profile;
+            revision = resolved.Revision;
+        }
+        else
+        {
+            trustProfile = await Phantom.Workspaces.Llm.Trust.AgentTrustProfileResolver
+                .ResolveAsync(agentDefinition, trustProfileProvider, cancellationToken);
+        }
 
         if (trustProfile is not null && !trustProfile.AllowsLocalExecution())
         {
             throw new InvalidOperationException(
                 "The agent's trust profile does not permit local execution on this client instance.");
         }
-    }
 
-    private static Task<T> WithRequiredApiKeyForSdkAsync<T>(
-        AgentServices? services,
-        IApiKeyResolver resolver,
-        string? apiKeyValue,
-        string? serverName,
-        CancellationToken cancellationToken,
-        Func<string, T> body)
-        => WithOptionalApiKeyForSdkAsync(
-            services,
-            resolver,
-            apiKeyValue,
-            serverName,
-            cancellationToken,
-            apiKey => body(apiKey ?? throw new InvalidOperationException($"API key for '{serverName ?? "unknown"}' is required.")));
-
-    private static async Task<T> WithOptionalApiKeyForSdkAsync<T>(
-        AgentServices? services,
-        IApiKeyResolver resolver,
-        string? apiKeyValue,
-        string? serverName,
-        CancellationToken cancellationToken,
-        Func<string?, T> body)
-    {
-        if (apiKeyValue is not null
-            && services?.SecretPlaceholderResolver is ISecretPlaceholderResolver secretResolver
-            && secretResolver.TryResolve(apiKeyValue, out var retriever))
+        if (trustProfile is null)
         {
-            using var secure = await retriever.Secret(cancellationToken).ConfigureAwait(false);
-            return SecureStringMarshal.Use(secure, body);
+            return null;
         }
 
-        var resolved = await resolver.ResolveApiKeyAsync(apiKeyValue, serverName, cancellationToken).ConfigureAwait(false);
-        return body(resolved);
+        var compiler = services?.TrustProfilePolicyCompiler
+            as Phantom.Workspaces.Llm.Trust.ITrustProfileProcessPolicyCompiler
+            ?? new Phantom.Workspaces.Llm.Trust.MxcTrustProfilePolicyCompiler();
+        var remoteReference = string.IsNullOrWhiteSpace(profileReference)
+            ? null
+            : new Phantom.Workspaces.Llm.Trust.AgentExecutionTrustProfileReference(
+                "trust-profile",
+                profileReference,
+                revision);
+        return new Phantom.Workspaces.Llm.Trust.AgentExecutionTrustContext(
+            trustProfile,
+            compiler,
+            remoteReference);
     }
 
-    private static async Task<Model> CreateClientModelWithResolvedSecretPlaceholdersAsync(
+    private static CredentialUseLineage CreateCredentialLineage(
+        AgentDefinition agent,
+        AgentServices? services)
+    {
+        if ((services?.AccessUse?.Lineage ?? services?.AccessLineage) is { } supplied)
+        {
+            var manifestOrigin = AgentManifestSecretUseMemoryFactory.CreateLineage(null, agent, null);
+            return supplied with
+            {
+                ApprovalOrigin = supplied.ApprovalOrigin ?? CreateApprovalOrigin(null, agent, services, manifestOrigin.ManifestIdentity),
+            };
+        }
+        var origin = AgentManifestSecretUseMemoryFactory.CreateLineage(
+            null,
+            agent,
+            (services?.CurrentSessionContext as CurrentSessionContext)?.AgentSessionId);
+        return new CredentialUseLineage
+        {
+            Session = origin.SessionIdentity is { } session ? CredentialIdentityFactory.CreateLineageIdentifier("session", session) : null,
+            Manifest = origin.ManifestIdentity is { } manifest ? CredentialIdentityFactory.CreateLineageIdentifier("manifest", manifest) : null,
+            ManifestContent = origin.ManifestContentHash is { } content ? CredentialIdentityFactory.CreateLineageIdentifier("manifest-content", content) : null,
+            ApprovalOrigin = CreateApprovalOrigin(null, agent, services, origin.ManifestIdentity),
+        };
+    }
+
+    private static SafeApprovalOrigin? CreateApprovalOrigin(
+        AgentManifest? manifest, AgentDefinition definition, AgentServices? services, string? manifestIdentity)
+    {
+        string? name = manifest?.DisplayName ?? manifest?.Name;
+        if (name is null && definition.Metadata?.TryGetValue(
+                AgentManifestSecretUseMemoryFactory.OriginManifestNameMetadataKey, out var stored) == true)
+            name = stored is string text ? text
+                : stored is JsonElement { ValueKind: JsonValueKind.String } element ? element.GetString() : null;
+        var result = new SafeApprovalOrigin
+        {
+            Manifest = SafeWorkspaceEntityReference.FromEntity(SafeWorkspaceEntityKind.Manifest, manifestIdentity, name),
+            ManifestName = SafeApprovalLabel.FromName(name),
+            Session = (services?.CurrentSessionContext as CurrentSessionContext)?.ApprovalSession,
+        };
+        return result.ManifestName is null && result.Manifest is null && result.Session is null ? null : result;
+    }
+
+    private static async Task<ModelCredentialBinding> AcquireModelCredentialAsync(
         AgentDefinition agent,
         Model model,
         AgentServices? services,
+        string? reference,
         CancellationToken cancellationToken)
     {
-        if (services?.SecretPlaceholderResolver is not ISecretPlaceholderResolver secretResolver
-            || model.Options?.AdditionalProperties is not { } additionalProperties)
+        if (string.IsNullOrWhiteSpace(reference))
         {
-            return model;
+            return new ModelCredentialBinding();
+        }
+        if (services?.SecretPlaceholderResolver is ISecretPlaceholderResolver resolver
+            && resolver.TryResolve(reference, out var lease))
+        {
+            return new ModelCredentialBinding { Lease = lease };
+        }
+        if (!reference.StartsWith("${", StringComparison.Ordinal) || !reference.EndsWith('}')
+            || reference.StartsWith("${SECRET:", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Inline or unresolved model credentials are not supported. Use a secret or environment reference.");
         }
 
-        var clonedAgent = AgentDefinition.FromJson(agent.ToJson())
-            ?? throw new InvalidOperationException("Failed to clone the agent definition for secret option resolution.");
-        var clonedModel = (clonedAgent as PromptAgent)?.Model
-            ?? throw new InvalidOperationException("Cloned agent definition does not specify a model.");
-        additionalProperties = clonedModel.Options?.AdditionalProperties;
-        if (additionalProperties is null)
+        var name = reference[2..^1];
+        if (string.IsNullOrWhiteSpace(name) || name.Contains('{') || name.Contains('}'))
         {
-            return clonedModel;
+            throw new AgentCredentialAccessException();
         }
-
-        foreach (var key in additionalProperties.Keys.ToArray())
+        var broker = services?.AccessBroker ?? throw new AgentCredentialAccessException();
+        var lineage = CreateCredentialLineage(agent, services);
+        var requestor = services?.AccessRequestor ?? new AccessRequestor
         {
-            additionalProperties[key] = (await ResolveModelOptionValueAsync(
-                additionalProperties[key],
-                secretResolver,
-                cancellationToken).ConfigureAwait(false))!;
+            Identifier = CredentialIdentityFactory.CreateRequestorIdentifier(AccessRequestorKind.Agent, agent.Name ?? "agent"),
+            Kind = AccessRequestorKind.Agent,
+            SafeDisplayName = "Agent model",
+        };
+        var purpose = $"model:{model.Provider}:{model.Id}:{(model.Connection as ApiKeyConnection)?.Endpoint}";
+        if (services?.AccessUse is { } originUse)
+        {
+            purpose = $"{originUse.Fingerprint.Digest}:{purpose}";
         }
-
-        return clonedModel;
-    }
-
-    private static async Task<object?> ResolveModelOptionValueAsync(
-        object? value,
-        ISecretPlaceholderResolver secretResolver,
-        CancellationToken cancellationToken)
-    {
-        if (value is string text)
+        if (name == "GITHUB_TOKEN")
         {
-            return await ResolveModelOptionStringAsync(text, secretResolver, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (value is IDictionary<string, object> dictionary)
-        {
-            foreach (var key in dictionary.Keys.ToArray())
+            var request = GitHubCredentialAccessRequest.Create(
+                GitHubCredentialPurpose.Model,
+                requestor,
+                lineage,
+                purpose,
+                services!.AccessPresentationScope);
+            if (services.AccessUse is { } parent)
             {
-                dictionary[key] = (await ResolveModelOptionValueAsync(
-                    dictionary[key],
-                    secretResolver,
-                    cancellationToken).ConfigureAwait(false))!;
+                request = request with { Use = request.Use with { MemoryScopes = parent.MemoryScopes } };
             }
+            var result = RequireCredential(await broker.AcquireAsync(request, cancellationToken).ConfigureAwait(false), cancellationToken);
+            return new ModelCredentialBinding { Lease = result.Lease, Owner = result };
         }
 
-        return value;
-    }
-
-    private static async Task<string> ResolveModelOptionStringAsync(
-        string value,
-        ISecretPlaceholderResolver secretResolver,
-        CancellationToken cancellationToken)
-    {
-        var matches = System.Text.RegularExpressions.Regex.Matches(value, @"\$\{SECRET:[^}]+\}");
-        if (matches.Count == 0)
+        var useLineage = lineage with { Key = CredentialIdentityFactory.CreateLineageIdentifier("secret-key", name) };
+        var source = new CredentialSourceChoiceDescriptor
         {
-            return value;
-        }
-
-        var builder = new System.Text.StringBuilder(value.Length);
-        var position = 0;
-        foreach (System.Text.RegularExpressions.Match match in matches)
+            Identifier = CredentialIdentityFactory.CreateSourceIdentifier(CredentialProviderKind.StoredSecret, $"{CredentialSourceKind.Environment}:{name}"),
+            Kind = CredentialSourceKind.Environment,
+            Provider = CredentialProviderKind.StoredSecret,
+            Usability = CredentialSourceUsability.Missing,
+            SafeDisplayName = "Environment",
+        };
+        var stored = RequireCredential(await broker.AcquireAsync(new StoredSecretAccessRequest
         {
-            builder.Append(value, position, match.Index - position);
-            if (secretResolver.TryResolve(match.Value, out var retriever))
+            Reference = new SecretReference { Name = name },
+            Credential = new CredentialReference
             {
-                using var secure = await retriever.Secret(cancellationToken).ConfigureAwait(false);
-                builder.Append(SecureStringMarshal.Use(secure, static plain => plain));
-            }
-            else
-            {
-                builder.Append(match.Value);
-            }
-
-            position = match.Index + match.Length;
-        }
-
-        builder.Append(value, position, value.Length - position);
-        return builder.ToString();
-    }
-
-    internal static async Task<string> ResolveApiKeyAsync(
-        string? apiKeyValue,
-        string? serverName,
-        CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(apiKeyValue))
-        {
-            throw new InvalidOperationException($"MCP tool '{serverName ?? "unknown"}' API key is required.");
-        }
-
-        var trimmed = apiKeyValue.Trim();
-        if (trimmed.StartsWith("${", StringComparison.Ordinal) && trimmed.EndsWith("}", StringComparison.Ordinal))
-        {
-            var envVarName = trimmed[2..^1];
-            if (string.IsNullOrWhiteSpace(envVarName))
-            {
-                throw new InvalidOperationException("MCP API key environment variable name cannot be empty.");
-            }
-
-            var envValue = Environment.GetEnvironmentVariable(envVarName);
-            if (string.IsNullOrWhiteSpace(envValue))
-            {
-                if (string.Equals(envVarName, "GITHUB_TOKEN", StringComparison.OrdinalIgnoreCase))
+                LogicalIdentifier = CredentialIdentityFactory.CreateLogicalIdentifier(new CredentialIdentityConfiguration
                 {
-                    var githubCliToken = await GitHubAuthTokenResolver.ResolveFromCliAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(githubCliToken))
-                    {
-                        return githubCliToken;
-                    }
-                }
-
-                throw new InvalidOperationException(
-                    $"Environment variable '{envVarName}' for MCP tool '{serverName ?? "unknown"}' was not found or is empty.");
-            }
-
-            return envValue;
-        }
-
-        return trimmed;
+                    Provider = CredentialProviderKind.StoredSecret,
+                    Kind = CredentialKind.Secret,
+                    CredentialPartition = name,
+                    SourceCompatibility = "environment",
+                    Authority = "",
+                    Audience = (model.Connection as ApiKeyConnection)?.Endpoint ?? model.Provider ?? "",
+                    ClientPartition = model.Provider ?? "agent-model",
+                    Scopes = [],
+                }),
+                Provider = CredentialProviderKind.StoredSecret,
+                Kind = CredentialKind.Secret,
+            },
+            Requestor = requestor,
+            Use = new CredentialUseDescriptor
+            {
+                Kind = CredentialUseKind.Agent,
+                Lineage = useLineage,
+                Fingerprint = CredentialIdentityFactory.CreateUseFingerprint(CredentialUseKind.Agent, useLineage, requestor.Identifier, purpose),
+                SafeDisplayName = "Use agent model credential",
+                MemoryScopes = services?.AccessUse?.MemoryScopes
+                    ?? [ReleaseMemoryScopeKind.AllowOnce, ReleaseMemoryScopeKind.ExactUse, ReleaseMemoryScopeKind.AllUses],
+            },
+            PresentationScope = services!.AccessPresentationScope,
+            Sources = [source],
+        }, cancellationToken).ConfigureAwait(false), cancellationToken);
+        return new ModelCredentialBinding { Lease = stored.Lease, Owner = stored };
     }
 
-    internal static string ResolveApiKey(
-        string? apiKeyValue,
-        string? serverName)
+    private static TResult RequireCredential<TResult>(
+        AccessOutcome<TResult> outcome,
+        CancellationToken cancellationToken)
+        where TResult : ICredentialAccessResult => outcome switch
+        {
+            AccessSucceeded<TResult> succeeded => succeeded.Result,
+            AccessCancelled<TResult> => throw new OperationCanceledException(cancellationToken),
+            AccessAuthorizationRequired<TResult> required => throw new AgentCredentialAccessException(
+                CredentialLeaseRequiredActionKind.Authorization, required.RequestIdentifier),
+            AccessReacquisitionRequired<TResult> required => throw new AgentCredentialAccessException(
+                CredentialLeaseRequiredActionKind.Reacquisition, required.RequestIdentifier),
+            _ => throw new AgentCredentialAccessException(),
+        };
+
+    private sealed record ModelCredentialBinding
     {
-        if (string.IsNullOrWhiteSpace(apiKeyValue))
-        {
-            throw new InvalidOperationException($"MCP tool '{serverName ?? "unknown"}' API key is required.");
-        }
-
-        var trimmed = apiKeyValue.Trim();
-        if (trimmed.StartsWith("${", StringComparison.Ordinal) && trimmed.EndsWith("}", StringComparison.Ordinal))
-        {
-            var envVarName = trimmed[2..^1];
-            if (string.IsNullOrWhiteSpace(envVarName))
-            {
-                throw new InvalidOperationException("MCP API key environment variable name cannot be empty.");
-            }
-
-            var envValue = Environment.GetEnvironmentVariable(envVarName);
-            if (string.IsNullOrWhiteSpace(envValue))
-            {
-                if (string.Equals(envVarName, "GITHUB_TOKEN", StringComparison.OrdinalIgnoreCase))
-                {
-                    var githubCliToken = GitHubAuthTokenResolver.ResolveFromCli();
-                    if (!string.IsNullOrWhiteSpace(githubCliToken))
-                    {
-                        return githubCliToken;
-                    }
-                }
-
-                throw new InvalidOperationException(
-                    $"Environment variable '{envVarName}' for MCP tool '{serverName ?? "unknown"}' was not found or is empty.");
-            }
-
-            return envValue;
-        }
-
-        return trimmed;
+        public SensitiveValueLease? Lease { get; init; }
+        public ICredentialAccessResult? Owner { get; init; }
     }
+
 }

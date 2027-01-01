@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Time.Testing;
 using Phantom.Workspaces.Llm;
 using Xunit;
 
@@ -20,29 +21,71 @@ public sealed class AgentChatDisposalTests
             AgentServices = new AgentServices { ChatClientOverride = client },
         });
 
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await chat.DisposeAsync().AsTask().WaitAsync(timeout.Token);
+        await chat.DisposeAsync();
     }
 
     [Fact]
-    public async Task AgentChat_Dispose_CancelsProcessLoop()
+    public async Task AgentChat_Dispose_WithFrozenDomainTime_CancelsWhenDisposalTimeoutExpires()
     {
-        // The process loop is in the middle of an LLM call (waiting for a response that will
-        // never arrive). Disposal must cancel the in-progress run and complete promptly.
         var client = new DeterministicTestChatClient();
+        var frozenDomainTime = new FakeTimeProvider();
+        var disposalTime = new FakeTimeProvider();
         var agent = AgentDefinitionLoader.LoadAgentFromJson(EchoAgentJson);
-        var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
+        var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
         {
             AgentDefinition = agent,
-            AgentServices = new AgentServices { ChatClientOverride = client },
+            ConfiguredStore = new InMemoryAgentPersistenceStore(),
+            ClientOverride = client,
+            TimeProvider = frozenDomainTime,
+            DisposalTimeProvider = disposalTime,
         });
 
         chat.EnqueueUserMessage("hello");
-        using var requestTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await client.WaitForRequestAsync(requestTimeout.Token);
+        await client.WaitForRequestAsync();
 
-        using var disposeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await chat.DisposeAsync().AsTask().WaitAsync(disposeTimeout.Token);
+        var disposal = chat.DisposeAsync().AsTask();
+        Assert.False(disposal.IsCompleted);
+
+        disposalTime.Advance(AgentChat.DisposeDrainTimeout);
+
+        await disposal;
+    }
+
+    [Fact]
+    public void InternalCreateAgentChatRequest_DisposalTimeProvider_DefaultsToSystemTime()
+    {
+        var request = new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = AgentDefinitionLoader.LoadAgentFromJson(EchoAgentJson),
+            ConfiguredStore = new InMemoryAgentPersistenceStore(),
+        };
+
+        Assert.Same(TimeProvider.System, request.DisposalTimeProvider);
+    }
+
+    [Fact]
+    public async Task AgentChat_HostedDispose_WithFrozenDomainTime_CancelsWhenDisposalTimeoutExpires()
+    {
+        var client = new BlockingHostedChatClient();
+        var frozenDomainTime = new FakeTimeProvider();
+        var disposalTime = new FakeTimeProvider();
+        var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = AgentDefinitionLoader.LoadAgentFromJson(EchoAgentJson),
+            ConfiguredStore = new InMemoryAgentPersistenceStore(),
+            ClientOverride = client,
+            TimeProvider = frozenDomainTime,
+            DisposalTimeProvider = disposalTime,
+        });
+        await client.StreamingStarted;
+
+        var disposal = chat.DisposeAsync().AsTask();
+        Assert.False(disposal.IsCompleted);
+
+        disposalTime.Advance(AgentChat.DisposeDrainTimeout);
+        await disposal;
+
+        Assert.True(client.CancellationObserved);
     }
 
 
@@ -75,6 +118,36 @@ public sealed class AgentChatDisposalTests
         Assert.True(trackingClient.Disposed);
     }
 
+    [Fact]
+    public async Task DisposeAsync_OwnedResourceFailure_DisposesRemainingProductionResourcesAndReportsFailure()
+    {
+        var first = new ThrowingResource();
+        var second = new TrackingResource();
+        var childResource = new TrackingResource();
+        var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = AgentDefinitionLoader.LoadAgentFromJson(EchoAgentJson),
+            ConfiguredStore = new InMemoryAgentPersistenceStore(),
+            ClientOverride = new DeterministicTestChatClient(),
+            OwnedResources = [first, second],
+        });
+        await chat.GetOrCreateAsync(
+            "child",
+            AgentDefinitionLoader.LoadAgentFromJson(EchoAgentJson),
+            "tool-call");
+        var child = Assert.IsType<AgentChat>(Assert.Single(chat.SubAgents));
+        child.RegisterOwnedResource(childResource);
+
+        var failure = await Assert.ThrowsAsync<AggregateException>(
+            () => chat.DisposeAsync().AsTask());
+
+        Assert.True(first.DisposeAttempted);
+        Assert.True(second.Disposed);
+        Assert.True(childResource.Disposed);
+        Assert.Contains(failure.InnerExceptions,
+            error => error.Message == "owned resource failed");
+    }
+
     private sealed class DisposalTrackingChatClient : IChatClient, IAsyncDisposable
     {
         public bool Disposed { get; private set; }
@@ -100,6 +173,70 @@ public sealed class AgentChatDisposalTests
         public void Dispose()
         {
         }
+
+        public ValueTask DisposeAsync()
+        {
+            this.Disposed = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class BlockingHostedChatClient : IChatClient, IHostedAgentChatClient
+    {
+        private readonly TaskCompletionSource streamingStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task StreamingStarted => this.streamingStarted.Task;
+
+        public bool CancellationObserved { get; private set; }
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            this.streamingStarted.SetResult();
+            try
+            {
+                await never.Task.WaitAsync(cancellationToken);
+            }
+            finally
+            {
+                this.CancellationObserved = cancellationToken.IsCancellationRequested;
+            }
+
+            yield break;
+        }
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null)
+            => serviceKey is null && serviceType.IsInstanceOfType(this) ? this : null;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class ThrowingResource : IAsyncDisposable
+    {
+        internal bool DisposeAttempted { get; private set; }
+
+        public ValueTask DisposeAsync()
+        {
+            this.DisposeAttempted = true;
+            return ValueTask.FromException(new InvalidOperationException("owned resource failed"));
+        }
+    }
+
+    private sealed class TrackingResource : IAsyncDisposable
+    {
+        internal bool Disposed { get; private set; }
 
         public ValueTask DisposeAsync()
         {

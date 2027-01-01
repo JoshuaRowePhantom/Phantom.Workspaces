@@ -17,22 +17,13 @@ public sealed class CopilotSessionDiscoveryToolTests : IDisposable
 
     public CopilotSessionDiscoveryToolTests()
     {
-        this.sessionStateRoot = Path.Combine(Path.GetTempPath(), "pw-copilot-sessions-" + Guid.NewGuid().ToString("N"));
+        this.sessionStateRoot = MainTestStorage.Path("pw-copilot-sessions");
         Directory.CreateDirectory(this.sessionStateRoot);
     }
 
     public void Dispose()
     {
-        try
-        {
-            if (Directory.Exists(this.sessionStateRoot))
-            {
-                Directory.Delete(this.sessionStateRoot, recursive: true);
-            }
-        }
-        catch (IOException)
-        {
-        }
+        MainTestStorage.RequestCleanup(this.sessionStateRoot);
     }
 
     private Guid AddSession()

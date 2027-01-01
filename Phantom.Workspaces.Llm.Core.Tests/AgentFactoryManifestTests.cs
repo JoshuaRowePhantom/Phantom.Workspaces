@@ -1,4 +1,6 @@
 using AgentSchema;
+using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Secrets;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
@@ -26,6 +28,21 @@ public sealed class AgentFactoryManifestTests
       "resources": [
         { "kind": "tool", "id": "fixed", "name": "workspace-entity" },
         { "kind": "tool", "id": "fixed", "name": "filesystem" }
+      ]
+    }
+    """;
+
+    private const string UnresolvableManifestJson = """
+    {
+      "name": "example",
+      "displayName": "Example Manifest",
+      "template": {
+        "kind": "prompt",
+        "name": "example",
+        "model": { "id": "echo", "provider": "echo", "apiType": "Echo" }
+      },
+      "resources": [
+        { "kind": "tool", "id": "mcp-server-entity", "name": "github" }
       ]
     }
     """;
@@ -64,7 +81,41 @@ public sealed class AgentFactoryManifestTests
     }
 
     [Fact]
-    public async Task CreateAgentDefinitionAsync_WhenResourceUnresolved_Throws()
+    public async Task CreateAgentDefinitionAsync_WhenResourceUnresolved_DoesNotThrow()
+    {
+        var manifest = AgentManifestLoader.LoadManifestFromJson(UnresolvableManifestJson);
+
+        var definition = await AgentFactory.CreateAgentDefinitionAsync(
+            new CreateAgentDefinitionRequest
+            {
+                AgentManifest = manifest,
+                ToolResourceFactory = CreateFixedFactory(),
+            });
+
+        Assert.IsType<PromptAgent>(definition);
+    }
+
+    [Fact]
+    public async Task CreateAgentDefinitionAsync_WhenResourceUnresolved_AddsUnresolvedPlaceholderTool()
+    {
+        var manifest = AgentManifestLoader.LoadManifestFromJson(UnresolvableManifestJson);
+
+        var definition = await AgentFactory.CreateAgentDefinitionAsync(
+            new CreateAgentDefinitionRequest
+            {
+                AgentManifest = manifest,
+                ToolResourceFactory = CreateFixedFactory(),
+            });
+
+        var promptAgent = Assert.IsType<PromptAgent>(definition);
+        var placeholder = Assert.IsType<UnresolvedToolResourceTool>(Assert.Single(promptAgent.Tools!));
+        Assert.Equal("unresolved-tool-resource", placeholder.Kind);
+        Assert.Equal("mcp-server-entity", placeholder.ResourceId);
+        Assert.Equal("github", placeholder.ResourceName);
+    }
+
+    [Fact]
+    public async Task CreateAgentDefinitionAsync_WhenSomeResourcesResolve_AttachesResolvedToolsAndPlaceholderForRest()
     {
         var manifest = AgentManifestLoader.LoadManifestFromJson("""
         {
@@ -76,20 +127,45 @@ public sealed class AgentFactoryManifestTests
             "model": { "id": "echo", "provider": "echo", "apiType": "Echo" }
           },
           "resources": [
+            { "kind": "tool", "id": "fixed", "name": "workspace-entity" },
             { "kind": "tool", "id": "mcp-server-entity", "name": "github" }
           ]
         }
         """);
+
+        var definition = await AgentFactory.CreateAgentDefinitionAsync(
+            new CreateAgentDefinitionRequest
+            {
+                AgentManifest = manifest,
+                ToolResourceFactory = CreateFixedFactory(),
+            });
+
+        var promptAgent = Assert.IsType<PromptAgent>(definition);
+        Assert.Equal(2, promptAgent.Tools!.Count);
+
+        // The resolved tool keeps its original leading position; the unresolved one is a placeholder.
+        Assert.Equal("workspace-entity", promptAgent.Tools[0].Kind);
+        Assert.IsNotType<UnresolvedToolResourceTool>(promptAgent.Tools[0]);
+
+        var placeholder = Assert.IsType<UnresolvedToolResourceTool>(promptAgent.Tools[1]);
+        Assert.Equal("mcp-server-entity", placeholder.ResourceId);
+        Assert.Equal("github", placeholder.ResourceName);
+    }
+
+    [Fact]
+    public async Task CreateAgentDefinitionAsync_WhenToolResourceFactoryMissing_StillThrows()
+    {
+        var manifest = AgentManifestLoader.LoadManifestFromJson(UnresolvableManifestJson);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () => AgentFactory.CreateAgentDefinitionAsync(
                 new CreateAgentDefinitionRequest
                 {
                     AgentManifest = manifest,
-                    ToolResourceFactory = CreateFixedFactory(),
+                    // No ToolResourceFactory supplied while the manifest references tool resources.
                 }));
 
-        Assert.Contains("mcp-server-entity:github", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("tool resource factory", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -118,4 +194,79 @@ public sealed class AgentFactoryManifestTests
         Assert.Equal("example", promptAgent.Name);
         Assert.NotSame(manifest.Template, definition);
     }
+
+    [Fact]
+    public async Task AgentFactory_CreateAgentChat_ManifestPath_DoesNotMaterializeSecretsBeforeDefinition()
+    {
+        var manifest = LoadSecretManifest();
+
+        // The manifest → definition projection must NOT touch secrets: the placeholder survives.
+        var definition = await AgentFactory.CreateAgentDefinitionAsync(
+            new CreateAgentDefinitionRequest { AgentManifest = manifest });
+        Assert.Contains("${SECRET:GitHubToken}", definition.ToJson(), StringComparison.Ordinal);
+
+        // Going through chat creation materializes exactly once, on the resulting definition.
+        var provider = new Secrets.ManifestAccessTestBroker { Material = "super-secret-token" };
+
+        await using var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
+        {
+            AgentManifest = manifest,
+            AgentServices = new AgentServices
+            {
+                AccessBroker = provider,
+                ChatClientOverride = new DeterministicTestChatClient(),
+            },
+            PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
+        });
+
+        Assert.Single(provider.Requests);
+    }
+
+    [Fact]
+    public async Task AgentFactory_CreateAgentDefinitionFromManifest_StampsOriginManifestLineage()
+    {
+        const string entityId = "33333333-3333-3333-3333-333333333333";
+        var manifest = AgentManifestLoader.LoadManifestFromJson($$"""
+        {
+          "name": "example",
+          "displayName": "Example Manifest",
+          "metadata": { "entity-id": "{{entityId}}" },
+          "template": {
+            "kind": "prompt",
+            "name": "example",
+            "model": { "id": "echo", "provider": "echo", "apiType": "Echo" }
+          }
+        }
+        """);
+
+        var definition = await AgentFactory.CreateAgentDefinitionAsync(
+            new CreateAgentDefinitionRequest { AgentManifest = manifest });
+
+        Assert.NotNull(definition.Metadata);
+        Assert.Equal(
+            entityId,
+            definition.Metadata![AgentManifestSecretUseMemoryFactory.OriginManifestIdMetadataKey]);
+        Assert.Equal(
+            AgentManifestSecretUseMemoryFactory.ComputeManifestContentHash(manifest),
+            definition.Metadata![AgentManifestSecretUseMemoryFactory.OriginManifestContentHashMetadataKey]);
+    }
+
+    private static AgentManifest LoadSecretManifest()
+        => AgentManifestLoader.LoadManifestFromJson("""
+        {
+          "name": "secret-agent",
+          "displayName": "Secret Agent",
+          "metadata": { "entity-id": "44444444-4444-4444-4444-444444444444" },
+          "template": {
+            "kind": "prompt",
+            "name": "secret-agent",
+            "model": {
+              "id": "gpt-test",
+              "provider": "github-copilot",
+              "connection": { "kind": "key", "apiKey": "${SECRET:GitHubToken}" }
+            }
+          }
+        }
+        """);
+
 }

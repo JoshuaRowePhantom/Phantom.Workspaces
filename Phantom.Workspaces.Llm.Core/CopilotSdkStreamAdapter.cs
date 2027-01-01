@@ -3,6 +3,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 
@@ -25,6 +26,9 @@ public static class CopilotSdkStreamAdapter
     /// Absent on root-agent content.
     /// </summary>
     public const string ParentToolCallIdPropertyName = "copilot.sdk.parent_tool_call_id";
+
+    /// <summary>Spawning tool-call ID used to correlate a child runtime ID without relying on order.</summary>
+    public const string SourceToolCallIdPropertyName = "copilot.sdk.source_tool_call_id";
 
     /// <summary>
     /// <see cref="AIContent.AdditionalProperties"/> key describing special content kinds
@@ -55,6 +59,16 @@ public static class CopilotSdkStreamAdapter
 
     /// <summary>Lifecycle-start argument: the root tool call that spawned the sub-agent.</summary>
     public const string ParentToolCallIdArgumentName = "parent-tool-call-id";
+    public const string InvocationToolCallIdPropertyName = "invocation-tool-call-id";
+    public const string LifecycleEventIdPropertyName = "lifecycle-event-id";
+    public const string LifecycleParentEventIdPropertyName = "lifecycle-parent-event-id";
+    public const string LifecycleTimestampPropertyName = "lifecycle-timestamp";
+    public const string ExecutionModePropertyName = "execution-mode";
+    public const string ParentTaskIdPropertyName = "parent-task-id";
+    public const string MultiTurnPropertyName = "multi-turn";
+    public const string NotificationKindPropertyName = "copilot.sdk.notification-kind";
+    public const string NotificationTaskIdPropertyName = "copilot.sdk.notification-task-id";
+    public const string SubAgentConfiguredLifecycleName = "copilot.subagent.configured";
 
     /// <summary>Lifecycle-start argument: the sub-agent's display name.</summary>
     public const string DisplayNameArgumentName = "display-name";
@@ -113,23 +127,132 @@ public static class CopilotSdkStreamAdapter
     /// factory should pass a <see cref="ILogger"/> so genuinely-unknown SDK additions remain
     /// diagnosable at <see cref="LogLevel.Debug"/>.
     /// </param>
-    public static async IAsyncEnumerable<ChatResponseUpdate> TranslateCopilotSdkSessionEvents(
+    /// <param name="eventRouted">Optional owner callback after all translated updates for an event have been consumed.</param>
+    public static IAsyncEnumerable<ChatResponseUpdate> TranslateCopilotSdkSessionEvents(
         ChannelReader<SessionEvent> events,
         ILogger? logger,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<SessionEvent, Task>? eventRouted = null) =>
+        TranslateCopilotSdkSessionEvents(events.ReadAllAsync(cancellationToken), logger, cancellationToken, eventRouted);
+
+    internal static async IAsyncEnumerable<ChatResponseUpdate> TranslateCopilotSdkSessionEvents(
+        IAsyncEnumerable<SessionEvent> events,
+        ILogger? logger,
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        Func<SessionEvent, Task>? eventRouted = null)
     {
         ArgumentNullException.ThrowIfNull(events);
         logger ??= NullLogger.Instance;
+        var reportedTypes = new HashSet<Type>();
+        // Each translation owns one streaming request, which can contain several SDK loop turns.
+        string? activeRootTurnId = null;
+        var rootText = new Dictionary<string, RootMessageCoverage>(StringComparer.Ordinal);
+        var earlierRootMessageIds = new HashSet<string>(StringComparer.Ordinal);
+        RootMessageCoverage? lastRootText = null;
 
-        await foreach (var sessionEvent in events.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        await foreach (var sessionEvent in events.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
+            if (string.IsNullOrEmpty(sessionEvent.AgentId)
+                && sessionEvent is ToolExecutionStartEvent or ToolExecutionCompleteEvent or AssistantReasoningDeltaEvent)
+                lastRootText = null;
+
             switch (sessionEvent)
             {
+                case AssistantTurnStartEvent { Data.TurnId: { Length: > 0 } turnId } start
+                    when string.IsNullOrEmpty(start.AgentId):
+                    if (activeRootTurnId != turnId)
+                    {
+                        earlierRootMessageIds.UnionWith(rootText.Keys.Where(static id => id.Length > 0));
+                        rootText.Clear();
+                        activeRootTurnId = turnId;
+                        lastRootText = null;
+                    }
+                    break;
+
                 case AssistantMessageDeltaEvent delta when !string.IsNullOrEmpty(delta.Data?.DeltaContent):
+                    if (string.IsNullOrEmpty(delta.AgentId))
+                    {
+                        var id = delta.Data.MessageId ?? string.Empty;
+                        if (earlierRootMessageIds.Contains(id))
+                            break;
+                        if (!rootText.TryGetValue(id, out var coverage))
+                            rootText.Add(id, coverage = new());
+                        if (coverage.FinalSeen)
+                            break;
+                        coverage.Text.Append(delta.Data.DeltaContent);
+                        lastRootText = coverage;
+                    }
+                    // Do not change downstream message grouping; native IDs are reconciliation keys.
                     yield return new ChatResponseUpdate
                     {
                         Role = ChatRole.Assistant,
                         Contents = [Tag(new TextContent(delta.Data.DeltaContent), delta.AgentId)],
+                    };
+                    break;
+
+                case AssistantMessageEvent rootFinal when string.IsNullOrEmpty(rootFinal.AgentId)
+                                                          && !string.IsNullOrEmpty(rootFinal.Data?.Content):
+                    var rootId = rootFinal.Data.MessageId ?? string.Empty;
+                    if ((activeRootTurnId is not null && rootFinal.Data.TurnId is { Length: > 0 } finalTurnId
+                        && activeRootTurnId != finalTurnId) || earlierRootMessageIds.Contains(rootId))
+                        break;
+
+                    if (!rootText.TryGetValue(rootId, out var rootCoverage))
+                    {
+                        // Without a shared native ID, don't assume the final is unrelated to
+                        // already emitted text or risk appending a second copy.
+                        if (rootId.Length == 0 ? rootText.Count != 0 : rootText.ContainsKey(string.Empty))
+                        {
+                            logger.LogDebug("Skipped Copilot root final text with ambiguous message identity.");
+                            break;
+                        }
+                        rootText.Add(rootId, rootCoverage = new());
+                    }
+
+                    var finalText = rootFinal.Data.Content;
+                    if (!rootCoverage.CoversPrefixOf(finalText))
+                    {
+                        // Live output and storage are append-only here. Keep the emitted text
+                        // until an identity-preserving replacement can update both consumers.
+                        logger.LogWarning("Copilot root final is not a prefix extension; retained streamed text. Replacement is not supported.");
+                        break;
+                    }
+
+                    var suffix = finalText[rootCoverage.Text.Length..];
+                    if (suffix.Length > 0 && rootCoverage.Text.Length > 0 && lastRootText != rootCoverage)
+                    {
+                        logger.LogWarning("Copilot root final extends earlier text after intervening output; retained streamed text. Replacement is not supported.");
+                        break;
+                    }
+                    rootCoverage.Text.Append(suffix);
+                    rootCoverage.FinalSeen = true;
+                    if (suffix.Length > 0)
+                    {
+                        lastRootText = rootCoverage;
+                        yield return new ChatResponseUpdate
+                        {
+                            Role = ChatRole.Assistant,
+                            Contents = [new TextContent(suffix)],
+                        };
+                    }
+                    break;
+
+                // Copilot CLI 1.0.83 emits child output as a final assistant.message event rather
+                // than assistant.message_delta events. Child content remains child-owned.
+                case AssistantMessageEvent message when !string.IsNullOrEmpty(message.AgentId)
+                                                        && !string.IsNullOrEmpty(message.Data?.Content):
+                    var finalContent = Tag(new TextContent(message.Data.Content), message.AgentId);
+                    var sourceToolCallId = GetAssistantParentToolCallId(message.Data);
+                    if (!string.IsNullOrEmpty(sourceToolCallId))
+                    {
+                        finalContent.AdditionalProperties![SourceToolCallIdPropertyName] =
+                            sourceToolCallId;
+                    }
+
+                    yield return new ChatResponseUpdate
+                    {
+                        Role = ChatRole.Assistant,
+                        Contents = [finalContent],
                     };
                     break;
 
@@ -181,7 +304,28 @@ public static class CopilotSdkStreamAdapter
                                     [DisplayNameArgumentName] = started.Data?.AgentDisplayName,
                                     [DescriptionArgumentName] = started.Data?.AgentDescription,
                                     [AgentNameArgumentName] = started.Data?.AgentName,
-                                })),
+                                    [ExecutionModePropertyName] = started.Data?.ExecutionMode,
+                                    [ParentTaskIdPropertyName] = started.Data?.ParentId,
+                                    ["resumable"] = started.Data?.Resumable,
+                                    ["model"] = started.Data?.Model,
+                                }), started, started.Data?.ToolCallId),
+                        ],
+                    };
+                    break;
+
+                case SubagentConfiguredEvent configured:
+                    yield return new ChatResponseUpdate
+                    {
+                        Contents =
+                        [
+                            TagLifecycle(new FunctionCallContent(configured.AgentId ?? string.Empty,
+                                SubAgentConfiguredLifecycleName, new Dictionary<string, object?>
+                                {
+                                    [MultiTurnPropertyName] = configured.Data.MultiTurn,
+                                    ["model"] = configured.Data.Model,
+                                    ["context-tier"] = configured.Data.ContextTier,
+                                    ["reasoning-effort"] = configured.Data.ReasoningEffort,
+                                }), configured, null),
                         ],
                     };
                     break;
@@ -193,7 +337,9 @@ public static class CopilotSdkStreamAdapter
                         [
                             TagLifecycle(new FunctionResultContent(
                                 completedId,
-                                """{"event":"completed"}""")),
+                                completed.Data?.Cancelled == true
+                                    ? """{"event":"cancelled"}"""
+                                    : """{"event":"completed"}"""), completed, completed.Data?.ToolCallId),
                         ],
                     };
                     break;
@@ -209,7 +355,7 @@ public static class CopilotSdkStreamAdapter
                                 {
                                     ["event"] = "failed",
                                     ["error"] = failed.Data?.Error,
-                                }))),
+                                })), failed, failed.Data?.ToolCallId),
                         ],
                     };
                     break;
@@ -227,6 +373,17 @@ public static class CopilotSdkStreamAdapter
                         new TextContent(StripSystemNotificationTags(notification.Data.Content)),
                         notification.AgentId);
                     content.AdditionalProperties![ContentTypePropertyName] = SystemNotificationContentType;
+                    if (notification.Data.Kind is SystemNotificationAgentIdle idle)
+                    {
+                        content.AdditionalProperties[NotificationKindPropertyName] = "agent_idle";
+                        content.AdditionalProperties[NotificationTaskIdPropertyName] = idle.AgentId;
+                    }
+                    else if (notification.Data.Kind is SystemNotificationAgentCompleted terminal)
+                    {
+                        content.AdditionalProperties[NotificationKindPropertyName] = "agent_completed";
+                        content.AdditionalProperties[NotificationTaskIdPropertyName] = terminal.AgentId;
+                        content.AdditionalProperties["copilot.sdk.notification-status"] = terminal.Status.Value;
+                    }
                     yield return new ChatResponseUpdate
                     {
                         Role = ChatRole.System,
@@ -291,7 +448,9 @@ public static class CopilotSdkStreamAdapter
                 case SessionModeChangedEvent:
                 case SessionRemoteSteerableChangedEvent:
                 case SessionSessionLimitsChangedEvent:
+#pragma warning disable GHCP001 // Known metadata event; consumed without depending on its payload.
                 case SessionPermissionsChangedEvent:
+#pragma warning restore GHCP001
                 case SessionPlanChangedEvent:
                 case SessionTodosChangedEvent:
                 case SessionWorkspaceFileChangedEvent:
@@ -335,13 +494,38 @@ public static class CopilotSdkStreamAdapter
                     // known-benign SDK lifecycle / metadata events are handled by explicit case
                     // arms above.
                     var runtimeTypeName = sessionEvent?.GetType().FullName ?? "<null>";
-                    var runtimeAgentId = sessionEvent?.AgentId;
-                    logger.LogDebug(
-                        "Copilot SDK adapter received an unmapped session event of type {EventType} for AgentId {AgentId}; consumed silently.",
-                        runtimeTypeName,
-                        string.IsNullOrEmpty(runtimeAgentId) ? "<root>" : runtimeAgentId);
+                    if (reportedTypes.Count < 16 && sessionEvent is not null && reportedTypes.Add(sessionEvent.GetType()))
+                    {
+                        var contract = CopilotSdkEventContract.Classify(sessionEvent.Type);
+                        logger.LogDebug(
+                            "Copilot SDK adapter received an unmapped session event of type {EventType}; category {Category}: {Reason}; scope {Scope}; consumed silently.",
+                            runtimeTypeName, contract.Category, contract.Reason,
+                            string.IsNullOrEmpty(sessionEvent.AgentId) ? "<root>" : "<child>");
+                    }
                     break;
             }
+            if (eventRouted is not null && sessionEvent is not null)
+                await eventRouted(sessionEvent).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class RootMessageCoverage
+    {
+        internal StringBuilder Text { get; } = new();
+        internal bool FinalSeen { get; set; }
+
+        internal bool CoversPrefixOf(string final)
+        {
+            if (final.Length < this.Text.Length)
+                return false;
+            var remaining = final.AsSpan();
+            foreach (var chunk in this.Text.GetChunks())
+            {
+                if (!remaining.StartsWith(chunk.Span, StringComparison.Ordinal))
+                    return false;
+                remaining = remaining[chunk.Length..];
+            }
+            return true;
         }
     }
 
@@ -354,6 +538,15 @@ public static class CopilotSdkStreamAdapter
     {
         ArgumentNullException.ThrowIfNull(content);
         return content.AdditionalProperties?.TryGetValue(ParentToolCallIdPropertyName, out var value) == true
+            ? value as string
+            : null;
+    }
+
+    /// <summary>Returns the root tool call that spawned the child content, when supplied by the SDK.</summary>
+    public static string? GetSourceToolCallId(AIContent content)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        return content.AdditionalProperties?.TryGetValue(SourceToolCallIdPropertyName, out var value) == true
             ? value as string
             : null;
     }
@@ -388,13 +581,21 @@ public static class CopilotSdkStreamAdapter
         return content;
     }
 
-    private static AIContent TagLifecycle(AIContent content)
+#pragma warning disable GHCP001 // Current CLI still emits this as the exact spawn correlation key.
+    private static string? GetAssistantParentToolCallId(AssistantMessageData data) => data.ParentToolCallId;
+#pragma warning restore GHCP001
+
+    private static AIContent TagLifecycle(AIContent content, SessionEvent source, string? toolCallId)
     {
         // Lifecycle signals have explicit CallId routing and never carry
         // ParentToolCallIdPropertyName; the content-type marker lets the router recognise them
         // without maintaining a table of known IDs.
         content.AdditionalProperties ??= [];
         content.AdditionalProperties[ContentTypePropertyName] = SubAgentLifecycleContentType;
+        content.AdditionalProperties[InvocationToolCallIdPropertyName] = toolCallId;
+        content.AdditionalProperties[LifecycleEventIdPropertyName] = source.Id;
+        content.AdditionalProperties[LifecycleParentEventIdPropertyName] = source.ParentId;
+        content.AdditionalProperties[LifecycleTimestampPropertyName] = source.Timestamp;
         return content;
     }
 

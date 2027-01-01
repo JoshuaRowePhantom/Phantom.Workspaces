@@ -66,6 +66,12 @@
                             ContentTemplate="{StaticResource QueueImmediacyPickerTemplate}"
                             IsVisible="{Binding IsDefaultComposer}"/>
         </Grid>
+        <TextBlock x:Name="SubmissionFeedbackText"
+                   Text="{Binding SubmissionFeedback}"
+                   IsVisible="{Binding HasSubmissionFeedback}"
+                   TextWrapping="Wrap"
+                   Classes="caption muted"
+                   Margin="4,0,0,0" />
         <TextBlock Text="{Binding ActiveHint}"
                    IsVisible="{Binding ShowHintText}"
                    Classes="caption muted"

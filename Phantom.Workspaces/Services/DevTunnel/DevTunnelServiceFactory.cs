@@ -1,56 +1,59 @@
-using System;
+using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Threading.Tasks;
-using Microsoft.DevTunnels.Contracts;
 using Microsoft.DevTunnels.Management;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 
 namespace Phantom.Workspaces.Services.DevTunnel;
 
-/// <summary>
-/// Composition helper that builds the Dev Tunnels SDK <see cref="ITunnelManagementClient"/> and the
-/// service objects that compose it (host service, endpoint resolver), wired to the unified
-/// <see cref="IDevTunnelAuthTokenProvider"/> for management identity. The SDK access-token callback
-/// supplies the GitHub-scheme authentication header from the signed-in identity. The concrete SDK
-/// wrapper types stay internal behind the returned interfaces.
-/// </summary>
-public sealed class DevTunnelServiceFactory
+public sealed class DevTunnelServiceFactory(
+    IAccessBroker broker,
+    DevTunnelIdentityCredentialAccessRequest identityRequest,
+    Func<AccessPresentationScope> presentationScope)
 {
-    private static readonly ProductInfoHeaderValue UserAgent = new("Phantom.Workspaces", "1.0");
+    private readonly Func<AccessPresentationScope> getPresentationScope =
+        presentationScope ?? throw new ArgumentNullException(nameof(presentationScope));
 
-    private readonly IDevTunnelAuthTokenProvider authTokenProvider;
+    internal Func<HttpMessageHandler>? ManagementTransportFactory { get; init; }
 
-    public DevTunnelServiceFactory(IDevTunnelAuthTokenProvider? authTokenProvider = null)
-    {
-        this.authTokenProvider = authTokenProvider ?? new GitHubDevTunnelAuthTokenProvider();
-    }
-
-    /// <summary>Creates a host service that exposes the local listening port over a Workspaces-owned tunnel.</summary>
     public IDevTunnelHostService CreateHostService()
     {
-        var managementClientWrapper = this.CreateManagementClientWrapper();
-        var relayHost = new TunnelRelayDevTunnelHost(managementClientWrapper);
-        return new DevTunnelHostService(managementClientWrapper, relayHost);
+        var handler = new DevTunnelManagementAuthenticationHandler(
+            broker, identityRequest, new HttpClientHandler { AllowAutoRedirect = false }, this.getPresentationScope);
+        var management = new TunnelManagementClient(
+            new ProductInfoHeaderValue("Phantom.Workspaces", "1.0"),
+            userTokenCallback: null,
+            tunnelServiceUri: null,
+            httpHandler: handler,
+            apiVersion: ManagementApiVersions.Version20230927Preview);
+        var wrapper = new DevTunnelManagementClientWrapper(management);
+        return new DevTunnelHostService(wrapper, new TunnelRelayDevTunnelHost(wrapper),
+            new ManagementLifetime(management, handler));
     }
 
-    /// <summary>Creates a client-side endpoint resolver that locates a tunnel by name.</summary>
-    public IDevTunnelEndpointResolver CreateEndpointResolver()
-    {
-        var managementClientWrapper = this.CreateManagementClientWrapper();
-        return new DevTunnelEndpointResolver(managementClientWrapper);
-    }
+    public IDevTunnelEndpointResolver CreateEndpointResolver(DevTunnelConnectCredentialAccessRequest request) =>
+        request.Tunnel.Access == DevTunnelAccessKind.Anonymous && request.Tunnel.Endpoint is null
+            ? new DevTunnelNamedAnonymousEndpointResolver(
+                broker, identityRequest, request, this.getPresentationScope, this.ManagementTransportFactory)
+            : new DevTunnelEndpointResolver(broker, request, this.getPresentationScope);
 
-    private DevTunnelManagementClientWrapper CreateManagementClientWrapper()
+    private sealed class ManagementLifetime(TunnelManagementClient management, HttpMessageHandler handler) : IAsyncDisposable
     {
-        var managementClient = new TunnelManagementClient(
-            UserAgent,
-            this.GetAuthenticationHeaderAsync,
-            ManagementApiVersions.Version20230927Preview);
-        return new DevTunnelManagementClientWrapper(managementClient);
-    }
+        private int disposed;
 
-    private async Task<AuthenticationHeaderValue?> GetAuthenticationHeaderAsync()
-    {
-        var token = await this.authTokenProvider.GetAccessTokenAsync().ConfigureAwait(false);
-        return new AuthenticationHeaderValue(TunnelAuthenticationSchemes.GitHub, token);
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref this.disposed, 1) != 0)
+            {
+                return;
+            }
+            try
+            {
+                await management.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                handler.Dispose();
+            }
+        }
     }
 }

@@ -30,5 +30,46 @@ public interface IRunningAgentChatTable
     Task<RunningAgentChatLease> AcquireAsync(
         AcquireAgentChatRequest request,
         CancellationToken ct = default);
-}
 
+    /// <summary>
+    /// Terminates the identified session (issue #1485). Returns <see langword="true"/> when a
+    /// session was known and terminate was initiated; <see langword="false"/> when no such session
+    /// is registered. Default implementation returns <see langword="false"/> for source
+    /// compatibility with existing test doubles; production tables override this.
+    /// </summary>
+    Task<bool> TerminateAsync(
+        AgentSessionId sessionId, CancellationToken ct = default)
+        => Task.FromResult(false);
+
+    /// <summary>
+    /// Requests continue-in-background for the identified session (issue #1485). Default
+    /// implementation is a no-op for source compatibility with existing test doubles.
+    /// </summary>
+    Task SetContinueInBackgroundAsync(
+        AgentSessionId sessionId, bool continueInBackground,
+        CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    Task RetainForViewerCloseAsync(
+        AgentSessionId sessionId,
+        CancellationToken ct = default)
+        => Task.FromException(new InvalidOperationException("Durable viewer-close retention is unavailable."));
+
+    Task<bool> TerminateExactAsync(AgentSessionId sessionId, IAgentChat expected, CancellationToken ct = default)
+        => this.TerminateAsync(sessionId, ct);
+
+    Task RetainExactForViewerCloseAsync(AgentSessionId sessionId, IAgentChat expected, CancellationToken ct = default)
+        => this.RetainForViewerCloseAsync(sessionId, ct);
+
+    /// <summary>
+    /// Publishes an authoritative persisted display-name (a canonical session rename) for the
+    /// identified session so its <see cref="RunningAgentChatWithEntityInfo.SessionTitle"/> updates
+    /// live in <see cref="RunningSessions"/>, independently of whether a viewer tab is open. A
+    /// <see langword="null"/>/blank value falls back to the acquisition name or stable session-id
+    /// label rather than blanking the title. Default implementation is a no-op for source
+    /// compatibility with existing test doubles; production tables override this.
+    /// </summary>
+    void ApplyAuthoritativeDisplayName(AgentSessionId sessionId, string? displayName)
+    {
+    }
+}

@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.Services.Notifications;
+using Phantom.Workspaces.Tools;
 
 namespace Phantom.Workspaces.ViewModels;
 
@@ -32,7 +33,8 @@ public sealed class OpenInVsCodeWebShortcutHandler : ShortcutHandler
     public override async ValueTask<bool> ShouldApplyTo(
         MainWindowViewModel mainWindowViewModel,
         Shortcut shortcut,
-        SubscribedEntityViewModel entityViewModel)
+        SubscribedEntityViewModel entityViewModel,
+        CancellationToken cancellationToken = default)
     {
         if (shortcut != Shortcut.VsCodeWeb)
         {
@@ -49,8 +51,8 @@ public sealed class OpenInVsCodeWebShortcutHandler : ShortcutHandler
         // the entity's owning profile — mirrors OpenInVsCodeShortcutHandler.ShouldApplyTo
         // and matches the owner's decision in #1194 ("VsCodeWeb shouldn't apply and be
         // visible if the code tunnel can't be looked up").
-        var owningProfile = await FindOwningProfileAsync(mainWindowViewModel, entityViewModel);
-        var tunnelEntity = await TryFindVsCodeTunnelAsync(mainWindowViewModel, owningProfile);
+        var owningProfile = await FindOwningProfileAsync(mainWindowViewModel, entityViewModel, cancellationToken);
+        var tunnelEntity = await TryFindVsCodeTunnelAsync(mainWindowViewModel, owningProfile, cancellationToken);
         return tunnelEntity is not null && ReadTunnelUrl(tunnelEntity) is not null;
     }
 
@@ -114,6 +116,7 @@ public sealed class OpenInVsCodeWebShortcutHandler : ShortcutHandler
                 {
                     TabId = $"vscode-web:{entityViewModel.EntityId}",
                     TabTitle = "VS Code Web",
+                    WorkspaceId = mainWindowViewModel.SelectedWorkspacePane?.Id,
                 },
                 "VS Code Web tunnel not configured",
                 "No vscode-tunnel entity with a tunnel-url was found for this entity's owning profile.",
@@ -144,7 +147,8 @@ public sealed class OpenInVsCodeWebShortcutHandler : ShortcutHandler
 
     private static async Task<SubscribedEntityViewModel?> FindOwningProfileAsync(
         MainWindowViewModel mainWindowViewModel,
-        SubscribedEntityViewModel entityViewModel)
+        SubscribedEntityViewModel entityViewModel,
+        CancellationToken cancellationToken = default)
     {
         if (entityViewModel.IsEntityType("user-computer-profile"))
         {
@@ -164,7 +168,7 @@ public sealed class OpenInVsCodeWebShortcutHandler : ShortcutHandler
             return null;
         }
 
-        var entities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync(nameRequests);
+        var entities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync(nameRequests, cancellationToken);
         return entities.FirstOrDefault(e => e.IsEntityType("user-computer-profile"));
     }
 
@@ -196,13 +200,14 @@ public sealed class OpenInVsCodeWebShortcutHandler : ShortcutHandler
 
     private static async Task<SubscribedEntityViewModel?> TryFindVsCodeTunnelAsync(
         MainWindowViewModel mainWindowViewModel,
-        SubscribedEntityViewModel? owningProfile)
+        SubscribedEntityViewModel? owningProfile,
+        CancellationToken cancellationToken = default)
     {
         if (owningProfile is null)
         {
             var localProfileId = mainWindowViewModel.EntityBroker.EntityRepository
                 .WorkspaceEntitySession.UserComputerProfileEntityId;
-            var localProfiles = await mainWindowViewModel.EntityBroker.GetEntitiesAsync([localProfileId]);
+            var localProfiles = await mainWindowViewModel.EntityBroker.GetEntitiesAsync([localProfileId], cancellationToken);
             owningProfile = localProfiles.FirstOrDefault();
             if (owningProfile is null)
             {
@@ -229,29 +234,15 @@ public sealed class OpenInVsCodeWebShortcutHandler : ShortcutHandler
             .Select(static e => e.GetString()!)
             .ToArray();
 
-        // Extract the user segment. Local profiles use
-        // ["computer-user-profiles", "users", "username", <user>, ...] so scan for
-        // "username" first. Accept "user-computer-profile" as a secondary marker for
-        // profiles that use the singular naming style. See #1194.
-        string? userSegment = null;
-        for (int i = 0; i < nameParts.Length - 1; i++)
-        {
-            if (nameParts[i] is "username" or "user-computer-profile")
-            {
-                userSegment = nameParts[i + 1];
-                break;
-            }
-        }
-
-        if (userSegment is null)
+        if (nameParts.Length == 0)
         {
             return null;
         }
 
-        var tunnelName = new EntityName([userSegment, "vscode-tunnel"]);
+        var tunnelName = VsCodeTunnelEntityNaming.BuildTunnelName(new EntityName(nameParts));
         var request = new GetEntityRequest { EntityName = tunnelName };
 
-        var entities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync([request]);
+        var entities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync([request], cancellationToken);
         return entities.FirstOrDefault(e => e.IsEntityType("vscode-tunnel"));
     }
 
@@ -271,5 +262,4 @@ public sealed class OpenInVsCodeWebShortcutHandler : ShortcutHandler
         return null;
     }
 }
-
 

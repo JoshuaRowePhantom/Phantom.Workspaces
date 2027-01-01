@@ -10,7 +10,7 @@ using Phantom.Workspaces.Llm.Tests;
 
 namespace Phantom.Workspaces.Web.Server.Tests;
 
-public sealed class WebAgentPersistenceStoreContractTests : AgentPersistenceStoreContractTests, IAsyncLifetime
+public class WebAgentPersistenceStoreContractTests : AgentPersistenceStoreContractTests, IAsyncLifetime
 {
     private readonly InMemoryAgentPersistenceStore backingStore = new();
     private WebApplication? app;
@@ -31,10 +31,19 @@ public sealed class WebAgentPersistenceStoreContractTests : AgentPersistenceStor
             new WebAgentPersistenceStore(app!.GetTestServer().CreateClient()));
     }
 
+    protected System.Net.Http.HttpClient CreateHttpClient() => app!.GetTestServer().CreateClient();
+
     protected override ValueTask ResetStoreAsync()
     {
         backingStore.Reset();
         return ValueTask.CompletedTask;
+    }
+
+    public sealed class WebClientAgentPersistenceStoreContractTests : WebAgentPersistenceStoreContractTests
+    {
+        protected override ValueTask<IAgentPersistenceStore> CreateStoreAsync()
+            => ValueTask.FromResult<IAgentPersistenceStore>(new WebClientAgentPersistenceStore(
+                "http://localhost", this.CreateHttpClient(), ownsHttpClient: true));
     }
 
     public async Task DisposeAsync()

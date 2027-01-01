@@ -14,7 +14,7 @@ namespace Phantom.Workspaces.Agent.Gui.ViewModels;
 public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewModel
 {
     private readonly InputQueueViewModel parent;
-    private readonly AgentChatQueue targetQueue;
+    private readonly string targetQueueId;
     private readonly List<AIContent> attachments = [];
     private readonly List<string> attachmentPlaceholders = [];
     private readonly ObservableCollection<QueueComposerAttachmentViewModel> attachmentPreviews = [];
@@ -26,6 +26,9 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
     private bool isFormattedMode;
     private bool showChatInputHelpText = true;
     private CancellationTokenSource? completionsCts;
+    private long draftVersion;
+    private Func<string, Task>? slashCommandInterceptorAsync;
+    private string? submissionFeedback;
 
     /// <summary>
     /// When set, called with the raw input text when the user submits text starting with '/'.
@@ -33,30 +36,54 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
     /// for unknown commands). The message is never forwarded to the agent queue when this
     /// interceptor is set and the input starts with '/'.
     /// </summary>
-    public Func<string, Task>? SlashCommandInterceptorAsync { get; set; }
+    public Func<string, Task>? SlashCommandInterceptorAsync
+    {
+        get => this.slashCommandInterceptorAsync;
+        set
+        {
+            this.slashCommandInterceptorAsync = value;
+            if (value is not null) this.SetSubmissionFeedback(null);
+        }
+    }
+    internal bool RequireSlashCommandRouting { get; set; }
+    public string? SubmissionFeedback => this.submissionFeedback;
+    public bool HasSubmissionFeedback => this.submissionFeedback is not null;
+
+    private void SetSubmissionFeedback(string? value)
+    {
+        if (this.SetProperty(ref this.submissionFeedback, value, nameof(this.SubmissionFeedback)))
+            this.RaisePropertyChanged(nameof(this.HasSubmissionFeedback));
+    }
 
     /// <summary>
     /// When set, called with (commandName, partialArguments, cancellationToken) whenever
     /// <see cref="InputText"/> starts with '/' to populate the completions popup.
     /// </summary>
     public Func<string, string, CancellationToken, Task<IReadOnlyList<SlashCommandCompletion>>>? SlashCompletionsProviderAsync { get; set; }
+    internal Action? HideOwnerComposerAction { get; set; }
 
     /// <summary>Completions popup state driven by <see cref="InputText"/> changes.</summary>
     public SlashCompletionsViewModel Completions { get; } = new();
 
     public QueueComposerViewModel(
         InputQueueViewModel parent,
-        AgentChatQueue targetQueue,
+        string targetQueueId,
         bool isDefaultComposer)
     {
         this.parent = parent;
-        this.targetQueue = targetQueue;
+        this.targetQueueId = targetQueueId;
         this.IsDefaultComposer = isDefaultComposer;
-        this.targetQueue.Changed += this.OnTargetQueueChanged;
-        this.SubmitCommand = new RelayCommand(this.Submit);
-        this.SubmitToNewQueueCommand = new RelayCommand(() => this.SubmitToNewQueue());
-        this.CreateNewQueueCommand = new RelayCommand(this.CreateNewQueue);
-        this.SetImmediacyCommand = new RelayCommand<QueueImmediacyOption>(this.SetQueueImmediacy);
+        this.SubmitCommand = new AsyncRelayCommand(
+            _ => this.SubmitWithFeedbackAsync(() => this.SubmitAsync()));
+        this.SubmitToNewQueueCommand = new AsyncRelayCommand(
+            _ => this.SubmitWithFeedbackAsync(() => this.SubmitToNewQueueAsync()));
+        this.CreateNewQueueCommand = new AsyncRelayCommand(
+            _ => this.parent.ExecuteQueueOperationWithFeedbackAsync(() => this.CreateNewQueueAsync()));
+        this.SetImmediacyCommand = new AsyncRelayCommand(
+            parameter => parameter is QueueImmediacyOption option
+                ? this.parent.ExecuteQueueOperationWithFeedbackAsync(
+                    () => this.SetQueueImmediacyAsync(option))
+                : Task.CompletedTask);
     }
 
     public event EventHandler? FocusPrimaryControlRequested;
@@ -74,12 +101,12 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
 
     public string? FormattedModeHint =>
         this.isFormattedMode && this.IsDefaultComposer
-            ? "Ctrl+Enter · send   Enter · new line   Esc · exit multi-line"
+            ? "Ctrl+Enter · send   Enter · new line   Esc · exit multi-line   Ctrl-Shift-Enter - submit before cursor"
             : null;
 
     public string? NormalModeHint =>
         !this.isFormattedMode && this.IsDefaultComposer
-            ? "Enter · send  ·  Shift+Enter · multi-line  ·  Ctrl+Q · enqueue  ·  Ctrl+Shift+Q · new queue  ·  Ctrl+Break · interrupt  ·  Pause · toggle hold  ·  Shift+Pause · hold all"
+            ? "Enter · send  ·  Shift+Enter · multi-line  ·  Ctrl+Q · enqueue  ·  Ctrl+Shift+Q · new queue  ·  Ctrl+Break · interrupt  ·  Pause · toggle hold  ·  Shift+Pause · hold all  ·  Ctrl-Shift-Enter - submit before cursor"
             : null;
 
     public string? ActiveHint => this.FormattedModeHint ?? this.NormalModeHint;
@@ -102,7 +129,7 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
 
     public string SubmitButtonGlyph => "↵";
 
-    public QueueImmediacyOption SelectedImmediacyOption => QueueImmediacyOption.All.First(option => option.Value == this.targetQueue.Immediacy);
+    public QueueImmediacyOption SelectedImmediacyOption => QueueImmediacyOption.All.First(option => option.Value == this.TargetQueueSnapshot.Immediacy);
 
     public QueueImmediacyOption ImmediateImmediacyOption => QueueImmediacyOption.All[0];
 
@@ -123,6 +150,7 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
         {
             if (this.SetProperty(ref this.inputText, value))
             {
+                this.draftVersion++;
                 this.OnInputTextChanged(value);
             }
         }
@@ -319,14 +347,140 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
 
     public void Submit()
     {
-        this.Submit(this.targetQueue);
+        this.SubmitCommand.Execute(null);
     }
 
-    public bool Submit(AgentChatQueue targetQueue)
+    public bool Submit(string targetQueueId)
     {
+        var hasContent = !string.IsNullOrWhiteSpace(this.SanitizeText(this.InputText))
+            || this.attachments.Count > 0;
+        _ = this.SubmitWithFeedbackAsync(() => this.SubmitAsync(targetQueueId));
+        return hasContent;
+    }
+
+    public Task<bool> SubmitAsync(CancellationToken ct = default) =>
+        this.SubmitAsync(this.targetQueueId, ct);
+
+    internal void ReportSubmissionFailure()
+    {
+        if (!this.HasSubmissionFeedback) this.parent.ReportSubmissionFailure();
+    }
+
+    internal async Task SubmitWithFeedbackAsync(Func<Task<bool>> submit)
+    {
+        var hadContent = !string.IsNullOrWhiteSpace(this.SanitizeText(this.InputText))
+            || this.attachments.Count > 0;
+        try
+        {
+            if (!await submit().ConfigureAwait(false) && hadContent)
+                this.ReportSubmissionFailure();
+        }
+        catch (Exception exception) when (
+            exception is OperationCanceledException
+                or ObjectDisposedException
+                or InvalidOperationException
+                or Phantom.Workspaces.Llm.Remote.RemoteAgentSessionException
+                or Phantom.Workspaces.Llm.Remote.RemoteAgentProtocolException)
+        {
+            this.ReportSubmissionFailure();
+        }
+    }
+
+    public async Task<bool> SubmitAsync(string targetQueueId, CancellationToken ct = default)
+    {
+        var submittedVersion = this.draftVersion;
+        var submittedAttachments = this.attachments.ToArray();
         var text = this.SanitizeText(this.InputText);
+        if (string.IsNullOrWhiteSpace(text) && submittedAttachments.Length == 0)
+        {
+            return false;
+        }
+
+        if (!await this.SubmitContentAsync(text, submittedAttachments, targetQueueId, ct))
+        {
+            return false;
+        }
+
+        var draftUnchanged = this.draftVersion == submittedVersion;
+        this.RemoveSubmittedAttachments(submittedAttachments, removePlaceholderText: !draftUnchanged);
+        if (draftUnchanged)
+        {
+            this.InputText = string.Empty;
+        }
+        return true;
+    }
+
+    public bool SubmitBeforeCursor(int caretIndex) =>
+        this.SubmitBeforeCursor(this.targetQueueId, caretIndex, out _);
+
+    public bool SubmitBeforeCursor(int caretIndex, out int newCaretIndex) =>
+        this.SubmitBeforeCursor(this.targetQueueId, caretIndex, out newCaretIndex);
+
+    public bool SubmitBeforeCursor(string targetQueueId, int caretIndex, out int newCaretIndex)
+    {
+        var input = this.InputText ?? string.Empty;
+        var clampedCaret = Math.Clamp(caretIndex, 0, input.Length);
+        newCaretIndex = clampedCaret;
+        var text = this.SanitizeText(input.Substring(0, clampedCaret));
         if (string.IsNullOrWhiteSpace(text) && this.attachments.Count == 0)
         {
+            return false;
+        }
+
+        _ = this.SubmitBeforeCursorAsync(targetQueueId, clampedCaret, CancellationToken.None);
+        newCaretIndex = 0;
+        return true;
+    }
+
+    internal Task<bool> SubmitBeforeCursorAsync(int caretIndex, CancellationToken ct = default) =>
+        this.SubmitBeforeCursorAsync(this.targetQueueId, caretIndex, ct);
+
+    internal async Task<bool> SubmitBeforeCursorAsync(
+        string targetQueueId,
+        int caretIndex,
+        CancellationToken ct = default)
+    {
+        var input = this.InputText ?? string.Empty;
+        var submittedVersion = this.draftVersion;
+        var submittedAttachments = this.attachments.ToArray();
+        var clampedCaret = Math.Clamp(caretIndex, 0, input.Length);
+        var text = this.SanitizeText(input.Substring(0, clampedCaret));
+        if (string.IsNullOrWhiteSpace(text) && submittedAttachments.Length == 0)
+        {
+            return false;
+        }
+
+        if (!await this.SubmitContentAsync(text, submittedAttachments, targetQueueId, ct))
+        {
+            return false;
+        }
+
+        // Never overwrite edits made while the owner was deciding the mutation.
+        var draftUnchanged = this.draftVersion == submittedVersion
+            && string.Equals(this.InputText, input, StringComparison.Ordinal);
+        this.RemoveSubmittedAttachments(submittedAttachments, removePlaceholderText: !draftUnchanged);
+        if (draftUnchanged)
+        {
+            this.InputText = input.Substring(clampedCaret);
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Runs the shared submit pipeline for <paramref name="text"/> (slash-command
+    /// interception on the default composer, history commit, queue append, attachments)
+    /// without clearing the input box — the caller decides what the box becomes.
+    /// </summary>
+    private async Task<bool> SubmitContentAsync(
+        string text,
+        IReadOnlyList<AIContent> submittedAttachments,
+        string targetQueueId,
+        CancellationToken ct)
+    {
+        if (this.IsDefaultComposer && this.RequireSlashCommandRouting &&
+            text.StartsWith('/') && this.SlashCommandInterceptorAsync is null)
+        {
+            this.SetSubmissionFeedback("Slash commands will be available when startup completes. Your draft was preserved.");
             return false;
         }
 
@@ -334,12 +488,11 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
         // composers are used to append steering messages; slash commands are not applicable there.
         if (this.IsDefaultComposer
             && text.StartsWith('/')
-            && this.attachments.Count == 0
+            && submittedAttachments.Count == 0
             && this.SlashCommandInterceptorAsync is { } interceptor)
         {
             this.ResetHistoryNavigation();
-            this.InputText = string.Empty;
-            _ = interceptor(text);
+            await interceptor(text);
             return true;
         }
 
@@ -349,17 +502,20 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
             contents.Add(new TextContent(text));
         }
 
-        contents.AddRange(this.attachments);
+        contents.AddRange(submittedAttachments);
+        var result = await this.parent.AppendToQueueAsync(targetQueueId, contents, ct);
+        if (result.Status != AgentInputQueueCommandStatus.Applied)
+        {
+            return false;
+        }
+
         this.CommitToHistory(text);
-        this.parent.AppendToQueue(targetQueue, contents);
-        this.InputText = string.Empty;
-        this.ClearAttachments();
         this.IsFormattedMode = false;
         if (!this.IsDefaultComposer)
         {
-            this.parent.HideQueueComposer(targetQueue);
+            this.HideOwnerComposerAction?.Invoke();
+            this.parent.HideQueueComposer(targetQueueId);
         }
-
         return true;
     }
 
@@ -373,6 +529,11 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
         return false;
     }
 
+    public Task<bool> SubmitToMostRecentQueueAsync(CancellationToken ct = default) =>
+        this.IsDefaultComposer
+            ? this.parent.SubmitToMostRecentQueueAsync(ct)
+            : Task.FromResult(false);
+
     public bool SubmitToNewQueue()
     {
         if (this.IsDefaultComposer)
@@ -383,6 +544,11 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
         return false;
     }
 
+    public Task<bool> SubmitToNewQueueAsync(CancellationToken ct = default) =>
+        this.IsDefaultComposer
+            ? this.parent.SubmitToNewQueueAsync(ct)
+            : Task.FromResult(false);
+
     public void CreateNewQueue()
     {
         if (this.IsDefaultComposer)
@@ -390,6 +556,12 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
             this.parent.CreateNewQueue();
         }
     }
+
+    public Task CreateNewQueueAsync(CancellationToken ct = default) =>
+        this.IsDefaultComposer ? this.parent.CreateNewQueueAsync(ct) : Task.CompletedTask;
+
+    private Task SetQueueImmediacyAsync(QueueImmediacyOption option) =>
+        this.parent.SetQueueImmediacyAsync(this.targetQueueId, option.Value);
 
     public void ToggleHoldAllQueues()=> this.parent.ToggleHoldAllQueues();
 
@@ -399,7 +571,6 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
 
     public void Dispose()
     {
-        this.targetQueue.Changed -= this.OnTargetQueueChanged;
         this.completionsCts?.Cancel();
         this.completionsCts?.Dispose();
         this.completionsCts = null;
@@ -408,6 +579,7 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
 
     private void OnInputTextChanged(string text)
     {
+        this.SetSubmissionFeedback(null);
         this.completionsCts?.Cancel();
         this.completionsCts?.Dispose();
         this.completionsCts = null;
@@ -543,13 +715,37 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
         this.RaisePropertyChanged(nameof(this.AttachmentPreviews));
     }
 
-    private void OnTargetQueueChanged(object? sender, EventArgs e)
+    private void RemoveSubmittedAttachments(
+        IReadOnlyList<AIContent> submittedAttachments,
+        bool removePlaceholderText)
+    {
+        foreach (var submittedAttachment in submittedAttachments)
+        {
+            var index = this.attachments.FindIndex(
+                attachment => ReferenceEquals(attachment, submittedAttachment));
+            if (index < 0)
+            {
+                continue;
+            }
+
+            var placeholder = this.RemoveAttachmentAt(index);
+            if (removePlaceholderText)
+            {
+                this.InputText = this.RemovePlaceholderText(this.InputText, placeholder);
+            }
+        }
+
+        this.RaisePropertyChanged(nameof(this.HasAttachments));
+        this.RaisePropertyChanged(nameof(this.AttachmentPreviews));
+    }
+
+    public void RefreshQueueState()
     {
         this.RaisePropertyChanged(nameof(this.SelectedImmediacyOption));
     }
 
-    private void SetQueueImmediacy(QueueImmediacyOption option)
-    {
-        this.parent.SetQueueImmediacy(this.targetQueue, option.Value);
-    }
+    private AgentInputQueueSnapshot TargetQueueSnapshot
+        => this.parent.TryGetQueueSnapshot(this.targetQueueId, out var snapshot)
+            ? snapshot
+            : throw new InvalidOperationException($"Queue '{this.targetQueueId}' is no longer available.");
 }

@@ -56,6 +56,19 @@ public class SecretModelTests
         }
     }
 
+    [Theory]
+    [InlineData("ISecretUseDialogHost")]
+    [InlineData("SecretUseDialogInput")]
+    [InlineData("SecretUseDialogResult")]
+    [InlineData("SecretUseDialogRow")]
+    [InlineData("OAuthSecretSource")]
+    public void RetiredModalAndOAuthMarkerTypesAreAbsent(string name) =>
+        Assert.Null(typeof(SecretSource).Assembly.GetType("Phantom.Workspaces.Llm.Secrets." + name));
+
+    [Fact]
+    public void RetiredOAuthSourceDiscriminatorFailsClosed() =>
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<SecretSource>("""{"$type":"oauth"}"""));
+
     [Fact]
     public void CredentialStoreSecretSource_ExposesCredentialName()
     {

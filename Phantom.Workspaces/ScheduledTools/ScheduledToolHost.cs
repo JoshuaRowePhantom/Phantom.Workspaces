@@ -31,8 +31,21 @@ public sealed class ScheduledToolHost
     private readonly ILogger<ScheduledToolHost> logger;
     private readonly HashSet<EntityId> runningRelationships = new();
     private readonly Dictionary<EntityId, RunningScheduledTool> runningExecutions = new();
-    private readonly Dictionary<EntityId, CancellationTokenSource> runningCancellations = new();
+    private readonly Dictionary<EntityId, RunningCancellation> runningCancellations = new();
+    private readonly HashSet<Task> inFlightRuns = new();
     private readonly object runningLock = new();
+
+    // Lifetime state is protected by runningLock; callbacks and disposal must run outside it.
+    private sealed class RunningCancellation(EntityId relationshipId, CancellationTokenSource source)
+    {
+        public EntityId RelationshipId { get; } = relationshipId;
+
+        public CancellationTokenSource Source { get; } = source;
+
+        public int CancellationLeases { get; set; }
+
+        public bool Retired { get; set; }
+    }
 
     public ScheduledToolHost(
         IDataAccessLayer dataAccessLayer,
@@ -53,6 +66,11 @@ public sealed class ScheduledToolHost
     /// <summary>Raised whenever the set of currently-running scheduled tools changes.</summary>
     public event EventHandler? RunningExecutionsChanged;
 
+    // Test observers run outside host locks to coordinate cancellation/completion interleavings.
+    internal Action? CancellationSnapshotAcquired { get; set; }
+
+    internal Action<EntityId>? ExecutionCancellationDisposed { get; set; }
+
     /// <summary>A snapshot of the scheduled tools currently running on this host.</summary>
     public IReadOnlyList<RunningScheduledTool> GetRunningExecutions()
     {
@@ -67,8 +85,11 @@ public sealed class ScheduledToolHost
         => this.registry.TryGetTool(toolType, out tool!);
 
     /// <summary>
-    /// Evaluates all tool-relationships targeting the host and runs the tools whose schedules are
-    /// due. Returns the number of tools that ran.
+    /// Evaluates all tool-relationships targeting the host and dispatches the tools whose schedules
+    /// are due. Each due tool runs as its own tracked <see cref="Task"/>, so a long-lived (blocking)
+    /// tool never starves the others; the method returns the number of tools <em>dispatched</em> this
+    /// tick without awaiting their completion. The <c>runningRelationships</c> guard prevents a
+    /// relationship whose previous run is still in flight from being dispatched again.
     /// </summary>
     public async Task<int> RunDueToolsAsync(
         EntityId hostEntityId,
@@ -87,7 +108,7 @@ public sealed class ScheduledToolHost
 
         var relationships = await this.DiscoverToolRelationshipsForHostAsync(hostEntityId, cancellationToken).ConfigureAwait(false);
 
-        var ranCount = 0;
+        var dispatchedCount = 0;
         foreach (var relationship in relationships)
         {
             // A relationship that is individually paused is skipped even when its schedule is due.
@@ -96,7 +117,9 @@ public sealed class ScheduledToolHost
                 continue;
             }
 
-            // Do not start a relationship that is already running.
+            // Do not start a relationship that is already running. The guard is cleared in the run
+            // task's continuation (see DispatchRun), so it stays set for the entire lifetime of a
+            // still-running tool and re-dispatch on later ticks is correctly suppressed.
             lock (this.runningLock)
             {
                 if (!this.runningRelationships.Add(relationship.RelationshipId))
@@ -105,6 +128,7 @@ public sealed class ScheduledToolHost
                 }
             }
 
+            var dispatched = false;
             try
             {
                 if (!await this.IsDueAsync(relationship, now, cancellationToken).ConfigureAwait(false))
@@ -115,21 +139,91 @@ public sealed class ScheduledToolHost
                 // Mark the start before launching so the next evaluation sees the new last-started.
                 await this.UpdateLastStartedAsync(relationship.RelationshipId, now, cancellationToken).ConfigureAwait(false);
 
-                if (await this.RunToolAsync(relationship, hostEntityId, hostNameComponents, cancellationToken).ConfigureAwait(false))
-                {
-                    ranCount++;
-                }
+                // Start the run as its own tracked task; DO NOT await it here, so a long-lived tool
+                // cannot block this loop or the periodic tick.
+                this.DispatchRun(relationship, hostEntityId, hostNameComponents, cancellationToken);
+                dispatched = true;
+                dispatchedCount++;
             }
             finally
             {
-                lock (this.runningLock)
+                // If we did not hand ownership to a run task (not due, or the due/last-started work
+                // threw), release the guard here. When a run was dispatched, its continuation clears
+                // the guard instead.
+                if (!dispatched)
                 {
-                    this.runningRelationships.Remove(relationship.RelationshipId);
+                    lock (this.runningLock)
+                    {
+                        this.runningRelationships.Remove(relationship.RelationshipId);
+                    }
                 }
             }
         }
 
-        return ranCount;
+        return dispatchedCount;
+    }
+
+    // Starts a single tool run on its own task and arranges cleanup once it finishes. The run's
+    // running-state (runningExecutions/runningCancellations) is managed inside RunToolAsync; here we
+    // only track the task for draining and clear the per-relationship de-dup guard on completion.
+    private void DispatchRun(
+        ToolRelationship relationship,
+        EntityId hostEntityId,
+        IReadOnlyList<string> hostNameComponents,
+        CancellationToken cancellationToken)
+    {
+        lock (this.runningLock)
+        {
+            var runTask = Task.Run(() => this.RunToolAsync(relationship, hostEntityId, hostNameComponents, cancellationToken));
+
+            Task tracked = null!;
+            tracked = runTask.ContinueWith(
+                completed =>
+                {
+                    // Observe any fault so a fire-and-forget run never surfaces as an unobserved
+                    // TaskScheduler exception (which would pop a fatal crash dialog). RunToolAsync has
+                    // already logged and recorded the failure; a cancelled run has no Exception.
+                    if (completed.Exception is { } exception)
+                    {
+                        this.logger.LogError(exception, "Scheduled tool run faulted; continuing.");
+                    }
+
+                    lock (this.runningLock)
+                    {
+                        this.runningRelationships.Remove(relationship.RelationshipId);
+                        this.inFlightRuns.Remove(tracked);
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+
+            this.inFlightRuns.Add(tracked);
+        }
+    }
+
+    /// <summary>
+    /// Awaits every scheduled-tool run currently in flight on this host, including their cleanup
+    /// continuations. Individual run faults and cancellations are already observed and recorded by the
+    /// run tasks, so this never throws. Intended for graceful drain and deterministic tests.
+    /// </summary>
+    public async Task WaitForRunningExecutionsAsync()
+    {
+        while (true)
+        {
+            Task[] tasks;
+            lock (this.runningLock)
+            {
+                tasks = this.inFlightRuns.ToArray();
+            }
+
+            if (tasks.Length == 0)
+            {
+                return;
+            }
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -138,15 +232,44 @@ public sealed class ScheduledToolHost
     /// </summary>
     public void StopAllRunningExecutions()
     {
-        CancellationTokenSource[] sources;
+        RunningCancellation[] cancellations;
         lock (this.runningLock)
         {
-            sources = this.runningCancellations.Values.ToArray();
+            cancellations = this.runningCancellations.Values.ToArray();
+            foreach (var cancellation in cancellations)
+            {
+                cancellation.CancellationLeases++;
+            }
         }
 
-        foreach (var source in sources)
+        try
         {
-            source.Cancel();
+            this.CancellationSnapshotAcquired?.Invoke();
+            foreach (var cancellation in cancellations)
+            {
+                cancellation.Source.Cancel();
+            }
+        }
+        finally
+        {
+            // Release every lease, even when a callback throws before later entries are visited.
+            var readyForDisposal = new List<RunningCancellation>();
+            lock (this.runningLock)
+            {
+                foreach (var cancellation in cancellations)
+                {
+                    cancellation.CancellationLeases--;
+                    if (cancellation.Retired && cancellation.CancellationLeases == 0)
+                    {
+                        readyForDisposal.Add(cancellation);
+                    }
+                }
+            }
+
+            foreach (var cancellation in readyForDisposal)
+            {
+                this.DisposeCancellation(cancellation);
+            }
         }
     }
 
@@ -268,14 +391,16 @@ public sealed class ScheduledToolHost
             return false;
         }
 
-        var executionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var handle = await this.resultWriter.StartAsync(hostNameComponents, toolType, cancellationToken).ConfigureAwait(false);
-        this.AddRunningExecution(relationship.RelationshipId, toolType, hostNameComponents, executionCancellation);
         var hostLabel = string.Join(" / ", hostNameComponents);
-        this.logger.LogInformation("Scheduled tool {Tool} starting on host {Host}.", toolType, hostLabel);
         var stopwatch = Stopwatch.StartNew();
+        var executionCancellation = new RunningCancellation(
+            relationship.RelationshipId,
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken));
         try
         {
+            this.AddRunningExecution(relationship.RelationshipId, toolType, hostNameComponents, executionCancellation);
+            this.logger.LogInformation("Scheduled tool {Tool} starting on host {Host}.", toolType, hostLabel);
             // Route via a registered executor when one can handle the target client instance (e.g.
             // a reverse-tunnel or forward-HTTP executor for a remote machine).
             var targetInstanceId = hostEntityId.ToString();
@@ -290,7 +415,7 @@ public sealed class ScheduledToolHost
                             ToolEntityId = relationship.ToolEntityId.ToString(),
                             TargetClientInstance = targetInstanceId,
                         },
-                        executionCancellation.Token).ConfigureAwait(false);
+                        executionCancellation.Source.Token).ConfigureAwait(false);
 
                     stopwatch.Stop();
                     this.logger.LogInformation(
@@ -316,7 +441,7 @@ public sealed class ScheduledToolHost
                 return false;
             }
 
-            var executionContext = await this.CreateExecutionContextAsync(relationship, hostEntityId, executionCancellation.Token).ConfigureAwait(false);
+            var executionContext = await this.CreateExecutionContextAsync(relationship, hostEntityId, executionCancellation.Source.Token).ConfigureAwait(false);
             if (executionContext is null)
             {
                 stopwatch.Stop();
@@ -359,7 +484,7 @@ public sealed class ScheduledToolHost
         }
         finally
         {
-            this.RemoveRunningExecution(relationship.RelationshipId);
+            this.RemoveRunningExecution(executionCancellation);
         }
     }
 
@@ -650,7 +775,7 @@ public sealed class ScheduledToolHost
         EntityId relationshipId,
         string toolType,
         IReadOnlyList<string> hostNameComponents,
-        CancellationTokenSource executionCancellation)
+        RunningCancellation executionCancellation)
     {
         lock (this.runningLock)
         {
@@ -665,22 +790,33 @@ public sealed class ScheduledToolHost
         this.RunningExecutionsChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private void RemoveRunningExecution(EntityId relationshipId)
+    private void RemoveRunningExecution(RunningCancellation executionCancellation)
     {
         bool removed;
-        CancellationTokenSource? executionCancellation;
+        bool disposeCancellation;
         lock (this.runningLock)
         {
-            removed = this.runningExecutions.Remove(relationshipId);
-            this.runningCancellations.Remove(relationshipId, out executionCancellation);
+            removed = this.runningExecutions.Remove(executionCancellation.RelationshipId);
+            this.runningCancellations.Remove(executionCancellation.RelationshipId);
+            executionCancellation.Retired = true;
+            disposeCancellation = executionCancellation.CancellationLeases == 0;
         }
 
-        executionCancellation?.Dispose();
+        if (disposeCancellation)
+        {
+            this.DisposeCancellation(executionCancellation);
+        }
 
         if (removed)
         {
             this.RunningExecutionsChanged?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    private void DisposeCancellation(RunningCancellation cancellation)
+    {
+        cancellation.Source.Dispose();
+        this.ExecutionCancellationDisposed?.Invoke(cancellation.RelationshipId);
     }
 
     private async Task<WorkspaceToolExecutionContext?> CreateExecutionContextAsync(

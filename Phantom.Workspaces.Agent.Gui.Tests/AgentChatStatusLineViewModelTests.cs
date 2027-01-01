@@ -1,10 +1,12 @@
 using Avalonia.Headless.XUnit;
+using Avalonia.Threading;
 using System.Reflection;
 using AgentSchema;
 using Microsoft.Extensions.AI;
 using Phantom.Workspaces.Agent.Gui;
 using Phantom.Workspaces.Agent.Gui.ViewModels;
 using Phantom.Workspaces.Llm;
+using Phantom.Workspaces.Llm.SlashCommands;
 
 using Phantom.Workspaces.Testing.Gui;
 
@@ -42,13 +44,86 @@ public sealed class AgentChatStatusLineViewModelTests
     }
 
     [AvaloniaFact]
+    public async Task ModelDisplay_AfterModelChange_ShowsEffectiveModel()
+    {
+        var modelClient = new ModelTestChatClient("gpt-4o");
+        await using var chat = await CreateModelChatAsync(modelClient);
+        using var loggerFactory = new ObservableLoggerFactory();
+        await using var agentViewModel = new AgentViewModel(chat, "test-agent", "", loggerFactory, TaskScheduler.Default);
+        using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
+        var details = new AgentChatDetailsViewModel(agentViewModel);
+        var changedProperties = new List<string?>();
+        var changedDetailProperties = new List<string?>();
+        agentViewModel.PropertyChanged += (_, e) => changedProperties.Add(e.PropertyName);
+        details.PropertyChanged += (_, e) => changedDetailProperties.Add(e.PropertyName);
+
+        await modelClient.SetModelIdAsync("gpt-5.6-sol", CancellationToken.None);
+
+        Assert.Equal("gpt-5.6-sol", agentViewModel.ModelId);
+        Assert.Equal("gpt-5.6-sol", statusLine.ModelDisplay);
+        Assert.Contains(nameof(AgentViewModel.ModelId), changedProperties);
+        Assert.Contains(nameof(AgentViewModel.ModelProvider), changedProperties);
+        Assert.Contains(nameof(AgentChatDetailsViewModel.ModelId), changedDetailProperties);
+        Assert.Contains(nameof(AgentChatDetailsViewModel.ModelProvider), changedDetailProperties);
+    }
+
+    [AvaloniaFact]
+    public async Task ExecuteModelCommand_WhenModelChanges_UpdatesStatusLineModelDisplay()
+    {
+        var modelClient = new ModelTestChatClient("gpt-4o");
+        await using var chat = await CreateModelChatAsync(modelClient);
+        using var loggerFactory = new ObservableLoggerFactory();
+        await using var agentViewModel = new AgentViewModel(chat, "test-agent", "", loggerFactory, TaskScheduler.Default);
+        using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
+        var handler = new CopilotSdkModelSlashCommandHandler(modelClient);
+
+        await handler.ExecuteAsync(
+            new SlashCommandContext { AgentChat = chat },
+            "gpt-5.6-sol",
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("gpt-5.6-sol", chat.CurrentModelId);
+        Assert.Equal("gpt-5.6-sol", statusLine.ModelDisplay);
+    }
+
+    [AvaloniaFact]
+    public async Task ModelChanged_RaisedOnBackgroundThread_MarshalsModelNotificationToUiThread()
+    {
+        var modelClient = new ModelTestChatClient("gpt-4o");
+        await using var chat = await CreateModelChatAsync(modelClient);
+        using var loggerFactory = new ObservableLoggerFactory();
+        await using var agentViewModel = new AgentViewModel(chat, "test-agent", "", loggerFactory, TaskScheduler.Default);
+        var notification = new TaskCompletionSource<(bool OnUiThread, string ModelId)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        agentViewModel.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(AgentViewModel.ModelId))
+            {
+                notification.TrySetResult((Dispatcher.UIThread.CheckAccess(), agentViewModel.ModelId));
+            }
+        };
+
+        var raisedFromUiThread = await Task.Run(async () =>
+        {
+            var onUiThread = Dispatcher.UIThread.CheckAccess();
+            await modelClient.SetModelIdAsync("gpt-5.6-sol", TestContext.Current.CancellationToken);
+            return onUiThread;
+        }, TestContext.Current.CancellationToken);
+        var result = await notification.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+        Assert.False(raisedFromUiThread);
+        Assert.True(result.OnUiThread);
+        Assert.Equal("gpt-5.6-sol", result.ModelId);
+    }
+
+    [AvaloniaFact]
     public async Task IsThinking_FollowsRunningItems()
     {
         using var loggerFactory = new ObservableLoggerFactory();
         await using var agentViewModel = new AgentViewModel(CreateChat(CreateAgentDefinition()), "test-agent", "", loggerFactory, TaskScheduler.Default);
         using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
 
-        var runningItem = agentViewModel.AgentChat.CreateRunningItem(new AgentChatHistoryItem
+        var runningItem = agentViewModel.LocalAgentChat.CreateRunningItem(new AgentChatHistoryItem
         {
             Role = ChatRole.Assistant,
             Contents = [new TextContent("thinking")],
@@ -56,7 +131,7 @@ public sealed class AgentChatStatusLineViewModelTests
 
         Assert.True(statusLine.IsThinking);
 
-        agentViewModel.AgentChat.CompleteRunningItem(runningItem, writeToHistory: false);
+        agentViewModel.LocalAgentChat.CompleteRunningItem(runningItem, writeToHistory: false);
 
         Assert.False(statusLine.IsThinking);
     }
@@ -68,12 +143,12 @@ public sealed class AgentChatStatusLineViewModelTests
         await using var agentViewModel = new AgentViewModel(CreateChat(CreateAgentDefinition()), "test-agent", "", loggerFactory, TaskScheduler.Default);
         using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
 
-        SetTokenCountsAndRaiseUsageChanged(agentViewModel.AgentChat, inputTokenCount: 1234, outputTokenCount: null);
+        SetTokenCountsAndRaiseUsageChanged(agentViewModel.LocalAgentChat, inputTokenCount: 1234, outputTokenCount: null);
 
         Assert.Null(statusLine.TokensDisplay);
         Assert.False(statusLine.HasTokens);
 
-        SetTokenCountsAndRaiseUsageChanged(agentViewModel.AgentChat, inputTokenCount: 1234, outputTokenCount: 56);
+        SetTokenCountsAndRaiseUsageChanged(agentViewModel.LocalAgentChat, inputTokenCount: 1234, outputTokenCount: 56);
 
         Assert.Equal("1,234 in / 56 out", statusLine.TokensDisplay);
         Assert.True(statusLine.HasTokens);
@@ -87,7 +162,7 @@ public sealed class AgentChatStatusLineViewModelTests
         using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
 
         SetUsageAndRaiseUsageChanged(
-            agentViewModel.AgentChat,
+            agentViewModel.LocalAgentChat,
             inputTokenCount: 3_602_110,
             outputTokenCount: 19_755,
             cacheReadTokenCount: 3_402_119);
@@ -103,7 +178,7 @@ public sealed class AgentChatStatusLineViewModelTests
         using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
 
         SetUsageAndRaiseUsageChanged(
-            agentViewModel.AgentChat,
+            agentViewModel.LocalAgentChat,
             inputTokenCount: 3_602_110,
             outputTokenCount: 19_755,
             cacheReadTokenCount: 3_402_119,
@@ -120,7 +195,7 @@ public sealed class AgentChatStatusLineViewModelTests
         using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
 
         SetUsageAndRaiseUsageChanged(
-            agentViewModel.AgentChat,
+            agentViewModel.LocalAgentChat,
             inputTokenCount: 1234,
             outputTokenCount: 56);
 
@@ -135,7 +210,7 @@ public sealed class AgentChatStatusLineViewModelTests
         using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
 
         SetUsageAndRaiseUsageChanged(
-            agentViewModel.AgentChat,
+            agentViewModel.LocalAgentChat,
             inputTokenCount: 1234,
             outputTokenCount: 56,
             sessionCostMicroUsd: 1_230_000);
@@ -151,7 +226,7 @@ public sealed class AgentChatStatusLineViewModelTests
         using var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
 
         SetUsageAndRaiseUsageChanged(
-            agentViewModel.AgentChat,
+            agentViewModel.LocalAgentChat,
             inputTokenCount: 1234,
             outputTokenCount: null,
             cacheReadTokenCount: 500,
@@ -215,7 +290,7 @@ public sealed class AgentChatStatusLineViewModelTests
         var statusLine = new AgentChatStatusLineViewModel(agentViewModel);
         statusLine.Dispose();
 
-        agentViewModel.AgentChat.CreateRunningItem(new AgentChatHistoryItem
+        agentViewModel.LocalAgentChat.CreateRunningItem(new AgentChatHistoryItem
         {
             Role = ChatRole.Assistant,
             Contents = [new TextContent("thinking")],
@@ -250,8 +325,22 @@ public sealed class AgentChatStatusLineViewModelTests
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("agentDefinition field was not found.");
         agentDefinitionField.SetValue(agentChat, agentDefinition);
+        if (agentDefinition is not null)
+        {
+            typeof(AgentChat).GetMethod("PublishInformation", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(agentChat, null);
+        }
         return agentChat;
     }
+
+    private static Task<AgentChat> CreateModelChatAsync(ModelTestChatClient client)
+        => AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = CreateAgentDefinition(),
+            ConfiguredStore = new InMemoryAgentPersistenceStore(),
+            ClientOverride = client,
+            DisplayNameOverride = "test-agent",
+        });
 
     private static AgentDefinition CreateAgentDefinition()
         => AgentDefinitionLoader.LoadAgentFromJson(
@@ -275,6 +364,7 @@ public sealed class AgentChatStatusLineViewModelTests
     {
         SetBackingField(agentChat, nameof(AgentChat.TotalInputTokenCount), inputTokenCount);
         SetBackingField(agentChat, nameof(AgentChat.TotalOutputTokenCount), outputTokenCount);
+        SetUsageSnapshot(agentChat, inputTokenCount, outputTokenCount);
 
         var usageChangedField = typeof(AgentChat).GetField(
             "UsageChanged",
@@ -297,6 +387,13 @@ public sealed class AgentChatStatusLineViewModelTests
         SetBackingField(agentChat, nameof(AgentChat.TotalCacheReadTokenCount), cacheReadTokenCount);
         SetBackingField(agentChat, nameof(AgentChat.TotalReasoningTokenCount), reasoningTokenCount);
         SetBackingField(agentChat, nameof(AgentChat.TotalSessionCostMicroUsd), sessionCostMicroUsd);
+        SetUsageSnapshot(
+            agentChat,
+            inputTokenCount,
+            outputTokenCount,
+            cacheReadTokenCount,
+            reasoningTokenCount,
+            sessionCostMicroUsd is long microUsd ? microUsd / 1_000_000.0 : null);
 
         var usageChangedField = typeof(AgentChat).GetField(
             "UsageChanged",
@@ -313,5 +410,63 @@ public sealed class AgentChatStatusLineViewModelTests
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException($"{propertyName} backing field was not found.");
         field.SetValue(agentChat, value);
+    }
+
+    private static void SetUsageSnapshot(
+        AgentChat agentChat,
+        long? inputTokenCount,
+        long? outputTokenCount,
+        long? cacheReadTokenCount = null,
+        long? reasoningTokenCount = null,
+        double? sessionCostUsd = null)
+    {
+        var field = typeof(AgentChat).GetField("usage", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("Usage field was not found.");
+        field.SetValue(agentChat, new Usage
+        {
+            TotalInputTokenCount = inputTokenCount,
+            TotalOutputTokenCount = outputTokenCount,
+            TotalCacheReadTokenCount = cacheReadTokenCount,
+            TotalReasoningTokenCount = reasoningTokenCount,
+            TotalSessionCostUsd = sessionCostUsd,
+        });
+    }
+
+    private sealed class ModelTestChatClient(string modelId) : IChatClient, Phantom.Workspaces.Llm.SlashCommands.IModelSlashCommandClient
+    {
+        private readonly DeterministicTestChatClient inner = new();
+
+        public event EventHandler? ModelChanged;
+
+        public string ModelId { get; private set; } = modelId;
+
+        public Task SetModelIdAsync(string newModelId, CancellationToken cancellationToken)
+        {
+            this.ModelId = newModelId;
+            this.ModelChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<GitHub.Copilot.ModelInfo>> ListModelsAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<GitHub.Copilot.ModelInfo>>([]);
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => this.inner.GetResponseAsync(messages, options, cancellationToken);
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => this.inner.GetStreamingResponseAsync(messages, options, cancellationToken);
+
+        public object? GetService(Type serviceType, object? serviceKey = null)
+            => serviceType == typeof(Phantom.Workspaces.Llm.SlashCommands.IModelSlashCommandClient)
+                ? this
+                : this.inner.GetService(serviceType, serviceKey);
+
+        public void Dispose() => this.inner.Dispose();
     }
 }
