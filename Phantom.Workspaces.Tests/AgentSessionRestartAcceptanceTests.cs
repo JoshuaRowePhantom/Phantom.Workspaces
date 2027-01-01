@@ -130,51 +130,72 @@ public sealed partial class DataAccessAgentSessionRuntimeHostFactoryTests
     public async Task RestartSession_UnpublishedReplacementCleanup_FencesFailureAndRetriesOnlyConfirmedShutdown(
         bool failCleanup, bool failReconciliation)
     {
-        await using var environment = new RestartEnvironment();
-        await using var viewer = await environment.AcquireAsync();
-        var request = new AgentSessionOwnerRestartRequest
-        {
-            CommandId = Guid.NewGuid(),
-            ExpectedRuntime = viewer.RestartIdentity!,
-        };
-        AgentChat? unpublished = null;
+        var environment = new RestartEnvironment();
+        var cleanupFailure = new IOException("Unpublished runtime resource failed to stop.");
         var cleanup = new Mock<IAsyncDisposable>();
         cleanup.Setup(value => value.DisposeAsync()).Returns(() => failCleanup
-            ? ValueTask.FromException(new IOException("Unpublished runtime resource failed to stop."))
+            ? ValueTask.FromException(cleanupFailure)
             : ValueTask.CompletedTask);
-        environment.BeforePublication = replacement =>
+        try
         {
-            environment.BeforePublication = null;
-            unpublished = Assert.IsType<AgentChat>(replacement.Chat);
-            unpublished.RegisterOwnedResource(cleanup.Object);
-            environment.FailNextQuery = failReconciliation;
-            throw new IOException("Registry unavailable before publication.");
-        };
+            await using var viewer = await environment.AcquireAsync();
+            var original = Assert.IsType<AgentChat>(viewer.AgentChat);
+            var request = new AgentSessionOwnerRestartRequest
+            {
+                CommandId = Guid.NewGuid(),
+                ExpectedRuntime = viewer.RestartIdentity!,
+            };
+            AgentChat? unpublished = null;
+            environment.BeforePublication = replacement =>
+            {
+                environment.BeforePublication = null;
+                unpublished = Assert.IsType<AgentChat>(replacement.Chat);
+                unpublished.RegisterOwnedResource(cleanup.Object);
+                environment.FailNextQuery = failReconciliation;
+                throw new IOException("Registry unavailable before publication.");
+            };
 
-        var error = await Record.ExceptionAsync(() => viewer.RestartRuntimeAsync!(request, TestContext.Current.CancellationToken));
-        if (failCleanup || failReconciliation)
-            Assert.NotNull(error);
-        else
-            Assert.Null(error);
-        Assert.NotNull(unpublished);
-        Assert.Equal(!failCleanup, unpublished.IsTerminal);
-        Assert.True(unpublished.InputQueueManager.IsRuntimeHandoff);
-        Assert.Empty(environment.Table.RunningSessions);
-        cleanup.Verify(value => value.DisposeAsync(), Times.Once);
-        var status = await viewer.RestartStatusAsync!(request, TestContext.Current.CancellationToken);
-        Assert.Equal(failCleanup || failReconciliation
-            ? AgentSessionOwnerRestartState.Blocked : AgentSessionOwnerRestartState.Stopped, status!.State);
-
-        var retry = await viewer.RestartRuntimeAsync!(request, TestContext.Current.CancellationToken);
-
-        Assert.Equal(failCleanup || failReconciliation
-            ? AgentSessionOwnerRestartState.Blocked : AgentSessionOwnerRestartState.Succeeded, retry.State);
-        if (failCleanup || failReconciliation)
+            var error = await Record.ExceptionAsync(() => viewer.RestartRuntimeAsync!(request, TestContext.Current.CancellationToken));
+            if (failCleanup)
+                Assert.Contains(cleanupFailure, Assert.IsType<AggregateException>(error).Flatten().InnerExceptions);
+            else if (failReconciliation)
+                Assert.IsType<IOException>(error);
+            else
+                Assert.Null(error);
+            Assert.NotNull(unpublished);
+            Assert.Equal(!failCleanup, unpublished.IsTerminal);
+            Assert.True(unpublished.InputQueueManager.IsRuntimeHandoff);
             Assert.Empty(environment.Table.RunningSessions);
-        else
-            Assert.NotSame(unpublished,
-                (await environment.Registry.TryGetAsync("session", 3, TestContext.Current.CancellationToken))!.Chat);
-        cleanup.Verify(value => value.DisposeAsync(), Times.Once);
+            cleanup.Verify(value => value.DisposeAsync(), Times.Once);
+            var resourceError = await Record.ExceptionAsync(() => unpublished.ResourceCleanupCompletion);
+            if (failCleanup)
+                Assert.Contains(cleanupFailure, Assert.IsType<AggregateException>(resourceError).Flatten().InnerExceptions);
+            else
+                Assert.Null(resourceError);
+            await original.ResourceCleanupCompletion;
+            Assert.True(original.IsTerminal);
+            var status = await viewer.RestartStatusAsync!(request, TestContext.Current.CancellationToken);
+            Assert.Equal(failCleanup || failReconciliation
+                ? AgentSessionOwnerRestartState.Blocked : AgentSessionOwnerRestartState.Stopped, status!.State);
+
+            var retry = await viewer.RestartRuntimeAsync!(request, TestContext.Current.CancellationToken);
+
+            Assert.Equal(failCleanup || failReconciliation
+                ? AgentSessionOwnerRestartState.Blocked : AgentSessionOwnerRestartState.Succeeded, retry.State);
+            if (failCleanup || failReconciliation)
+                Assert.Empty(environment.Table.RunningSessions);
+            else
+                Assert.NotSame(unpublished,
+                    (await environment.Registry.TryGetAsync("session", 3, TestContext.Current.CancellationToken))!.Chat);
+            cleanup.Verify(value => value.DisposeAsync(), Times.Once);
+        }
+        finally
+        {
+            // Restart already reported the failure and kept the owner fenced.
+            await environment.DisposeAsync();
+            await environment.ChatFactory.DisposeAsync();
+            cleanup.Verify(value => value.DisposeAsync(), Times.Once);
+        }
     }
 
     [Theory]

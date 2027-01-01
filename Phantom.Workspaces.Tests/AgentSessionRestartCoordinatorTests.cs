@@ -392,6 +392,57 @@ public sealed partial class DataAccessAgentSessionRuntimeHostFactoryTests
     }
 
     [Fact]
+    public async Task RestartSession_ObserveDuringRecoveredOwnershipCleanup_ReceivesStoppedOutcome()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var originalHost = new RestartEnvironment();
+        await using var viewer = await originalHost.AcquireAsync();
+        var request = new AgentSessionOwnerRestartRequest
+        {
+            CommandId = Guid.NewGuid(),
+            ExpectedRuntime = viewer.RestartIdentity!,
+        };
+        originalHost.FailStartup = true;
+        Assert.Equal(AgentSessionOwnerRestartState.Stopped, (await viewer.RestartRuntimeAsync!(request, ct)).State);
+        await originalHost.DisposeAsync();
+
+        await using var recovered = new RestartEnvironment(originalHost.Store, originalHost.Persisted);
+        recovered.Time.Advance(TimeSpan.FromSeconds(31));
+        recovered.FailStartup = true;
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        recovered.AfterUpdateAsync = async update =>
+        {
+            var data = Assert.Single(update.Changes).Data!.Value;
+            if (data.TryGetProperty("restart-operations", out var journal) &&
+                journal.GetRawText().Contains("Replacement ownership cleanup", StringComparison.Ordinal) &&
+                saved.TrySetResult())
+                await release.Task;
+        };
+        var restarting = recovered.RuntimeFactory.RestartAsync(request, recovered.Registry, ct);
+        try
+        {
+            await saved.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.True(await recovered.RuntimeFactory.IsRestartCleanupUnconfirmedAsync(
+                request.ExpectedRuntime.AgentSessionId, request.ExpectedRuntime.OwnershipGeneration, ct));
+            await using var observer = recovered.RuntimeFactory.ObserveRestartAsync(request.ExpectedRuntime, ct)
+                .GetAsyncEnumerator(ct);
+            Assert.True(await observer.MoveNextAsync());
+            Assert.Equal(AgentSessionOwnerRestartState.Committed, observer.Current!.State);
+            release.TrySetResult();
+            var result = await restarting.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(AgentSessionOwnerRestartState.Stopped, result.State);
+            Assert.True(await observer.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), ct));
+            Assert.Equal(result, observer.Current);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await restarting;
+        }
+    }
+
+    [Fact]
     public async Task RestartSession_RealOwnerFactory_FreshHostRecoversPersistedStoppedCheckpoint()
     {
         var originalHost = new RestartEnvironment();
@@ -598,6 +649,7 @@ public sealed partial class DataAccessAgentSessionRuntimeHostFactoryTests
         internal RemoteAgentSessionRuntimeRegistry Registry { get; }
         internal AgentChatFactory ChatFactory { get; }
         internal RemoteAgentSessionHost Host { get; }
+        internal DataAccessAgentSessionRuntimeHostFactory RuntimeFactory { get; }
         private readonly TransportPeerIdentityProvider peerIdentities = new();
         private readonly TransportRegistry listeners = new();
         private readonly LocalTransportFactory localTransportFactory;
@@ -731,12 +783,12 @@ public sealed partial class DataAccessAgentSessionRuntimeHostFactoryTests
                 persistence.Object, services, foregroundScheduler ?? TaskScheduler.Default);
             this.Table = new RunningAgentChatTable(this.ChatFactory);
             this.Registry = new RemoteAgentSessionRuntimeRegistry(this.Time);
-            var runtimeFactory = new DataAccessAgentSessionRuntimeHostFactory(
+            this.RuntimeFactory = new DataAccessAgentSessionRuntimeHostFactory(
                 this.Layer.Object, this.Table, new AgentSessionRuntimeContextFactory(null), this.Time, services);
             this.Host = new RemoteAgentSessionHost(
                 new AgentSessionAttachAuthorizer(this.Layer.Object, this.Registry),
                 new RestartPublicationRegistry(this.Registry, replacement => this.BeforePublication?.Invoke(replacement)),
-                runtimeFactory);
+                this.RuntimeFactory);
             var peer = new TransportPeerIdentity
             {
                 AuthenticationScheme = "local-workspace-session",

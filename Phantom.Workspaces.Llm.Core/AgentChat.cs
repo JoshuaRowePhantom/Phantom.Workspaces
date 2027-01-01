@@ -1,6 +1,7 @@
 using AgentSchema;
 using System.Collections;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Linq;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
@@ -212,6 +213,7 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
     // Creation-failure tests inspect these exact owner tasks instead of relying on the
     // process-global UnobservedTaskException event and finalizer timing.
     internal Task CreationDriverForTesting => this.creationDriver;
+    internal Task ResourceCleanupCompletion => this.disposalFinished.Task;
     internal Task ProcessTaskForTesting => this.processTask;
 
     internal AgentChat(InternalCreateAgentChatRequest request)
@@ -307,17 +309,21 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
         TaskCompletionSource<AgentChat> creation,
         Action<AgentChat>? onConstructed)
     {
+        var timing = new InitializationTiming(chat.logger);
         Exception failure;
         try
         {
-            AgentChatAcquisitionProgress.OnConstructed(chat, chat.request.AgentSessionId);
+            timing.Advance("client-setup");
             onConstructed?.Invoke(chat);
-            await chat.InitializeAsync();
+            AgentChatAcquisitionProgress.OnConstructed(chat, chat.request.AgentSessionId);
+            await chat.InitializeAsync(timing);
+            timing.Finish("completed");
             creation.TrySetResult(chat);
             return;
         }
         catch (Exception exception)
         {
+            timing.Finish(exception is OperationCanceledException ? "cancelled" : "failed");
             failure = exception;
         }
 
@@ -327,16 +333,16 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
         chat.historyPopulated.TrySetCanceled(cancellationToken);
 
         Exception? cleanupFailure = null;
-        if (Interlocked.Exchange(ref chat.disposeStarted, 1) == 0)
+        try
         {
-            try
-            {
-                await chat.DisposeCoreAsync(awaitCreation: false);
-            }
-            catch (Exception exception)
-            {
-                cleanupFailure = exception;
-            }
+            // If another disposer owns cleanup it is waiting for creation to settle.
+            // Do not join it here; the factory joins ResourceCleanupCompletion separately.
+            if (Interlocked.Exchange(ref chat.disposeStarted, 1) == 0)
+                await chat.CompleteResourceCleanupAsync(markTerminal: false, awaitCreation: false);
+        }
+        catch (Exception exception)
+        {
+            cleanupFailure = exception;
         }
 
         if (cleanupFailure is not null)
@@ -367,7 +373,39 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
         return cancellation.CancellationToken;
     }
 
-    private async Task InitializeAsync()
+    private sealed class InitializationTiming(ILogger logger)
+    {
+        private string? stage;
+        private long started;
+
+        public void Advance(string next)
+        {
+            this.Finish("completed");
+            this.stage = next;
+            this.started = Stopwatch.GetTimestamp();
+            this.Log(next, "started", 0);
+        }
+
+        public void Finish(string outcome)
+        {
+            if (this.stage is not { } current)
+                return;
+            this.stage = null;
+            this.Log(current, outcome, Stopwatch.GetElapsedTime(this.started).TotalMilliseconds);
+        }
+
+        private void Log(string current, string outcome, double elapsedMs)
+        {
+            try
+            {
+                logger.LogInformation("Agent initialization stage {Stage}; outcome {Outcome}; elapsedMs {ElapsedMs}",
+                    current, outcome, elapsedMs);
+            }
+            catch (Exception) { } // Diagnostic sinks must not determine runtime ownership.
+        }
+    }
+
+    private async Task InitializeAsync(InitializationTiming timing)
     {
        using var initializationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
            this.request.CancellationToken,
@@ -377,6 +415,7 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
        PersistedAgent? restoredAgent = null;
        if (!string.IsNullOrWhiteSpace(this.request.AgentSessionId))
        {
+           timing.Advance("source-restore");
            restoredAgent = await this.request.ConfiguredStore.RestoreAsync(
                new RestoreRequest
                {
@@ -385,6 +424,7 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
                initializationToken);
        }
 
+       timing.Advance("runtime-setup");
        var restoredAgentDefinitionJson = restoredAgent.HasValue ? restoredAgent.Value.AgentDefinitionJson : null;
        var restoredAgentSessionJson = restoredAgent.HasValue ? restoredAgent.Value.AgentSessionJson : null;
 
@@ -588,6 +628,7 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
        }
 
        var resolvedAgentSessionId = this.persistenceProvider.ExtractAgentSessionId(frameworkSession);
+       timing.Advance("history-read");
        var persistedMessages = await this.request.ConfiguredStore.ReadMessagesAsync(
            new ReadMessagesRequest { AgentSessionId = resolvedAgentSessionId },
            initializationToken);
@@ -613,6 +654,7 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
        // the processing loop starts, so it never races the loop.
        async Task RunSessionInitAsync()
        {
+           timing.Advance("foreground-history");
            var sessionInitItem = this.CreateRunningItem(new AgentChatHistoryItem
            {
                Role = AgentChatHistoryItem.DiagnosticChatRole,
@@ -642,6 +684,7 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
 
                if (!string.IsNullOrWhiteSpace(this.request.AgentSessionId))
                {
+                   timing.Advance("restored-children");
                    await this.RestoreSubAgentsAsync(initializationToken);
                }
 
@@ -677,7 +720,9 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
            }
        }
 
+       timing.Advance("foreground-admission");
        await this.RunOnForegroundAsync(RunSessionInitAsync);
+       timing.Advance("runtime-ready");
 
        // Tool initialization mutates running items (one per toolset / MCP server) and must be
        // serialized with the processing loop on the foreground scheduler (issue #1068). Only
@@ -2133,9 +2178,14 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
             return;
         }
 
+        await this.CompleteResourceCleanupAsync(markTerminal, awaitCreation: true).ConfigureAwait(false);
+    }
+
+    private async Task CompleteResourceCleanupAsync(bool markTerminal, bool awaitCreation)
+    {
         try
         {
-            await this.DisposeCoreAsync(awaitCreation: true).ConfigureAwait(false);
+            await this.DisposeCoreAsync(awaitCreation).ConfigureAwait(false);
             if (markTerminal)
                 Volatile.Write(ref this.disposalCompleted, 1);
             this.disposalFinished.TrySetResult();
