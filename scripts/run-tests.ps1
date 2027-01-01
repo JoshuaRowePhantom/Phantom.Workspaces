@@ -20,7 +20,9 @@ param(
     [Parameter()]
     [switch] $IncludeIntegration,
     [Parameter()]
-    [switch] $NoBuild
+    [switch] $NoBuild,
+    [Parameter()]
+    [switch] $StopOnFirstFailure
 )
 
 $ErrorActionPreference = 'Stop'
@@ -141,9 +143,19 @@ foreach ($partition in $executionPlan)
         Add-Content -Path $TestResultsPath -Encoding utf8
     $partitionArgs = @($dotnetArgs) + @($partition.Target, '--blame-hang', '--blame-hang-timeout', $partition.HangTimeout)
     if ($partition.Filter) { $partitionArgs += @('--filter', $partition.Filter) }
+    if ($StopOnFirstFailure) { $partitionArgs += @('--', 'xUnit.StopOnFail=true', 'xUnit.PrintMaxStringLength=0') }
     Invoke-WithDotNetPathOptOut { & dotnet @partitionArgs 2>&1 } |
         Tee-Object -FilePath $TestResultsPath -Append | Out-Null
-    if ($LASTEXITCODE -ne 0) { $dotnetExitCode = $LASTEXITCODE }
+    if ($LASTEXITCODE -ne 0)
+    {
+        $dotnetExitCode = $LASTEXITCODE
+        if ($StopOnFirstFailure)
+        {
+            "Stopped after failed partition '$($partition.Name)'; later partitions were not started." |
+                Add-Content -Path $TestResultsPath -Encoding utf8
+            break
+        }
+    }
 }
 $rawOutput = Get-Content -Path $TestResultsPath
 

@@ -48,16 +48,18 @@ public sealed class RunTestsScriptLintTests
     }
 
     [Theory]
-    [InlineData("Completed", 3, 3, 0, 0, false, false, 0)]
-    [InlineData("Failed", 3, 2, 1, 1, false, false, 1)]
-    [InlineData("Failed", 3, 3, 0, 1, false, false, 1)]
-    [InlineData("Aborted", 3, 3, 0, 1, false, false, 1)]
-    [InlineData("Aborted", 0, 0, 0, 1, false, false, 1)]
-    [InlineData("Aborted", 0, 0, 0, 1, true, false, 1)]
-    [InlineData("Completed", 3, 3, 0, 0, false, true, 1)]
+    [InlineData("Completed", 3, 3, 0, 0, false, false, 0, false)]
+    [InlineData("Failed", 3, 2, 1, 1, false, false, 1, false)]
+    [InlineData("Failed", 3, 3, 0, 1, false, false, 1, false)]
+    [InlineData("Aborted", 3, 3, 0, 1, false, false, 1, false)]
+    [InlineData("Aborted", 0, 0, 0, 1, false, false, 1, false)]
+    [InlineData("Aborted", 0, 0, 0, 1, true, false, 1, false)]
+    [InlineData("Completed", 3, 3, 0, 0, false, true, 1, false)]
+    [InlineData("Failed", 3, 2, 1, 1, false, false, 1, true)]
+    [InlineData("Completed", 3, 3, 0, 0, false, false, 0, true)]
     public async Task StockRunner_AccountsOnlyEmittedOriginalsAndFailsClosed(
         string outcome, int executed, int passed, int failed, int nativeExit,
-        bool benignEmptyMatch, bool buildError, int expectedExit)
+        bool benignEmptyMatch, bool buildError, int expectedExit, bool stopOnFirstFailure)
     {
         await using var fixture = new MxcRepositoryTestSupport.TestDirectory();
         string Trx(string result, int count, int successes, int failures) =>
@@ -82,6 +84,7 @@ public sealed class RunTestsScriptLintTests
         File.WriteAllText(harness, $$"""
             # Synthetic native output for behavioral tests; not an acceptance run.
             function global:dotnet {
+                if ($args -contains 'xUnit.StopOnFail=true') { 'synthetic fail-fast enabled' }
                 if (($args -join ' ') -like '*FullyQualifiedName!=*') {
                     'Results File: {{ordinary}}'
                     'Results File: {{ordinary}}'
@@ -93,7 +96,7 @@ public sealed class RunTestsScriptLintTests
                     $global:LASTEXITCODE = 0
                 }
             }
-            & '{{script}}' -NoBuild -Mode full -TestProject '{{target}}' -TestResultsPath '{{log}}'
+            & '{{script}}' -NoBuild -Mode full -TestProject '{{target}}' -TestResultsPath '{{log}}' {{(stopOnFirstFailure ? "-StopOnFirstFailure" : "")}}
             exit $LASTEXITCODE
             """);
         var result = await MxcRepositoryTestSupport.InvokeAsync(
@@ -101,8 +104,13 @@ public sealed class RunTestsScriptLintTests
         Assert.True(expectedExit == result.ExitCode,
             $"Expected synthetic runner exit {expectedExit}; actual {result.ExitCode}.\n{result.StandardOutput}\n{result.StandardError}");
         var output = File.ReadAllText(log);
-        Assert.Contains($"Executed : {executed + 1}", output);
-        Assert.Contains($"Passed   : {passed + 1}", output);
+        var skippedColdPartition = stopOnFirstFailure && nativeExit != 0;
+        var coldCount = skippedColdPartition ? 0 : 1;
+        Assert.Equal(stopOnFirstFailure, output.Contains("synthetic fail-fast enabled", StringComparison.Ordinal));
+        Assert.Equal(skippedColdPartition, output.Contains("later partitions were not started", StringComparison.Ordinal));
+        Assert.Equal(!skippedColdPartition, output.Contains($"Results File: {cold}", StringComparison.Ordinal));
+        Assert.Contains($"Executed : {executed + coldCount}", output);
+        Assert.Contains($"Passed   : {passed + coldCount}", output);
         Assert.Contains($"Failed   : {failed}", output);
         Assert.True(File.Exists(dump));
         if (benignEmptyMatch)
