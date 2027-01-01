@@ -463,14 +463,19 @@ internal sealed partial class McpOAuthCredentialAccessExecutor :
                 return selectedIssuer;
             },
             TokenCache = cache,
-            AuthorizationRedirectDelegate = async (authorizationUri, callbackUri, cancellation) =>
+            AuthorizationCallbackHandler = async (context, cancellation) =>
             {
-                if (!string.Equals(callbackUri.ToString(), binding.RedirectUri.ToString(), StringComparison.Ordinal))
+                if (!string.Equals(context.RedirectUri.ToString(), binding.RedirectUri.ToString(), StringComparison.Ordinal))
                     throw new InvalidOperationException("OAuth callback binding does not match the approved attempt.");
-                await using var attempt = new McpOAuthAttempt(this.browserLauncher, authorizationUri, binding, operation);
+                await using var attempt = new McpOAuthAttempt(this.browserLauncher, context.AuthorizationUri, binding, operation);
                 await attempt.Ready.ConfigureAwait(false);
                 var callback = await attempt.ExecuteAsync(commitContext.InteractionPermit, cancellation).ConfigureAwait(false);
-                return System.Web.HttpUtility.ParseQueryString(callback.Query)["code"];
+                if (!McpOAuthAttempt.TryReadQueryValue(callback, "code", out var code) || string.IsNullOrEmpty(code) ||
+                    !McpOAuthAttempt.TryReadQueryValue(callback, "state", out var state) || string.IsNullOrEmpty(state) ||
+                    !McpOAuthAttempt.TryReadQueryValue(callback, "iss", out var issuer) || issuer == "")
+                    throw new InvalidOperationException("OAuth authorization response is invalid.");
+
+                return new AuthorizationResult { Code = code, State = state, Iss = issuer };
             },
         };
         try
