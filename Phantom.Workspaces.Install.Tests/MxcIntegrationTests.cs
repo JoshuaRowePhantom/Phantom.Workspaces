@@ -605,19 +605,22 @@ public sealed class MxcRuntimePayloadTests
         int validatorProcessId;
         int childProcessId = 0;
 
+        // Keep synthetic capture evidence independently of the payload and process fixtures
+        // until the retirement and cleanup assertions have passed.
+        var evidence = new MxcRepositoryTestSupport.TestDirectory();
         try
         {
             using var fixture = new MxcRepositoryTestSupport.TestDirectory();
             using var payload = new MxcRepositoryTestSupport.TestDirectory();
             using var artifacts = new MxcRepositoryTestSupport.TestDirectory();
-            var evidenceDirectory = Path.Combine(fixture.Path, "native-evidence");
+            var evidenceDirectory = Path.Combine(evidence.Path, "native-evidence");
             if (evidenceFailure)
                 File.WriteAllText(evidenceDirectory, "deliberately blocks evidence directory creation");
             var capturedBeforeCleanup = false;
             string? captureScript = null;
             if (departedCaptureTarget)
             {
-                captureScript = Path.Combine(fixture.Path, "departed-capture-target.ps1");
+                captureScript = Path.Combine(evidence.Path, "departed-capture-target.ps1");
                 var collector = Path.Combine(MxcRepositoryTestSupport.Root.FullName,
                     "scripts", "capture-owned-timeout-evidence.ps1");
                 File.WriteAllText(captureScript, $$"""
@@ -793,13 +796,20 @@ public sealed class MxcRuntimePayloadTests
             AssertReleased(observer, ProcessRunnerWindowsResource.StandardOutputPipe, 2);
             AssertReleased(observer, ProcessRunnerWindowsResource.StandardErrorPipe, 2);
         }
+        catch
+        {
+            Console.Error.WriteLine($"Synthetic timeout evidence preserved at {evidence.Path}");
+            throw;
+        }
         finally
         {
             release.Set();
         }
 
-        Assert.False(Directory.Exists(payloadPath));
-        Assert.False(Directory.Exists(artifactsPath));
+        Assert.False(Directory.Exists(payloadPath), $"Payload remains; capture evidence: {evidence.Path}");
+        Assert.False(Directory.Exists(artifactsPath), $"Artifacts remain; capture evidence: {evidence.Path}");
+        await evidence.DisposeAsync();
+        Assert.False(Directory.Exists(evidence.Path));
     }
 
     [Theory]
