@@ -47,7 +47,6 @@ $ProgressPreference = 'SilentlyContinue'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).ProviderPath
 $guiProject = Join-Path $repoRoot 'Phantom.Workspaces\Phantom.Workspaces.csproj'
 $packagingScript = Join-Path $repoRoot 'packaging\zip\New-ReleaseZip.ps1'
-. (Join-Path $PSScriptRoot 'Invoke-WithDotNetPathOptOut.ps1')
 
 function Resolve-Rid
 {
@@ -114,23 +113,29 @@ function Invoke-Publish([string] $version, [string] $rid, [string] $outputDirect
         $publishArgs += @('-p:PublishReadyToRun=false', '-p:EnableCompressionInSingleFile=false')
     }
 
-    $previousCargoTarget = $env:CARGO_TARGET_DIR
-    try
-    {
-        $env:CARGO_TARGET_DIR = $storage.CreateDirectory("c-$version")
-        $use = $storage.AcquireUse('Installer publish exit and output drain')
-        $result = Invoke-WithDotNetPathOptOut {
-            & (Join-Path $PSScriptRoot 'Invoke-StreamingNativeProcess.ps1') -FileName dotnet -ProcessArguments $publishArgs
-        }
-        $use.Dispose()
-        if ($result.ExitCode -ne 0)
-        {
-            throw "dotnet publish failed for version $version ($rid)."
-        }
+    $prepareSeconds = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'cold-publish-test-contract.json') -Raw |
+        ConvertFrom-Json).PrepareSeconds
+    $profile = [Environment]::GetFolderPath('UserProfile')
+    $environment = @{
+        CARGO_TARGET_DIR = $storage.CreateDirectory("c-$version")
+        CARGO_HOME = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $profile '.cargo' }
+        RUSTUP_HOME = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $profile '.rustup' }
+        NUGET_PACKAGES = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $profile '.nuget\packages' }
     }
-    finally
+    foreach ($cache in 'CARGO_HOME', 'RUSTUP_HOME', 'NUGET_PACKAGES')
     {
-        $env:CARGO_TARGET_DIR = $previousCargoTarget
+        $environment[$cache] = [IO.Path]::GetFullPath($environment[$cache], (Get-Location).ProviderPath)
+    }
+    $result = & (Join-Path $repoRoot 'packaging\validate\Invoke-BoundedProcess.ps1') `
+        -FileName dotnet -ProcessArguments $publishArgs -StorageScope $storage `
+        -EnvironmentVariables $environment -TimeoutSeconds $prepareSeconds
+    Write-Host $result.StandardOutput
+    Write-Host $result.StandardError
+    if ($result.ExitCode -ne 0)
+    {
+        Set-Content -LiteralPath ($storage.GetPath("publish-$version.stdout.log")) -Value $result.StandardOutput -ErrorAction Continue
+        Set-Content -LiteralPath ($storage.GetPath("publish-$version.stderr.log")) -Value $result.StandardError -ErrorAction Continue
+        throw "dotnet publish failed for version $version ($rid) with exit code $($result.ExitCode)."
     }
 }
 
