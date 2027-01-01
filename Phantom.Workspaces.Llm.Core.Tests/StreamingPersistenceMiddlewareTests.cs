@@ -632,22 +632,29 @@ public class StreamingPersistenceMiddlewareTests
         Assert.Equal(expected, message.CreatedAt);
     }
 
-    [Fact]
-    public async Task NoToolTurn_FinalAssistantMessage_IsRetainedInPersistedHistory()
+    [Theory]
+    [InlineData(null, "final reply", "final reply")]
+    [InlineData("final ", "final reply", "final reply")]
+    [InlineData("final reply", "final reply", "final reply")]
+    [InlineData("streamed text", "rewritten final", "streamed text")]
+    public async Task NoToolTurn_FinalAssistantMessage_IsRetainedInPersistedHistory(
+        string? streamed, string final, string expectedText)
     {
         // Issue #1103: End-to-end for a plain no-tool turn — the CopilotSdkStreamAdapter now
         // emits a terminal ChatResponseUpdate carrying FinishReason on SessionIdleEvent, so the
         // single assistant message of the turn is treated as stable and persisted. Previously
         // the final message was dropped from persisted history (Count == 1 → stableCount == 0).
         var channel = System.Threading.Channels.Channel.CreateUnbounded<GitHub.Copilot.SessionEvent>();
-        channel.Writer.TryWrite(new GitHub.Copilot.AssistantMessageDeltaEvent
+        if (streamed is not null)
         {
-            AgentId = string.Empty,
-            Data = new GitHub.Copilot.AssistantMessageDeltaData
+            channel.Writer.TryWrite(new GitHub.Copilot.AssistantMessageDeltaEvent
             {
-                DeltaContent = "final reply",
-                MessageId = "msg-1",
-            },
+                Data = new GitHub.Copilot.AssistantMessageDeltaData { DeltaContent = streamed, MessageId = "msg-1" },
+            });
+        }
+        channel.Writer.TryWrite(new GitHub.Copilot.AssistantMessageEvent
+        {
+            Data = new GitHub.Copilot.AssistantMessageData { Content = final, MessageId = "msg-1" },
         });
         channel.Writer.TryWrite(new GitHub.Copilot.SessionIdleEvent
         {
@@ -668,7 +675,7 @@ public class StreamingPersistenceMiddlewareTests
 
         var stored = Assert.Single(spyStore.StoredMessages);
         Assert.Equal(ChatRole.Assistant, stored.Role);
-        Assert.Equal("final reply", GetText(stored));
+        Assert.Equal(expectedText, GetText(stored));
     }
 
     [Fact]
