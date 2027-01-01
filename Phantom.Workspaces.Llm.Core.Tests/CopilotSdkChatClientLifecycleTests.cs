@@ -550,25 +550,53 @@ public sealed partial class CopilotSdkChatClientTests
         await EmitObservedAsync(client, session, LifecycleStart("new-call", 3));
         typeof(CopilotSdkChatClient).GetMethod("RegisterSubAgent", BindingFlags.Instance | BindingFlags.NonPublic)!
             .Invoke(client, ["child", "new-call", child]);
-        SessionEvent terminal = outcome == "cancelled" ? LifecycleFinish("new-call", 4, true) : new SubagentFailedEvent
+        SessionEvent terminal = outcome == "cancelled" ? LifecycleFinish("new-call", 5, true) : new SubagentFailedEvent
         {
-            Id = Guid.NewGuid(), AgentId = "child", Timestamp = LifecycleTime.AddSeconds(4),
+            Id = Guid.NewGuid(), AgentId = "child", Timestamp = LifecycleTime.AddSeconds(5),
             Data = new() { ToolCallId = "new-call", AgentName = "task", AgentDisplayName = "Task", Error = "synthetic" },
         };
-        await EmitObservedAsync(client, session, terminal);
+        var receiver = (CopilotSubAgentChatClient)chat.GetService(typeof(ICopilotSubAgentReceiver))!;
+        IAsyncEnumerator<ChatResponseUpdate> ReadReceiver(CancellationToken token) =>
+            receiver.GetStreamingResponseAsync([], cancellationToken: token).GetAsyncEnumerator();
+        AgentSubagentFailedException? originalFailure = null;
+        await LifecycleReceiverReader.RunAsync(ReadReceiver, async output =>
+        {
+            var pending = output.StartRead();
+            Assert.False(pending.IsCompleted);
+
+            // Features projects the accepted terminal and ends its receiver in the state observer.
+            // Acknowledging a different invocation must leave this captured read pending.
+            await EmitObservedAsync(client, session, new SubagentFailedEvent
+            {
+                Id = Guid.NewGuid(), AgentId = "child", Timestamp = LifecycleTime.AddSeconds(4),
+                Data = new() { ToolCallId = "call", AgentName = "task", AgentDisplayName = "Task", Error = "stale failure" },
+            });
+            Assert.Equal(AgentChatCompletionState.Running, chat.CompletionState);
+            Assert.False(pending.IsCompleted);
+
+            await EmitObservedAsync(client, session, terminal);
+            await Task.WhenAny(pending).WaitAsync(TimeSpan.FromSeconds(10));
+            if (outcome == "cancelled")
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(output.ObserveReadAsync);
+            else
+            {
+                originalFailure = await Assert.ThrowsAsync<AgentSubagentFailedException>(output.ObserveReadAsync);
+                Assert.Equal("synthetic", originalFailure.Message);
+            }
+        });
         var old = LifecycleTask(GitHub.Copilot.Rpc.TaskStatus.Completed);
         var current = LifecycleTask(new GitHub.Copilot.Rpc.TaskStatus(outcome));
         current.Id = "new-task";
         current.ToolCallId = "new-call";
-        await SnapshotAsync(client, session, 5, evictLatest ? [old] : reverse ? [current, old] : [old, current]);
-        await using (var output = ((CopilotSubAgentChatClient)chat.GetService(typeof(ICopilotSubAgentReceiver))!)
-            .GetStreamingResponseAsync([]).GetAsyncEnumerator())
+        await SnapshotAsync(client, session, 6, evictLatest ? [old] : reverse ? [current, old] : [old, current]);
+        await LifecycleReceiverReader.RunAsync(ReadReceiver, async output =>
         {
-            var finished = output.MoveNextAsync();
-            Assert.True(finished.IsCompleted);
-            if (outcome == "cancelled") await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await finished);
-            else await Assert.ThrowsAsync<AgentSubagentFailedException>(async () => await finished);
-        }
+            Assert.True(output.StartRead().IsCompleted);
+            if (outcome == "cancelled")
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(output.ObserveReadAsync);
+            else
+                Assert.Same(originalFailure, await Assert.ThrowsAsync<AgentSubagentFailedException>(output.ObserveReadAsync));
+        });
         await chat.WaitForLifecyclePersistenceAsync();
         Assert.Equal(outcome, (await store.RestoreAsync(new() { AgentSessionId = chat.AgentSessionId }))!.Value.SubAgentLifecycleState);
         await using var restored = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
