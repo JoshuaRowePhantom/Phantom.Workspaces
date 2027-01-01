@@ -64,6 +64,35 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
+    [Theory]
+    [InlineData("https://authority.test/", true)]
+    [InlineData("https://other.test/", false)]
+    [InlineData(null, false)]
+    public async Task McpOAuthExecutor_AdvertisedIssuer_MustMatchBeforeTokenExchange(string? issuer, bool succeeds)
+    {
+        await using var fixture = new Fixture();
+        fixture.Server.AdvertisesCallbackIssuer = true;
+        fixture.Browser.CallbackIssuer = issuer;
+        var token = TestContext.Current.CancellationToken;
+        var acquisition = fixture.Broker.AcquireAsync(fixture.Request(), token);
+        await fixture.AllowAsync();
+        var result = await acquisition.WaitAsync(TimeSpan.FromSeconds(20), token);
+        await fixture.Browser.Callback!;
+        if (succeeds)
+        {
+            await using var credential = Assert.IsType<AccessSucceeded<McpCredentialUseResult>>(result).Result;
+            Assert.Equal(1, fixture.Server.TokenRequests);
+            Assert.Equal(1, fixture.Store.Writes);
+        }
+        else
+        {
+            Assert.Equal(AccessErrorCode.ProviderFailure, Assert.IsType<AccessFailed<McpCredentialUseResult>>(result).ErrorCode);
+            Assert.Equal(0, fixture.Server.TokenRequests);
+            Assert.Equal(0, fixture.Store.Writes);
+        }
+        Assert.Equal(1, fixture.Browser.OpenCount);
+    }
+
     [Fact]
     public async Task McpOAuthExecutor_ConfiguredCallback_UsesSameLiteralRedirectAndPkce()
     {
@@ -590,6 +619,7 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
 
     internal sealed class Browser(List<string> events) : ISystemBrowserLauncher
     {
+        internal string? CallbackIssuer { get; set; }
         internal int OpenCount { get; private set; }
         internal bool Block { get; set; }
         internal Task? Callback { get; private set; }
@@ -615,8 +645,9 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
             var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
             var registered = query["redirect_uri"]!;
             var separator = registered.Contains('?') ? '&' : '?';
+            var issuer = this.CallbackIssuer is { } value ? $"&iss={Uri.EscapeDataString(value)}" : "";
             var redirect = McpOAuthCallbackTemplate.LiteralUri(
-                $"{registered}{separator}code=private-code&state={Uri.EscapeDataString(query["state"]!)}");
+                $"{registered}{separator}code=private-code&state={Uri.EscapeDataString(query["state"]!)}{issuer}");
             if (this.Block)
             {
                 await this.Continue.Task.WaitAsync(TestContext.Current.CancellationToken);
@@ -656,6 +687,7 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
 
     internal sealed class Server(List<string> events)
     {
+        internal bool AdvertisesCallbackIssuer { get; set; }
         internal string AccessToken { get; set; } = "private-access";
         internal string? Subject { get; set; } = "private-stable-account";
         internal bool ExposePrincipalMetadata { get; set; } = true;
@@ -681,6 +713,7 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
                 return Json(JsonSerializer.Serialize(new
                 {
                     issuer = "https://authority.test/",
+                    authorization_response_iss_parameter_supported = this.AdvertisesCallbackIssuer,
                     authorization_endpoint = "https://authority.test/authorize",
                     token_endpoint = "https://authority.test/token",
                     userinfo_endpoint = this.ExposePrincipalMetadata ? "https://authority.test/userinfo" : null,
@@ -741,9 +774,13 @@ public sealed partial class McpOAuthCredentialAccessExecutorTests
                 {
                     return new HttpResponseMessage(HttpStatusCode.Accepted);
                 }
-                return document.RootElement.GetProperty("method").GetString() == "initialize"
-                    ? Json($$$$"""{"jsonrpc":"2.0","id":{{{{identifier.GetRawText()}}}},"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}}""")
-                    : Json($$$$"""{"jsonrpc":"2.0","id":{{{{identifier.GetRawText()}}}},"result":{"tools":[]}}""");
+                return document.RootElement.GetProperty("method").GetString() switch
+                {
+                    // This fixture models a legacy MCP server, which does not implement discovery.
+                    "server/discover" => Json($$$$"""{"jsonrpc":"2.0","id":{{{{identifier.GetRawText()}}}},"error":{"code":-32601,"message":"Method not found"}}"""),
+                    "initialize" => Json($$$$"""{"jsonrpc":"2.0","id":{{{{identifier.GetRawText()}}}},"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}}"""),
+                    _ => Json($$$$"""{"jsonrpc":"2.0","id":{{{{identifier.GetRawText()}}}},"result":{"tools":[]}}"""),
+                };
             }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         }

@@ -35,10 +35,12 @@ public sealed class McpTransportFactoryTests
         Assert.Equal(0, broker.Calls);
     }
 
-    [Fact]
-    public async Task McpTransportFactory_OAuth_UsesTypedBrokerAndOperationBoundedSessionWithoutSdkOptions()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task McpTransportFactory_OAuth_UsesTypedBrokerAndOperationBoundedSessionWithoutSdkOptions(bool modern)
     {
-        var broker = new Broker();
+        var broker = new Broker { ModernMcpServer = modern };
         var lineage = new CredentialUseLineage
         {
             Session = CredentialIdentityFactory.CreateLineageIdentifier("session", "test-session"),
@@ -65,6 +67,9 @@ public sealed class McpTransportFactoryTests
         Assert.DoesNotContain("private", broker.McpRequest.Requestor.SafeDisplayName, StringComparison.Ordinal);
 
         await using var client = await McpClient.CreateAsync(transport, cancellationToken: CancellationToken.None);
+        Assert.Empty(await client.ListToolsAsync(cancellationToken: CancellationToken.None));
+        Assert.Equal(modern ? new[] { "server/discover", "tools/list" }
+            : new[] { "server/discover", "initialize", "tools/list" }, broker.Sessions[0].Requests);
         Assert.True(broker.Sessions[0].Uses > 0);
         Assert.Equal(broker.Sessions[0].Uses, broker.Sessions[0].Sends);
         await client.DisposeAsync();
@@ -618,6 +623,7 @@ public sealed class McpTransportFactoryTests
         internal McpOAuthCredentialUseRequest? McpRequest { get; private set; }
         internal EntraCredentialAccessResult? EntraResult { get; private set; }
         internal List<Session> Sessions { get; } = [];
+        internal bool ModernMcpServer { get; init; }
         public Task<AccessOutcome<TResult>> AcquireAsync<TResult>(AccessRequest<TResult> request, CancellationToken cancellationToken)
             where TResult : IAccessResult
         {
@@ -631,7 +637,7 @@ public sealed class McpTransportFactoryTests
             if (request is McpOAuthCredentialUseRequest mcp)
             {
                 this.McpRequest = mcp;
-                var session = new Session();
+                var session = new Session(this.ModernMcpServer);
                 this.Sessions.Add(session);
                 var result = new McpCredentialUseResult
                 {
@@ -696,9 +702,10 @@ public sealed class McpTransportFactoryTests
             ValueTask.FromResult(new UserAuthorizationRequestIdentifier { Value = Guid.NewGuid() });
     }
 
-    private sealed class Session : IMcpCredentialUseSession
+    private sealed class Session(bool modern) : IMcpCredentialUseSession
     {
         private bool active;
+        internal List<string> Requests { get; } = [];
         internal int Uses { get; private set; }
         internal int Sends { get; private set; }
         internal int Disposals { get; private set; }
@@ -717,11 +724,22 @@ public sealed class McpTransportFactoryTests
             if (request.Method == HttpMethod.Delete) { return new HttpResponseMessage(HttpStatusCode.NoContent); }
             using var document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
             if (!document.RootElement.TryGetProperty("id", out var identifier)) { return new HttpResponseMessage(HttpStatusCode.Accepted); }
+            var method = document.RootElement.GetProperty("method").GetString()!;
+            this.Requests.Add(method);
+            var result = method switch
+            {
+                "server/discover" when modern => """{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}""",
+                "initialize" when !modern => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}""",
+                "tools/list" => modern ? """{"tools":[],"ttlMs":0,"cacheScope":"private"}""" : """{"tools":[]}""",
+                _ => null,
+            };
+            var response = result is null
+                ? $$$"""{"jsonrpc":"2.0","id":{{{identifier.GetRawText()}}},"error":{"code":-32601,"message":"Method not found"}}"""
+                : $$"""{"jsonrpc":"2.0","id":{{identifier.GetRawText()}},"result":{{result}}}""";
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 RequestMessage = request,
-                Content = new StringContent($$$$"""{"jsonrpc":"2.0","id":{{{{identifier.GetRawText()}}}},"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"test","version":"1"}}}""",
-                    Encoding.UTF8, "application/json"),
+                Content = new StringContent(response, Encoding.UTF8, "application/json"),
             };
         }
         public ValueTask DisposeAsync() { this.Disposals++; return ValueTask.CompletedTask; }

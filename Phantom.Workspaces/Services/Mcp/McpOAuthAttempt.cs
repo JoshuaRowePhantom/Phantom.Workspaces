@@ -243,7 +243,7 @@ internal sealed class McpOAuthAttempt : IAsyncDisposable
         this.onClosed?.Invoke(this);
     }
 
-    private static bool TryReadQueryValue(Uri uri, string name, out string? value)
+    internal static bool TryReadQueryValue(Uri uri, string name, out string? value)
     {
         value = null;
         foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
