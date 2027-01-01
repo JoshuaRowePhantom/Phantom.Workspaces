@@ -1,5 +1,7 @@
 using System.Runtime.InteropServices;
 using Phantom.Workspaces.Testing.Processes;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
@@ -89,6 +91,22 @@ public sealed class WindowsChildProcessTestHarnessTests
         Assert.True(result.ProcessHandleClosed);
         Assert.True(result.ThreadHandleClosed);
         Assert.Equal("0xC000013A", result.UnsignedNtStatus);
+    }
+
+    [Theory]
+    [InlineData(WindowsProbeScenario.NormalChild)]
+    [InlineData(WindowsProbeScenario.TimeoutTree)]
+    public async Task WindowsChildProcessHarness_CanceledObservationStillRetiresActualProcessAndReaders(WindowsProbeScenario scenario)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var expected = TempDirectory.ForTest("expected-owner");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            WindowsChildProcessTestHarness.RunAsync(Request(scenario), new CancellationToken(true)));
+        var path = Assert.Single(Directory.GetDirectories(Path.GetDirectoryName(expected.Path)!, "windows-probe"));
+        var scope = TestStorageBroker.GetOwnedScope(path);
+        var domainChild = scope.CreateDirectory("retirement-proof");
+        TestStorageBroker.DeleteOwnedDirectory(domainChild);
+        Assert.False(Directory.Exists(domainChild));
     }
 
     private static WindowsChildProcessProbeRequest Request(WindowsProbeScenario scenario) => new()

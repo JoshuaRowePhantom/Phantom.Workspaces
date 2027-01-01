@@ -1,0 +1,13 @@
+<Project>
+  <Target Name="GetTestHelperOutputPathWithAppHost"
+          DependsOnTargets="GetTargetPath"
+          Returns="@(_TestHelperOutputPathWithAppHost)">
+    <Error Condition="'$(UseAppHost)' != 'true'"
+           Text="A test helper must produce a native apphost." />
+    <ItemGroup>
+      <_TestHelperOutputPathWithAppHost Include="$(TargetPath)">
+        <NativeAppHostPath>$(TargetDir)$(AssemblyName)$(_NativeExecutableExtension)</NativeAppHostPath>
+      </_TestHelperOutputPathWithAppHost>
+    </ItemGroup>
+  </Target>
+</Project>

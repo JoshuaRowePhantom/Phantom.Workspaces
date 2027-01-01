@@ -270,31 +270,4 @@ public sealed class FilesystemMcpToolServiceTests
     private static FilesystemMcpToolService CreateService()
         => new(new InMemoryFilesystemEditStore());
 
-    private sealed class FileSandbox : IDisposable
-    {
-        public FileSandbox()
-        {
-            this.RootPath = Path.Combine(Path.GetTempPath(), "pw-fs-tests-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(this.RootPath);
-        }
-
-        public string RootPath { get; }
-
-        public string WriteFile(string relativePath, string content)
-        {
-            var fullPath = Path.Combine(this.RootPath, relativePath);
-            var directory = Path.GetDirectoryName(fullPath) ?? this.RootPath;
-            Directory.CreateDirectory(directory);
-            File.WriteAllText(fullPath, content.Replace("\n", Environment.NewLine, StringComparison.Ordinal));
-            return fullPath;
-        }
-
-        public void Dispose()
-        {
-            if (Directory.Exists(this.RootPath))
-            {
-                Directory.Delete(this.RootPath, recursive: true);
-            }
-        }
-    }
 }

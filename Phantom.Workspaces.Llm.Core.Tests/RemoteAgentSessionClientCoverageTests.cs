@@ -11,7 +11,7 @@ namespace Phantom.Workspaces.Llm.Tests;
 public sealed partial class RemoteAgentSessionClientTests
 {
     [Fact]
-    public async Task GetStatusAsync_UnauthorizedOrMissing_ReturnsUnavailableWithoutMetadata()
+    public async Task GetStatusAsync_UnauthorizedReturnsUnavailable_ButUnexpectedFrameAndMissingStatusFailSafely()
     {
         static AgentSessionStatusRequest Request(ITransport transport) => new()
         {
@@ -38,14 +38,16 @@ public sealed partial class RemoteAgentSessionClientTests
         {
             Snapshot = AgentSessionProtocolCodecTests.Snapshot(),
         }));
-        Assert.Equal(AgentSessionRemoteStatus.Unavailable,
-            await RemoteAgentSessionClient.GetStatusAsync(Request(metadataBearingDenial)));
+        var unexpected = await Assert.ThrowsAsync<RemoteAgentStatusException>(
+            () => RemoteAgentSessionClient.GetStatusAsync(Request(metadataBearingDenial)));
+        Assert.Equal("status-unexpected-frame", unexpected.ReasonCode);
         Assert.True(metadataBearingDenial.ChannelDisposed);
 
         var missing = new TestTransport();
         missing.CompleteServer();
-        Assert.Equal(AgentSessionRemoteStatus.Unavailable,
-            await RemoteAgentSessionClient.GetStatusAsync(Request(missing)));
+        var missingError = await Assert.ThrowsAsync<RemoteAgentStatusException>(
+            () => RemoteAgentSessionClient.GetStatusAsync(Request(missing)));
+        Assert.Equal("status-transport-failure", missingError.ReasonCode);
         Assert.True(missing.ChannelDisposed);
     }
 
@@ -108,6 +110,41 @@ public sealed partial class RemoteAgentSessionClientTests
         Assert.Equal(AgentSessionProtocolCodecTests.Open().AttachmentToken, open.GetProperty("attachment-token").GetString());
         Assert.Equal(1, open.GetProperty("replay-cursor").GetProperty("sequence").GetInt64());
         Assert.Equal(2, client.LastAppliedCursor!.Value.Sequence);
+    }
+
+    [Fact]
+    public async Task ReconnectAsync_LateOpenCompletionCannotEraseFollowingCarrierLossEligibility()
+    {
+        await using var transport = new ReconnectTransport();
+        await using var client = await ConnectAsync(transport);
+        var lost = Channel.CreateUnbounded<bool>();
+        client.UnexpectedlyDisconnected += (_, _) => lost.Writer.TryWrite(true);
+        transport.Complete(0);
+        await lost.Reader.ReadAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.BeforeOpenCompletionAsync = async () => { entered.TrySetResult(); await release.Task; };
+        var first = client.ReconnectAsync();
+        try
+        {
+            await transport.SendAsync(1, Frame(2, new BusyChangedEvent { IsBusy = true }));
+            await entered.Task;
+            transport.Complete(1);
+            await lost.Reader.ReadAsync();
+            Assert.False(first.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            client.BeforeOpenCompletionAsync = null;
+        }
+        await first;
+        var second = client.ReconnectAsync();
+        if (second.IsCompleted) await second;
+        Assert.Equal(3, transport.Opens.Count);
+        await transport.SendAsync(2, Frame(3, new BusyChangedEvent { IsBusy = false }));
+        await second;
+        Assert.Equal(3, client.LastAppliedCursor!.Value.Sequence);
     }
 
     [Fact]

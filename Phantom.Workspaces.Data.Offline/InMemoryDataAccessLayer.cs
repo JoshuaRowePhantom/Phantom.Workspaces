@@ -208,6 +208,9 @@ public sealed class InMemoryDataAccessLayer : IDataAccessLayer
         return Volatile.Read(ref this.currentState);
     }
 
+    internal static InMemoryDataAccessLayer FromSnapshot(IEnumerable<EntitySnapshot> snapshots, TimeProvider timeProvider)
+        => new(timeProvider: timeProvider) { currentState = State.FromSnapshot(snapshots) };
+
     private sealed record EntityVersion
     {
         public required Timestamp Timestamp { get; init; }
@@ -259,6 +262,38 @@ public sealed class InMemoryDataAccessLayer : IDataAccessLayer
             return new State(
                 new StateSnapshot(ImmutableDictionary<EntityId, EntityState>.Empty),
                 0);
+        }
+
+        internal static State FromSnapshot(IEnumerable<EntitySnapshot> snapshots)
+        {
+            var entities = ImmutableDictionary.CreateBuilder<EntityId, EntityState>();
+            var relationships = new Dictionary<EntityId, HashSet<EntityId>>();
+            foreach (var snapshot in snapshots)
+            {
+                entities[snapshot.EntityId] = EntityState.Empty with
+                {
+                    Versions = ImmutableList.Create(new EntityVersion
+                    {
+                        Timestamp = snapshot.ModifiedTime,
+                        ConcurrencyTag = snapshot.ConcurrencyTag!.Value,
+                        Data = snapshot.Data is { } data ? JsonDocument.Parse(data.GetRawText()) : null,
+                        EntityNames = ExtractEntityNames(snapshot.Data),
+                        EntityTypeNames = ExtractEntityTypeNames(snapshot.Data),
+                    }),
+                };
+                foreach (var participant in ExtractRelatedEntityIds(snapshot.Data))
+                {
+                    if (!relationships.TryGetValue(participant, out var identifiers))
+                        relationships.Add(participant, identifiers = new());
+                    identifiers.Add(snapshot.EntityId);
+                }
+            }
+            foreach (var (participant, identifiers) in relationships)
+                entities[participant] = entities.GetValueOrDefault(participant, EntityState.Empty) with
+                {
+                    ParticipatingRelationshipIds = identifiers.ToImmutableHashSet(),
+                };
+            return new State(new StateSnapshot(entities.ToImmutable()), 0);
         }
 
         public Task<ExportResult> ExportAsync(

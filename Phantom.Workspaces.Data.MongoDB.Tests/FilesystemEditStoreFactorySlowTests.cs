@@ -23,10 +23,14 @@ public sealed class FilesystemEditStoreFactorySlowTests
             collectionName: MongoDbTestDatabaseFixture.FilesystemEditCollectionName,
             containerName: this.fixture.ConnectionDefinition.ContainerName,
             dataDirectory: this.fixture.ConnectionDefinition.DataDirectory,
-            hostPort: MongoDbTestDatabaseFixture.HostPort);
+            hostPort: this.fixture.ConnectionDefinition.HostPort);
 
-        var store = await FilesystemEditStoreFactory.CreateAsync(connectionDefinition.ToJson(), CancellationToken.None);
+        var store = await FilesystemEditStoreFactory.CreateAsync(connectionDefinition.ToJson(),
+            this.fixture.Database.Client, CancellationToken.None);
 
         Assert.IsType<MongoDbFilesystemEditStore>(store);
+        var id = await store.StoreEditAsync("owned-path", "before", "after", false, "update");
+        Assert.Equal("after", (await store.GetEditAsync(id))!.ModifiedContent);
+        Assert.NotNull(this.fixture.Database.Client);
     }
 }

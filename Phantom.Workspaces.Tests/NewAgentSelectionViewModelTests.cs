@@ -16,7 +16,7 @@ namespace Phantom.Workspaces.Tests;
 /// manifest, refreshes+persists parameter rows on manifest change, and on confirm launches the agent
 /// session, dismisses itself, relates the workspace to the new agent session, and saves the workspace.
 /// </summary>
-public sealed class NewAgentSelectionViewModelTests
+public sealed class NewAgentSelectionViewModelTests : MainGuiTest
 {
     private const string WorkspaceEntityId = "e1462001-0000-4000-8000-000000000001";
     private const string EchoManifestEntityId = "e1462010-0000-4000-8000-000000000010";

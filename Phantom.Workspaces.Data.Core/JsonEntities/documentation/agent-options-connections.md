@@ -116,3 +116,30 @@ The `CopilotByokOptions` record carries the factory-resolved connection facts fo
 | `ApiKey` | string? | null | API key for the custom endpoint (resolved from the connection `apiKey`). |
 
 Note: `CopilotByokOptions` is not expressed directly in the agent JSON schema — it is derived by `AgentFactory` from the provider string and connection, or supplied programmatically via test infrastructure.
+
+### Remote BYOK provider boundary
+
+When a Copilot model has a non-local `model.options.additionalProperties.executor`, BYOK endpoint,
+key, headers, and provider configuration are never serialized into the split-session transport.
+Set `model.options.additionalProperties.remoteProvider` to an opaque reference such as
+`worker-byok`. The worker reads provider metadata from its own process environment:
+
+| Worker variable | Required | Meaning |
+|---|---|---|
+| `PHANTOM_COPILOT_PROVIDER_WORKER_BYOK_TYPE` | yes | `openai` or `azure`. |
+| `PHANTOM_COPILOT_PROVIDER_WORKER_BYOK_BASE_URL` | yes | Absolute worker-local HTTP(S) endpoint. |
+| `PHANTOM_COPILOT_PROVIDER_WORKER_BYOK_API_KEY` | yes | Worker-local credential acquired separately through the host access broker. |
+| `PHANTOM_COPILOT_PROVIDER_WORKER_BYOK_WIRE_API` | no | Wire API; defaults to `chat-completions`. |
+| `PHANTOM_COPILOT_PROVIDER_WORKER_BYOK_WIRE_MODEL` | no | Wire model override. |
+
+The reference is uppercased and `-` / `.` become `_` when constructing variable names. The metadata
+catalog never reads the API key. The exact host access broker acquires it through an environment-only
+stored-secret request, requiring release authorization before the worker creates or starts its SDK
+client. Each later SDK use revalidates the same independently owned credential lease; forgetting
+authorization or replacing the credential requires an explicit new acquisition.
+
+Unknown, malformed, or incompletely configured references, missing host authorization services, and
+denied credential access fail closed. An explicit provider reference never falls back to native SDK
+authentication. Without a provider reference, native SDK/CLI-owned authentication remains separate
+and no Phantom credential is exported. Headers are not supported by this remote provider catalog;
+there is no credential-bearing provider resolver override.

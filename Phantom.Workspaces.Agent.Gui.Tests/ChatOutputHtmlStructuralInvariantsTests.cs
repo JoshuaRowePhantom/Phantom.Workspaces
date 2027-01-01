@@ -22,11 +22,16 @@ namespace Phantom.Workspaces.Agent.Gui.Tests;
 /// </summary>
 public sealed class ChatOutputHtmlStructuralInvariantsTests
 {
-    private sealed record Operation(string Kind, string Path, ChatOutputUpdateLocation Location, string Content);
+    private sealed record Operation(string Kind, string Path, ChatOutputUpdateLocation Location, string Content,
+        ChatOutputToolContentPatch? ToolPatch = null, ChatOutputContentMove? Move = null);
 
     private sealed class RecordingSink : IChatOutputHtmlSink
     {
         public List<Operation> Operations { get; } = [];
+        public void PatchToolContent(ChatOutputToolContentPatch patch)
+            => this.Operations.Add(new("patch", patch.Path, ChatOutputUpdateLocation.Replace, patch.BodyHtml, patch));
+        public void MoveContent(ChatOutputContentMove move)
+            => this.Operations.Add(new("move", move.Path, ChatOutputUpdateLocation.Append, "", Move: move));
 
         public void UpdateContent(string path, ChatOutputUpdateLocation location, string content)
             => this.Operations.Add(new Operation("update", path, location, content));
@@ -50,6 +55,330 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
 
     private static AgentChatHistoryItem ToolResultMessage(string callId)
         => new() { Role = ChatRole.Tool, Contents = [new FunctionResultContent(callId, "result")] };
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutput_PlaceholderBetweenGroupedCallsReceivesText_PreservesEncounterOrder()
+    {
+        var item = new AgentChatRunningItem { AssistantRunId = "parent-run" };
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel([], new ObservableCollection<AgentChatRunningItem> { item }, () => true, sink);
+        await model.HistoryLoaded;
+        item.Items.Add(ToolCallMessage("read", "c1") with { AssistantRunId = item.AssistantRunId });
+        item.Items.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, AssistantRunId = item.AssistantRunId });
+        item.Items.Add(ToolCallMessage("write", "c2") with { AssistantRunId = item.AssistantRunId });
+        item.Items.Add(ToolResultMessage("c1"));
+        item.Items.Add(ToolResultMessage("c2"));
+        var root = MiniDom.CreateShellRoot();
+        await ReplayOperationsAsync(root, sink, model);
+        sink.Operations.Clear();
+        item.Items[1] = TextMessage(ChatRole.Assistant, "parent reply") with { AssistantRunId = item.AssistantRunId };
+        await ReplayOperationsAsync(root, sink, model);
+        var runId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
+        var ids = root.AllIds().ToList();
+        Assert.True(ids.IndexOf(runId + "-group-0") < ids.IndexOf(runId + "-msg-1"));
+        Assert.True(ids.IndexOf(runId + "-msg-1") < ids.IndexOf(runId + "-group-2"));
+        Assert.Equal(ids.Count, ids.Distinct().Count());
+        Assert.Contains(sink.Operations, operation => operation.Content.Contains("result", StringComparison.Ordinal));
+        Assert.Null(root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-0", 0) + "-result"));
+        Assert.Null(root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-2", 0) + "-result"));
+        Assert.NotNull(root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-3", 0)));
+        Assert.NotNull(root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-4", 0)));
+        Assert.True(ids.IndexOf(runId + "-msg-1") < ids.IndexOf(runId + "-msg-3"));
+        Assert.True(ids.IndexOf(runId + "-msg-3") < ids.IndexOf(runId + "-msg-4"));
+        sink.Operations.Clear();
+        item.Items[1] = TextMessage(ChatRole.Assistant, " ") with { AssistantRunId = item.AssistantRunId };
+        await ReplayOperationsAsync(root, sink, model);
+        Assert.Null(root.FindById(runId + "-msg-1"));
+        Assert.Null(root.FindById(runId + "-group-2"));
+        Assert.NotNull(root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-2", 0)));
+        Assert.NotNull(root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-0", 0) + "-result"));
+        Assert.NotNull(root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-2", 0) + "-result"));
+        Assert.Null(root.FindById(runId + "-msg-3"));
+        Assert.Null(root.FindById(runId + "-msg-4"));
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ResultOwnership_MultipleRemovalsKeepDomFlagsGroupsAndOrderConsistent()
+    {
+        var item = new AgentChatRunningItem { AssistantRunId = "parent-run" };
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel([], new ObservableCollection<AgentChatRunningItem> { item }, () => true, sink);
+        await model.HistoryLoaded;
+        item.Items.Add(ToolCallMessage("read", "c1") with { AssistantRunId = item.AssistantRunId });
+        item.Items.Add(TextMessage(ChatRole.Assistant, "prose"));
+        item.Items.Add(ToolResultMessage("c1") with { AssistantRunId = item.AssistantRunId });
+        item.Items.Add(ToolCallMessage("write", "c2") with { AssistantRunId = item.AssistantRunId });
+        item.Items.Add(ToolResultMessage("c2") with { AssistantRunId = item.AssistantRunId });
+        var root = MiniDom.CreateShellRoot();
+        await ReplayOperationsAsync(root, sink, model);
+        var runId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, 0);
+        var firstResultId = ChatOutputHtmlRenderer.ContentId(runId + "-msg-0", 0) + "-result";
+        var secondResultId = ChatOutputHtmlRenderer.ContentId(runId + "-msg-3", 0) + "-result";
+        var firstCall = root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-0", 0) + "-call");
+        var secondCall = root.FindById(ChatOutputHtmlRenderer.ContentId(runId + "-msg-3", 0) + "-call");
+        Assert.NotNull(firstCall);
+        Assert.NotNull(secondCall);
+        Assert.NotNull(root.FindById(runId + "-msg-2"));
+        sink.Operations.Clear();
+        item.Items.RemoveAt(1);
+        await ReplayOperationsAsync(root, sink, model);
+        Assert.Null(root.FindById(runId + "-msg-2"));
+        Assert.NotNull(root.FindById(firstResultId));
+        Assert.NotNull(root.FindById(secondResultId));
+        Assert.Same(firstCall, root.FindById(firstCall.Id!));
+        Assert.Same(secondCall, root.FindById(secondCall.Id!));
+        Assert.Null(root.FindById(runId + "-group-3"));
+        sink.Operations.Clear();
+        item.Items.RemoveAt(3);
+        await ReplayOperationsAsync(root, sink, model);
+        Assert.Null(root.FindById(runId + "-msg-2"));
+        Assert.NotNull(root.FindById(firstResultId));
+        Assert.Null(root.FindById(secondResultId));
+        sink.Operations.Clear();
+        item.Items.RemoveAt(0);
+        await ReplayOperationsAsync(root, sink, model);
+        Assert.NotNull(root.FindById(runId + "-msg-2"));
+        Assert.Null(root.FindById(firstResultId));
+        var ids = root.AllIds().ToList();
+        Assert.True(ids.IndexOf(runId + "-msg-2") < ids.IndexOf(runId + "-group-3"));
+        Assert.Equal(ids.Count, ids.Distinct().Count());
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutput_DescendantRepairWithExistingWrapper_PreservesUniqueIdsAndSiblingOrder()
+    {
+        var running = new ObservableCollection<AgentChatRunningItem>();
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel([], running, () => true, sink);
+        await model.HistoryLoaded;
+        for (var index = 0; index < 3; index++)
+        {
+            var item = new AgentChatRunningItem();
+            item.Items.Add(TextMessage(ChatRole.Assistant, $"reply {index}"));
+            running.Add(item);
+        }
+        var root = MiniDom.CreateShellRoot();
+        await ReplayOperationsAsync(root, sink, model);
+        var before = root.AllIds().ToList();
+        foreach (var index in new[] { 1, 0, 2 })
+        {
+            sink.Operations.Clear();
+            var runId = ChatOutputHtmlRenderer.RunningItemId(model.GenerationId, index);
+            var contentId = ChatOutputHtmlRenderer.ContentId(ChatOutputHtmlRenderer.RunningMessageId(runId, 0), 0);
+            root.RemoveById(contentId);
+            model.NotifyInsertionFailed(contentId);
+            await ReplayOperationsAsync(root, sink, model);
+            Assert.Equal(before, root.AllIds().ToList());
+            Assert.DoesNotContain(sink.Operations, operation =>
+                operation.Kind == "remove" && operation.Path != runId);
+            sink.Operations.Clear();
+            running[index].Items[0] = TextMessage(ChatRole.Assistant, "repaired streaming");
+            await ReplayOperationsAsync(root, sink, model);
+            Assert.Equal(before, root.AllIds().ToList());
+        }
+    }
+
+    private static async Task ReplayOperationsAsync(MiniDom root, RecordingSink sink, ChatOutputHtmlModel model)
+    {
+        await model.DrainHistoryAsync();
+        foreach (var operation in sink.Operations)
+        {
+            if (operation.Kind == "remove")
+            {
+                root.RemoveById(operation.Path);
+            }
+            else if (operation.Kind == "update")
+            {
+                var target = root.FindById(operation.Path);
+                Assert.True(target is not null, $"Missing DOM owner '{operation.Path}'.");
+                target!.Apply(operation.Location, MiniDom.ParseFragment(operation.Content));
+            }
+            else if (operation.ToolPatch is { } patch)
+            {
+                var target = root.FindById(patch.Path);
+                Assert.NotNull(target);
+                target.ApplyDetailsPatch(patch);
+            }
+            else if (operation.Move is { } move) root.ApplyMove(move);
+            var ids = root.AllIds().ToList();
+            Assert.Equal(ids.Count, ids.Distinct().Count());
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutput_SameRunPromotedAcrossHistoryAndRunning_UsesOneStableToolGroup()
+    {
+        var history = new ObservableCollection<AgentChatHistoryItem>();
+        var runningItem = new AgentChatRunningItem { AssistantRunId = "run" };
+        var running = new ObservableCollection<AgentChatRunningItem> { runningItem };
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel(history, running, () => true, sink);
+        await model.HistoryLoaded;
+
+        runningItem.Items.Add(ToolCallMessage("read", "c1") with { AssistantRunId = "run" });
+        runningItem.Items.Add(TextMessage(ChatRole.Assistant, "working") with { AssistantRunId = "run" });
+        runningItem.Items.Add(ToolCallMessage("write", "c2") with { AssistantRunId = "run" });
+        history.Add(ToolCallMessage("read", "c1") with { AssistantRunId = "run" });
+        history.Add(ToolResultMessage("c1") with { AssistantRunId = "run" });
+        history.Add(TextMessage(ChatRole.Assistant, "working") with { AssistantRunId = "run" });
+        await model.DrainHistoryAsync();
+        Assert.DoesNotContain(sink.Operations, op => op.Path == ChatOutputHtmlRenderer.HistoryContainerId &&
+            op.Content.Contains("id=\"tool-group-0\"", StringComparison.Ordinal));
+
+        runningItem.Items.Clear();
+        history.Add(ToolCallMessage("write", "c2") with { AssistantRunId = "run" });
+        history.Add(ToolResultMessage("c2") with { AssistantRunId = "run" });
+        await model.DrainHistoryAsync();
+        Assert.DoesNotContain(sink.Operations, op =>
+            op.Path == ChatOutputHtmlRenderer.HistoryContainerId &&
+            op.Content.Contains("id=\"tool-group-0\"", StringComparison.Ordinal));
+        running.Remove(runningItem);
+        await model.DrainHistoryAsync();
+
+        var groupId = ChatOutputHtmlRenderer.ToolGroupId(0);
+        Assert.Contains(sink.Operations, op => op.Content.Contains($"id=\"{groupId}-details\"", StringComparison.Ordinal));
+        Assert.Contains(sink.Operations, op => op.Content.Contains("working", StringComparison.Ordinal)
+            && op.Path == groupId && op.Location == ChatOutputUpdateLocation.After);
+        Assert.Contains(sink.Operations, op => op.Content.Contains("write", StringComparison.Ordinal)
+            && op.Content.Contains("-group-2-details", StringComparison.Ordinal));
+        Assert.DoesNotContain(sink.Operations, op => op.Path == ChatOutputHtmlRenderer.HistoryContainerId
+            && op.Content.Contains("id=\"tool-group-1\"", StringComparison.Ordinal));
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutput_HistoryReloadAfterCompletedRun_MatchesLiveGroupedShape()
+    {
+        var items = new[]
+        {
+            ToolCallMessage("read", "c1") with { AssistantRunId = "run" },
+            ToolResultMessage("c1") with { AssistantRunId = "run" },
+            TextMessage(ChatRole.Assistant, "working") with { AssistantRunId = "run" },
+            ToolCallMessage("write", "c2") with { AssistantRunId = "run" },
+            ToolResultMessage("c2") with { AssistantRunId = "run" },
+        };
+        var history = new ObservableCollection<AgentChatHistoryItem>();
+        var liveSink = new RecordingSink();
+        using var live = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => true, liveSink);
+        await live.HistoryLoaded;
+        foreach (var item in items) history.Add(item);
+        await live.DrainHistoryAsync();
+
+        var reloadSink = new RecordingSink();
+        using var reload = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(items),
+            new ObservableCollection<AgentChatRunningItem>(), () => true, reloadSink);
+        await reload.HistoryLoaded;
+        var html = string.Concat(reloadSink.Operations.Select(op => op.Content));
+        Assert.Equal(2, Regex.Matches(html, "class=\"chat-content chat-tool-group\"").Count);
+        Assert.Contains("working", html);
+        Assert.Contains("read", html);
+        Assert.Contains("write", html);
+        Assert.Contains("result", html);
+        Assert.True(html.IndexOf("read", StringComparison.Ordinal) <
+            html.IndexOf("working", StringComparison.Ordinal));
+        Assert.True(html.IndexOf("working", StringComparison.Ordinal) <
+            html.IndexOf("write", StringComparison.Ordinal));
+        Assert.Contains(liveSink.Operations, op => op.Content.Contains("id=\"tool-group-0-details\"", StringComparison.Ordinal));
+        Assert.Contains(liveSink.Operations, op => op.Content.Contains("id=\"tool-group-3-details\"", StringComparison.Ordinal));
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutput_HistoryReloadWithInterleavedSystemNotification_MatchesLiveDomOrder()
+    {
+        var items = new[]
+        {
+            ToolCallMessage("first_tool", "c1") with { AssistantRunId = "run" },
+            TextMessage(ChatRole.System, "agent idle") with { AssistantRunId = "run" },
+            ToolCallMessage("second_tool", "c2") with { AssistantRunId = "run" },
+            TextMessage(ChatRole.Assistant, "after tools") with { AssistantRunId = "run" },
+        };
+        var history = new ObservableCollection<AgentChatHistoryItem>();
+        var liveSink = new RecordingSink();
+        using var live = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => true, liveSink);
+        await live.HistoryLoaded;
+        foreach (var item in items) history.Add(item);
+        await live.DrainHistoryAsync();
+
+        var reloadSink = new RecordingSink();
+        using var reload = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(items),
+            new ObservableCollection<AgentChatRunningItem>(), () => true, reloadSink);
+        await reload.HistoryLoaded;
+        var html = string.Concat(reloadSink.Operations.Select(op => op.Content));
+        Assert.True(html.IndexOf("first_tool(…)", StringComparison.Ordinal) <
+            html.IndexOf("agent idle", StringComparison.Ordinal));
+        Assert.True(html.IndexOf("agent idle", StringComparison.Ordinal) <
+            html.IndexOf("second_tool(…)", StringComparison.Ordinal));
+        Assert.Contains("chat-sender\">system", html);
+        Assert.Contains(liveSink.Operations, op => op.Content.Contains("agent idle", StringComparison.Ordinal)
+            && op.Path == "tool-group-0" && op.Location == ChatOutputUpdateLocation.After);
+        Assert.Contains(liveSink.Operations, op => op.Content.Contains("second_tool(…)", StringComparison.Ordinal)
+            && op.Path == "history-1" && op.Location == ChatOutputUpdateLocation.After);
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutput_NotificationBeforeParentToolCall_ShowsSystemBeforeCallWithoutFalseReordering()
+    {
+        var items = new[]
+        {
+            TextMessage(ChatRole.System, "already idle") with { AssistantRunId = "run" },
+            ToolCallMessage("parent_task", "c1") with { AssistantRunId = "run" },
+        };
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(items),
+            new ObservableCollection<AgentChatRunningItem>(), () => true, sink);
+        await model.HistoryLoaded;
+        var html = string.Concat(sink.Operations.Select(op => op.Content));
+        Assert.True(html.IndexOf("already idle", StringComparison.Ordinal) <
+            html.IndexOf("parent_task(…)", StringComparison.Ordinal));
+        Assert.Contains("chat-sender\">system", html);
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutput_NotificationBetweenCallAndResult_KeepsResultAfterSystemInLiveAndReload()
+    {
+        var items = new[]
+        {
+            ToolCallMessage("parent_task", "c1") with { AssistantRunId = "run" },
+            TextMessage(ChatRole.System, "agent idle") with { AssistantRunId = "run" },
+            ToolResultMessage("c1") with { AssistantRunId = "run" },
+        };
+        var liveHistory = new ObservableCollection<AgentChatHistoryItem>();
+        var liveSink = new RecordingSink();
+        using var live = new ChatOutputHtmlModel(liveHistory, new ObservableCollection<AgentChatRunningItem>(), () => true, liveSink);
+        await live.HistoryLoaded;
+        foreach (var item in items) liveHistory.Add(item);
+        await live.DrainHistoryAsync();
+        var reloadSink = new RecordingSink();
+        using var reload = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(items),
+            new ObservableCollection<AgentChatRunningItem>(), () => true, reloadSink);
+        await reload.HistoryLoaded;
+        foreach (var sink in new[] { liveSink, reloadSink })
+        {
+            var html = string.Concat(sink.Operations.Select(op => op.Content));
+            Assert.True(html.IndexOf("parent_task(…)", StringComparison.Ordinal) <
+                html.IndexOf("agent idle", StringComparison.Ordinal));
+            Assert.True(html.IndexOf("agent idle", StringComparison.Ordinal) <
+                html.IndexOf("tool result: c1", StringComparison.Ordinal));
+            Assert.Contains("result", html);
+        }
+        Assert.Contains(liveSink.Operations, op => op.Content.Contains("tool result: c1", StringComparison.Ordinal)
+            && op.Path == "history-1" && op.Location == ChatOutputUpdateLocation.After);
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task ChatOutput_ConsecutiveSystemNotifications_KeepVisibleRoleHeaders()
+    {
+        var history = new ObservableCollection<AgentChatHistoryItem>
+        {
+            TextMessage(ChatRole.System, "first idle"),
+            TextMessage(ChatRole.System, "second idle"),
+        };
+        var sink = new RecordingSink();
+        using var model = new ChatOutputHtmlModel(history, new ObservableCollection<AgentChatRunningItem>(), () => true, sink);
+        await model.HistoryLoaded;
+        var html = string.Concat(sink.Operations.Select(op => op.Content));
+        Assert.Equal(2, Regex.Matches(html, "class=\"chat-sender\">system").Count);
+        Assert.Equal(2, Regex.Matches(html, "chat-system-message").Count);
+    }
 
     /// <summary>
     /// Drives a representative multi-chunk scenario through the model: 205 history items with a
@@ -92,6 +421,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         // Completion transition: running item is removed and its content lands in history.
         running.RemoveAt(0);
         history.Add(TextMessage(ChatRole.Assistant, "completed turn"));
+        await model.DrainHistoryAsync();
 
         return (sink, model);
     }
@@ -192,6 +522,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
             Role = ChatRole.Assistant,
             Contents = [new FunctionCallContent("c2", "tool_b_renamed")],
         };
+        await model.DrainHistoryAsync();
 
         Assert.Contains(sink.Operations, op =>
             op.Kind == "update" &&
@@ -288,6 +619,7 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
         await model.HistoryLoaded;
         history.Add(EmptyMessage());
         history.Add(ToolCallMessage("tool_b", "c2"));
+        await model.DrainHistoryAsync();
 
         // Replay the live operations into a mini DOM and assert the same grouped shape.
         var root = MiniDom.CreateShellRoot();
@@ -300,6 +632,9 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
                     break;
                 case "update":
                     root.FindById(op.Path)?.Apply(op.Location, MiniDom.ParseFragment(op.Content));
+                    break;
+                case "move":
+                    root.ApplyMove(Assert.IsType<ChatOutputContentMove>(op.Move));
                     break;
             }
         }
@@ -336,6 +671,9 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
                     var target = root.FindById(op.Path);
                     Assert.True(target is not null, $"Operation {op.Location} targeted missing element '{op.Path}'.");
                     target!.Apply(op.Location, MiniDom.ParseFragment(op.Content));
+                    break;
+                case "move":
+                    root.ApplyMove(Assert.IsType<ChatOutputContentMove>(op.Move));
                     break;
             }
         }
@@ -448,6 +786,44 @@ public sealed class ChatOutputHtmlStructuralInvariantsTests
                     this.SpliceIntoParent(fragment, offset: 0, removeSelf: false);
                     break;
             }
+        }
+
+        public void ApplyDetailsPatch(ChatOutputToolContentPatch patch)
+        {
+            Assert.Equal(this.Id, patch.Occurrence);
+            Assert.NotEmpty(this.children);
+            this.children[0].children.Clear();
+            foreach (var child in ParseFragment(patch.SummaryHtml)) this.children[0].AddChild(child);
+            if (this.children.Count == 1) this.AddChild(new());
+            this.children[1].children.Clear();
+            foreach (var child in ParseFragment(patch.BodyHtml)) this.children[1].AddChild(child);
+        }
+
+        public void ApplyMove(ChatOutputContentMove move)
+        {
+            var target = this.FindById(move.Path);
+            var destination = this.FindById(move.Destination);
+            Assert.NotNull(target);
+            Assert.NotNull(destination);
+            Assert.Equal(target.Id, move.Occurrence);
+            Assert.Equal(destination.Id, move.DestinationOccurrence);
+            var before = move.Before is null ? null : this.FindById(move.Before);
+            if (move.Before is not null)
+            {
+                Assert.NotNull(before);
+                Assert.Equal(before.Id, move.BeforeOccurrence);
+                Assert.Same(destination, before.parent);
+            }
+            for (var ancestor = destination; ancestor is not null; ancestor = ancestor.parent)
+                Assert.NotSame(target, ancestor);
+            if (ReferenceEquals(target, before)) return;
+            Assert.NotNull(target.parent);
+            Assert.True(target.parent.children.Remove(target));
+            var index = before is null ? destination.children.Count : destination.children.IndexOf(before);
+            Assert.InRange(index, 0, destination.children.Count);
+            destination.children.Insert(index, target);
+            target.parent = destination;
+            Assert.Same(target, this.FindById(move.Path));
         }
 
         public MiniDom? FindById(string id)

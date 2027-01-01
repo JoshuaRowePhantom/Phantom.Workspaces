@@ -82,7 +82,7 @@ public sealed class CopilotQueueSteeringTests
     }
 
     [Fact]
-    public async Task SteeringMessageForwarded_ConsumedItem_RecordsHistoryBeforeInternalSend()
+    public async Task SteeringMessageForwarded_ConsumedItem_RecordsHistoryAfterInternalSend()
     {
         var queues = new AgentInputQueueManager();
         using var client = CreateCopilotClient(queues);
@@ -99,7 +99,7 @@ public sealed class CopilotQueueSteeringTests
         queues.Enqueue(queues.ImmediateQueue, [Item("steer")]);
 
         await sent.Task;
-        Assert.Equal(["history", "send"], order);
+        Assert.Equal(["send", "history"], order);
         Assert.Empty(queues.ImmediateQueue.Items);
     }
 

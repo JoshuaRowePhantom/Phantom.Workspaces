@@ -86,6 +86,7 @@ public sealed class ChatOutputControlLifecycleWebViewTests
 
                 // Live add works on the first attach.
                 chat.History.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, Contents = [new TextContent("live-one")] });
+                await GetOutputModel(control)!.DrainHistoryAsync();
                 browser.EndBatch(); // deterministic flush of the auto-batch
                 var firstLiveText = await EvalAsync(browser, "document.getElementById('history-1')?.textContent || 'MISSING'");
                 Assert.Contains("live-one", firstLiveText, StringComparison.Ordinal);
@@ -103,9 +104,75 @@ public sealed class ChatOutputControlLifecycleWebViewTests
                 await control.HistoryLoaded.WaitAsync(TimeSpan.FromSeconds(30));
 
                 chat.History.Add(new AgentChatHistoryItem { Role = ChatRole.Assistant, Contents = [new TextContent("live-two")] });
+                await GetOutputModel(control)!.DrainHistoryAsync();
                 browser.EndBatch();
                 var secondLiveText = await EvalAsync(browser, "document.getElementById('history-2')?.textContent || 'MISSING'");
                 Assert.Contains("live-two", secondLiveText, StringComparison.Ordinal);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+
+    [Fact]
+    public Task AgentChatOutputControl_RelativeAndFragmentLinks_PreserveBoundOriginAndRawReference()
+        => this.fixture.InvokeAsync(async () =>
+        {
+            var chat = await AgentFactory.CreateAgentChatAsync(
+                new CreateAgentChatRequest { AgentDefinition = CreateAgentDefinition() });
+            var recordedOrigin = new AgentDocumentOrigin(@"C:\original\report", true,
+                MachineName: Environment.MachineName);
+            chat.History.Add(new AgentChatHistoryItem
+            {
+                Role = ChatRole.Assistant,
+                AssistantRunId = "historical-link-run",
+                DocumentOrigin = recordedOrigin,
+                Contents = [new TextContent("[report](../a%20b%23%25.md#section) [fragment](#section)")],
+            });
+            using var loggerFactory = new ObservableLoggerFactory();
+            await using var viewModel = new AgentViewModel(chat, "test-agent", "", loggerFactory, TaskScheduler.Default);
+            var received = new TaskCompletionSource<(IAgentChat Origin, string Reference, AgentDocumentOrigin? Recorded)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var requests = 0;
+            viewModel.OpenDocumentLinkHandler = (origin, reference, recorded) =>
+            {
+                requests++;
+                received.TrySetResult((origin, reference, recorded));
+                return Task.CompletedTask;
+            };
+            var control = new AgentChatOutputControl { DataContext = viewModel };
+            var browser = GetBrowser(control);
+            var window = CreateOffscreenWindow(control);
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            browser.Ready += (_, _) => ready.TrySetResult();
+            try
+            {
+                window.Show();
+                await ready.Task;
+                await control.HistoryLoaded;
+                browser.EndBatch();
+                Assert.Equal("true", await EvalAsync(browser, """
+                    (() => {
+                      const anchor = document.querySelector('a[href="#section"]');
+                      if (!anchor) return false;
+                      anchor.click();
+                      return true;
+                    })()
+                    """));
+                Assert.Equal(0, requests);
+                Assert.Equal("true", await EvalAsync(browser, """
+                    (() => {
+                      const anchor = document.querySelector('a[href^="../"]');
+                      if (!anchor) return false;
+                      anchor.click();
+                      return true;
+                    })()
+                    """));
+                var result = await received.Task;
+                Assert.Same(chat, result.Origin);
+                Assert.Equal("../a%20b%23%25.md#section", result.Reference);
+                Assert.Equal(recordedOrigin, result.Recorded);
+                Assert.Equal(1, requests);
             }
             finally
             {
@@ -119,7 +186,7 @@ public sealed class ChatOutputControlLifecycleWebViewTests
         return (ControllableWebViewControl)field.GetValue(control)!;
     }
 
-    private static ChatOutputHtmlModel? GetOutputModel(AgentChatOutputControl control)
+    internal static ChatOutputHtmlModel? GetOutputModel(AgentChatOutputControl control)
     {
         var field = typeof(AgentChatOutputControl).GetField("outputModel", BindingFlags.Instance | BindingFlags.NonPublic)!;
         return (ChatOutputHtmlModel?)field.GetValue(control);

@@ -60,13 +60,9 @@ public sealed class AgentChatPersistenceTests
             ForegroundScheduler = foregroundScheduler,
         });
 
-        // Initialization now unconditionally dispatches session init onto the foreground scheduler
-        // and awaits it (issue #1100). A CapturingTaskScheduler only runs work when driven, so run
-        // the queued init task here to let creation complete; the restore-time sub-agent stub adds
-        // it queues stay pending for the test to drain and observe.
         if (foregroundScheduler is CapturingTaskScheduler capturing)
         {
-            capturing.RunPending();
+            await capturing.RunUntilAsync(createTask);
         }
 
         return await createTask;
@@ -80,7 +76,8 @@ public sealed class AgentChatPersistenceTests
     /// </summary>
     private sealed class CapturingTaskScheduler : TaskScheduler
     {
-        private readonly List<Task> _queue = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<Task> _queue = new();
+        private readonly SemaphoreSlim queued = new(0);
         // After Drain() is called, tasks are executed inline immediately when queued.
         // This prevents a deadlock during AgentChat.DisposeAsync: when the CTS is
         // cancelled, RunProcessLoopAsync's continuation is queued here; without
@@ -89,27 +86,27 @@ public sealed class AgentChatPersistenceTests
 
         public void Drain()
         {
-            while (_queue.Count > 0)
-            {
-                var tasks = _queue.ToList();
-                _queue.Clear();
-                foreach (var task in tasks)
-                    TryExecuteTask(task);
-            }
             _autoDrain = true;
+            while (_queue.TryDequeue(out var task)) TryExecuteTask(task);
         }
 
         /// <summary>
-        /// Executes the tasks currently queued in a single pass, leaving any tasks they queue as a
-        /// side effect pending (and without enabling auto-drain). Used to drive AgentChat
-        /// initialization to completion without also running the init-queued mutations.
+        /// Drives foreground work until the actual initialization task settles, including work
+        /// queued after asynchronous preparation. Later test-owned mutations remain queued.
         /// </summary>
-        public void RunPending()
+        public async Task RunUntilAsync(Task completion)
         {
-            var tasks = _queue.ToList();
-            _queue.Clear();
-            foreach (var task in tasks)
-                TryExecuteTask(task);
+            using var settled = new CancellationTokenSource();
+            var signal = completion.ContinueWith(_ => settled.Cancel(), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            while (!completion.IsCompleted)
+            {
+                try { await this.queued.WaitAsync(settled.Token); }
+                catch (OperationCanceledException) when (completion.IsCompleted) { break; }
+                if (this._queue.TryDequeue(out var task)) this.TryExecuteTask(task);
+            }
+            await signal;
+            await completion;
         }
 
         protected override IEnumerable<Task>? GetScheduledTasks() => _queue;
@@ -118,7 +115,11 @@ public sealed class AgentChatPersistenceTests
             if (_autoDrain)
                 TryExecuteTask(task);
             else
-                _queue.Add(task);
+            {
+                _queue.Enqueue(task);
+                this.queued.Release();
+                if (this._autoDrain) this.Drain();
+            }
         }
         protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
     }

@@ -13,6 +13,7 @@ using MongoDB.Driver;
 using Moq;
 using Phantom.Workspaces;
 using Phantom.Workspaces.Containers;
+using Phantom.Workspaces.Testing;
 
 namespace Phantom.Workspaces.Data.MongoDB.Tests;
 
@@ -26,7 +27,7 @@ public sealed class MongoDbConnectionBrokerDockerDesktopTests
     private static MongoDbContainerConnectionDefinition SampleConnection() => new()
     {
         ContainerName = "phantom-mongo-test",
-        DataDirectory = Path.Combine(Path.GetTempPath(), "phantom-mongo-test-data"),
+        DataDirectory = TempDirectory.ForTest("mongo").Path,
         DatabaseName = "test",
         CollectionName = "test",
         HostPort = 27017,
@@ -84,6 +85,27 @@ public sealed class MongoDbConnectionBrokerDockerDesktopTests
 
         Assert.Equal(0, launcher.LaunchCount);
         Assert.True(engine.StartCallCount >= 1);
+    }
+
+    [Fact]
+    public async Task EnsureContainerStarted_WhenCreatingContainer_CreatesBothBindMountSources()
+    {
+        using var storage = TempDirectory.ForTest("mongo");
+        var dataDirectory = Path.Combine(storage.Path, "data");
+        var connection = new MongoDbContainerConnectionDefinition
+        {
+            ContainerName = "phantom-mongo-test",
+            DataDirectory = dataDirectory,
+            DatabaseName = "test",
+            CollectionName = "test",
+            HostPort = 27017,
+        };
+        var engine = new FakeDockerEngine { UsableResult = true, FailFirstStart = true };
+        var broker = CreateBroker(engine, new FakeDockerDesktopLauncher(null), new FakeTimeProvider());
+
+        _ = await InvokeGetClientAndCatchAsync(broker, connection);
+        var definition = Assert.Single(engine.CreatedDefinitions);
+        Assert.All(definition.Mounts, mount => Assert.True(Directory.Exists(mount.Source), mount.Source));
     }
 
     [Fact]

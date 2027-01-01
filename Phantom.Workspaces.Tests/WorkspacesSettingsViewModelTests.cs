@@ -318,6 +318,50 @@ public sealed class WorkspacesSettingsViewModelTests
     }
 
     [AvaloniaFact]
+    public void Settings_RunningWithoutUpdateController_ShowsUpdatesSection()
+    {
+        var settings = new WorkspacesSettingsViewModel(
+            new ConfigurationPersistenceService(CreateTempConfigPath()),
+            new WorkspacesConfiguration(),
+            runningSettings: true,
+            updateUnavailableReason: "Updates not available in this run/build.");
+
+        Assert.Same(settings.Updates, Assert.Single(settings.Sections, section => section.Title == "Updates").Content);
+        Assert.Contains("run/build", settings.Updates!.StatusText, StringComparison.Ordinal);
+        Assert.DoesNotContain(new WorkspacesSettingsViewModel(new ConfigurationPersistenceService(CreateTempConfigPath())).Sections,
+            section => section.Title == "Updates");
+    }
+
+    [AvaloniaFact]
+    public async Task Settings_WithoutUpdateController_ModeRoundTripsThroughSaveAndLoad()
+    {
+        var path = CreateTempConfigPath();
+        var service = new ConfigurationPersistenceService(path);
+        var configuration = new WorkspacesConfiguration
+        {
+            Update = new UpdateSettings { Mode = AutomaticUpdateMode.Off, RunAtStartup = true, CloseToTray = false },
+        };
+        try
+        {
+            var settings = new WorkspacesSettingsViewModel(service, configuration, runningSettings: true);
+            settings.Updates!.SelectedMode = settings.Updates.Modes.Single(mode => mode.Mode == AutomaticUpdateMode.NotifyOnly);
+            var saved = await settings.SaveAsync();
+            var reloaded = await service.LoadAsync();
+            var reopened = new WorkspacesSettingsViewModel(service, reloaded, runningSettings: true);
+
+            Assert.Equal(AutomaticUpdateMode.NotifyOnly, saved.Update.Mode);
+            Assert.Equal(AutomaticUpdateMode.NotifyOnly, reopened.Updates!.SelectedMode.Mode);
+            Assert.True(reopened.Updates.RunAtStartup);
+            Assert.False(reloaded.Update.CloseToTray);
+            Assert.False(reopened.Updates.IsRunAtStartupAvailable);
+        }
+        finally
+        {
+            DeleteTempConfig(path);
+        }
+    }
+
+    [AvaloniaFact]
     public void Settings_SelectedSection_IgnoresNullSelection()
     {
         var service = new ConfigurationPersistenceService(CreateTempConfigPath());
@@ -446,11 +490,7 @@ public sealed class WorkspacesSettingsViewModelTests
     public void Logs_OpenLogDirectoryCommand_WhenDirectoryMissing_CreatesDirectoryBeforeLaunch()
     {
         var configurationPath = CreateTempConfigPath();
-        var missingLogDir = Path.Combine(
-            Path.GetTempPath(),
-            $"phantom-logs-missing-{System.Guid.NewGuid():N}",
-            "nested",
-            "logs");
+        var missingLogDir = MainTestStorage.Path("phantom-logs-missing", "nested", "logs");
 
         Assert.False(Directory.Exists(missingLogDir));
 
@@ -483,7 +523,7 @@ public sealed class WorkspacesSettingsViewModelTests
             var top = Path.GetDirectoryName(Path.GetDirectoryName(missingLogDir));
             if (top is not null && Directory.Exists(top))
             {
-                Directory.Delete(top, recursive: true);
+                MainTestStorage.RequestCleanup(top);
             }
         }
     }
@@ -1075,7 +1115,7 @@ public sealed class WorkspacesSettingsViewModelTests
 
     private static string CreateTempConfigPath()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"phantom-wizard-{System.Guid.NewGuid():N}");
+        var directory = MainTestStorage.Path("phantom-wizard");
         return Path.Combine(directory, "config.json");
     }
 
@@ -1084,7 +1124,7 @@ public sealed class WorkspacesSettingsViewModelTests
         var directory = Path.GetDirectoryName(path);
         if (directory is not null && Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 

@@ -1,4 +1,6 @@
 using GitHub.Copilot;
+using GitHub.Copilot.Rpc;
+#pragma warning disable GHCP001
 using Phantom.Workspaces.Llm.Copilot;
 
 namespace Phantom.Workspaces.Llm.Core.Tests.Infrastructure;
@@ -10,8 +12,30 @@ internal sealed class FakeCopilotSession : ICopilotSession
     private readonly object lockObject = new();
 
     public string SessionId { get; set; } = "fake-session-id";
+    public Action<Action<SessionEvent>>? OnSubscribe { get; set; }
+    public Func<MessageOptions, CancellationToken, Task>? BeforeSendAcknowledged { get; set; }
+    public int SendAsyncCallCount { get; private set; }
+    public int AbortAsyncCallCount { get; private set; }
+    public int SubscriberCount
+    {
+        get
+        {
+            lock (this.lockObject) return this.subscribers.Count;
+        }
+    }
 
     public IReadOnlyList<ModelInfo> Models { get; set; } = Array.Empty<ModelInfo>();
+    public Func<CancellationToken, Task<IReadOnlyList<TaskInfo>>>? ListTasksHandler { get; set; }
+    public IReadOnlyList<TaskInfo> Tasks { get; set; } = [];
+    public Task<IReadOnlyList<TaskInfo>> ListTasksAsync(CancellationToken cancellationToken) =>
+        this.ListTasksHandler?.Invoke(cancellationToken) ?? Task.FromResult(this.Tasks);
+
+    public void Emit(SessionEvent sessionEvent)
+    {
+        Action<SessionEvent>[] handlers;
+        lock (this.lockObject) handlers = this.subscribers.ToArray();
+        foreach (var handler in handlers) handler(sessionEvent);
+    }
 
     public List<SessionConfig> CreateSessionConfigs { get; } = new();
 
@@ -41,6 +65,7 @@ internal sealed class FakeCopilotSession : ICopilotSession
         {
             this.subscribers.Add(handler);
         }
+        this.OnSubscribe?.Invoke(handler);
 
         return new UnsubscribeToken(this, handler);
     }
@@ -52,7 +77,7 @@ internal sealed class FakeCopilotSession : ICopilotSession
         return Task.FromResult<AssistantMessageEvent?>(null);
     }
 
-    public Task SendAsync(MessageOptions options, CancellationToken cancellationToken)
+    public async Task SendAsync(MessageOptions options, CancellationToken cancellationToken)
     {
         // Dequeue all events and fire them to subscribers
         List<SessionEvent> eventsToFire;
@@ -60,6 +85,7 @@ internal sealed class FakeCopilotSession : ICopilotSession
 
         lock (this.lockObject)
         {
+            this.SendAsyncCallCount++;
             eventsToFire = this.eventQueue.ToList();
             this.eventQueue.Clear();
             subscribersCopy = this.subscribers.ToList();
@@ -73,13 +99,15 @@ internal sealed class FakeCopilotSession : ICopilotSession
             }
         }
 
-        return Task.CompletedTask;
+        if (this.BeforeSendAcknowledged is { } acknowledge)
+            await acknowledge(options, cancellationToken).ConfigureAwait(false);
     }
 
     public Task AbortAsync(CancellationToken cancellationToken)
     {
         lock (this.lockObject)
         {
+            this.AbortAsyncCallCount++;
             this.eventQueue.Clear();
         }
 
@@ -91,6 +119,7 @@ internal sealed class FakeCopilotSession : ICopilotSession
 
     /// <summary>The number of times <see cref="SetModelAsync"/> has been invoked.</summary>
     public int SetModelAsyncCallCount { get; private set; }
+    public Func<string, CancellationToken, Task>? SetModelHandler { get; set; }
 
     public Task SetModelAsync(string modelId, CancellationToken cancellationToken)
     {
@@ -100,7 +129,7 @@ internal sealed class FakeCopilotSession : ICopilotSession
             this.SetModelAsyncCallCount++;
         }
 
-        return Task.CompletedTask;
+        return this.SetModelHandler?.Invoke(modelId, cancellationToken) ?? Task.CompletedTask;
     }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;

@@ -50,9 +50,9 @@ public sealed class InputQueueGroupViewModel : ViewModelBase, IDisposable, IQueu
 
     public bool IsQueued => this.QueueSnapshot.Immediacy == AgentInputQueueImmediacy.Queue;
 
-    public bool CanToggleComposer => !this.IsDefault;
+    public bool CanToggleComposer => !this.IsDefault && !this.QueueSnapshot.IsImmediate;
 
-    public bool CanRemoveQueue => !this.IsDefault;
+    public bool CanRemoveQueue => !this.IsDefault && !this.QueueSnapshot.IsImmediate;
 
     public int ItemCount => this.Items.Count;
 

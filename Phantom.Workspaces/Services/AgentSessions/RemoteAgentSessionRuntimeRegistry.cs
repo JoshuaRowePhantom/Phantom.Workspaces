@@ -3,12 +3,19 @@ namespace Phantom.Workspaces.Services.AgentSessions;
 internal interface IRemoteAgentSessionRuntimeRegistry
 {
     ValueTask<RemoteAgentSessionLease?> TryGetAsync(string sessionId, long ownershipGeneration, CancellationToken ct = default);
+    ValueTask<RemoteAgentSessionLease?> TryGetForMainAcknowledgementAsync(
+        string sessionId, long ownershipGeneration, CancellationToken ct = default)
+        => this.TryGetAsync(sessionId, ownershipGeneration, ct);
     ValueTask<RemoteAgentSessionLease> GetOrStartAsync(
         PersistedAgentSessionRuntimeIntent intent,
         Func<CancellationToken, Task<RemoteAgentSessionLease>> startAsync,
         CancellationToken ct = default);
     ValueTask<bool> TryTerminateAsync(TerminateAgentSessionRuntimeRequest request, CancellationToken ct = default);
     ValueTask SetContinueInBackgroundAsync(UpdateAgentSessionRuntimeRetentionRequest request, CancellationToken ct = default);
+    ValueTask ReplaceForRestartAsync(
+        RemoteAgentSessionLease? expected,
+        RemoteAgentSessionLease replacement,
+        CancellationToken cancellationToken);
 }
 
 internal interface IAgentSessionChildRegistry
@@ -27,7 +34,37 @@ internal sealed class RemoteAgentSessionRuntimeRegistry :
     internal RemoteAgentSessionRuntimeRegistry(TimeProvider timeProvider)
         => ArgumentNullException.ThrowIfNull(timeProvider);
 
-    public async ValueTask<RemoteAgentSessionLease?> TryGetAsync(string sessionId, long ownershipGeneration, CancellationToken ct = default)
+    public ValueTask ReplaceForRestartAsync(
+        RemoteAgentSessionLease? expected,
+        RemoteAgentSessionLease replacement,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (this.gate)
+        {
+            ObjectDisposedException.ThrowIf(this.disposed, this);
+            var key = new RuntimeKey(replacement.SessionId, replacement.OwnershipGeneration);
+            this.entries.TryGetValue(key, out var current);
+            if (expected is not null && !ReferenceEquals(current?.Lease, expected)
+                || expected is null && current is not null)
+                throw new InvalidOperationException("The owning runtime changed before restart publication.");
+            var entry = new RegistryEntry(Task.FromResult(replacement)) { Lease = replacement };
+            this.entries[key] = entry;
+            current?.MarkRemoved();
+            replacement.Terminated += this.OnTerminated;
+        }
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask<RemoteAgentSessionLease?> TryGetAsync(string sessionId, long ownershipGeneration, CancellationToken ct = default)
+        => this.TryGetCoreAsync(sessionId, ownershipGeneration, includeDraining: false, ct);
+
+    public ValueTask<RemoteAgentSessionLease?> TryGetForMainAcknowledgementAsync(
+        string sessionId, long ownershipGeneration, CancellationToken ct = default)
+        => this.TryGetCoreAsync(sessionId, ownershipGeneration, includeDraining: true, ct);
+
+    private async ValueTask<RemoteAgentSessionLease?> TryGetCoreAsync(
+        string sessionId, long ownershipGeneration, bool includeDraining, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         RegistryEntry entry;
@@ -44,7 +81,7 @@ internal sealed class RemoteAgentSessionRuntimeRegistry :
                 || !ReferenceEquals(current, entry))
                 return null;
             entry.Lease ??= lease;
-            return lease.IsFenced ? null : lease;
+            return lease.IsFenced && !includeDraining ? null : lease;
         }
     }
 
@@ -155,6 +192,7 @@ internal sealed class RemoteAgentSessionRuntimeRegistry :
     private void OnTerminated(object? sender, EventArgs args)
     {
         if (sender is not RemoteAgentSessionLease lease) return;
+        if (lease.IsRestartRetirement) return;
         lock (this.gate)
         {
             var key = new RuntimeKey(lease.SessionId, lease.OwnershipGeneration);

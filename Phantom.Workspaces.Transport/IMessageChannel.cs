@@ -8,6 +8,9 @@ namespace Phantom.Workspaces.Transport;
 /// </summary>
 public interface IMessageChannel : IAsyncDisposable
 {
+    /// <summary>The admitted channel identity; transparent decorators must forward it unchanged.</summary>
+    object AdmissionIdentity => this;
+
     /// <summary>
     /// Writer for sending messages to the remote endpoint.
     /// </summary>

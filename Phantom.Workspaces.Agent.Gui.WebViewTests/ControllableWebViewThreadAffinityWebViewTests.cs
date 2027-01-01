@@ -67,24 +67,23 @@ public sealed class ControllableWebViewThreadAffinityWebViewTests
             }
         });
 
-    [Fact]
-    public Task PostMessageToJavaScript_OnUiThread_CreatesAutoFlushTimerThatDelivers()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task PostMessageToJavaScript_OnUiThread_CreatesAutoFlushTimerThatDelivers(bool renderGating)
         => this.fixture.InvokeAsync(async () =>
         {
-            var web = new ControllableWebViewControl();
+            var web = new ControllableWebViewControl { EnableRenderCompletionGating = renderGating };
 
             // Echo every bridge delivery back to the host so the test can wait event-driven for
             // the auto-flush timer to fire instead of polling the DOM.
-            web.AddStartupScript(
+            web.AddStartupScript(ChatOutputBrowserIntegrationTests.NativeReceiverObservationScript +
                 """
-                (function () {
-                    var original = window.hostBridge && window.hostBridge.receiveMessage;
-                    window.hostBridge = window.hostBridge || {};
-                    window.hostBridge.receiveMessage = function (message) {
-                        if (original) { original(message); }
-                        window.chrome.webview.postMessage('delivered:' + message);
-                    };
-                }());
+                window.autoTimerDeliveries = 0;
+                observeNativeReceiver(message => {
+                  autoTimerDeliveries++;
+                  window.chrome.webview.postMessage('delivered:' + message);
+                });
                 """);
 
             var delivered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -107,10 +106,17 @@ public sealed class ControllableWebViewThreadAffinityWebViewTests
 
                 // No BeginBatch/EndBatch: delivery relies entirely on the auto-flush
                 // DispatcherTimer, which only fires when it is bound to the pumping UI dispatcher.
-                web.PostMessageToJavaScript("timer-delivered message");
+                var message = ChatOutputBrowserCommands.Update("chat-history-container", "append",
+                    "<div id=\"timer-delivered\">timer-delivered message</div>");
+                web.PostMessageToJavaScript(message);
 
                 var body = await delivered.Task.WaitAsync(TimeSpan.FromSeconds(30));
-                Assert.Contains("timer-delivered message", body, StringComparison.Ordinal);
+                Assert.Equal("delivered:" + message, body);
+                await web.EndBatchAsync();
+                Assert.Equal("true", await web.InvokeScript("""
+                    window.autoTimerDeliveries === 1 &&
+                    document.getElementById('timer-delivered').textContent === 'timer-delivered message'
+                    """));
             }
             finally
             {

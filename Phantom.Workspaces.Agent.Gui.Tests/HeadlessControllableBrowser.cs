@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Threading;
 using Phantom.Workspaces.Gui.Shared.Controls;
@@ -58,6 +59,8 @@ internal sealed class HeadlessControllableBrowser : Decorator, IControllableBrow
 
     /// <summary>Number of batches that have been ended via <see cref="EndBatch"/>.</summary>
     public int BatchCount { get; private set; }
+
+    internal Func<Task>? EndBatchAsyncOverride { get; set; }
 
     /// <summary>
     /// Messages in each completed batch, in order. Each inner list contains the messages posted
@@ -122,5 +125,11 @@ internal sealed class HeadlessControllableBrowser : Decorator, IControllableBrow
                 this.currentBatch = null;
             }
         }
+    }
+
+    public Task EndBatchAsync()
+    {
+        this.EndBatch();
+        return this.EndBatchAsyncOverride?.Invoke() ?? Task.CompletedTask;
     }
 }

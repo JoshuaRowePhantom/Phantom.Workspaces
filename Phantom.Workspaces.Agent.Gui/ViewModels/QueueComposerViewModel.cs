@@ -27,6 +27,8 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
     private bool showChatInputHelpText = true;
     private CancellationTokenSource? completionsCts;
     private long draftVersion;
+    private Func<string, Task>? slashCommandInterceptorAsync;
+    private string? submissionFeedback;
 
     /// <summary>
     /// When set, called with the raw input text when the user submits text starting with '/'.
@@ -34,7 +36,24 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
     /// for unknown commands). The message is never forwarded to the agent queue when this
     /// interceptor is set and the input starts with '/'.
     /// </summary>
-    public Func<string, Task>? SlashCommandInterceptorAsync { get; set; }
+    public Func<string, Task>? SlashCommandInterceptorAsync
+    {
+        get => this.slashCommandInterceptorAsync;
+        set
+        {
+            this.slashCommandInterceptorAsync = value;
+            if (value is not null) this.SetSubmissionFeedback(null);
+        }
+    }
+    internal bool RequireSlashCommandRouting { get; set; }
+    public string? SubmissionFeedback => this.submissionFeedback;
+    public bool HasSubmissionFeedback => this.submissionFeedback is not null;
+
+    private void SetSubmissionFeedback(string? value)
+    {
+        if (this.SetProperty(ref this.submissionFeedback, value, nameof(this.SubmissionFeedback)))
+            this.RaisePropertyChanged(nameof(this.HasSubmissionFeedback));
+    }
 
     /// <summary>
     /// When set, called with (commandName, partialArguments, cancellationToken) whenever
@@ -342,8 +361,10 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
     public Task<bool> SubmitAsync(CancellationToken ct = default) =>
         this.SubmitAsync(this.targetQueueId, ct);
 
-    internal void ReportSubmissionFailure() =>
-        this.parent.ReportSubmissionFailure();
+    internal void ReportSubmissionFailure()
+    {
+        if (!this.HasSubmissionFeedback) this.parent.ReportSubmissionFailure();
+    }
 
     internal async Task SubmitWithFeedbackAsync(Func<Task<bool>> submit)
     {
@@ -456,6 +477,13 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
         string targetQueueId,
         CancellationToken ct)
     {
+        if (this.IsDefaultComposer && this.RequireSlashCommandRouting &&
+            text.StartsWith('/') && this.SlashCommandInterceptorAsync is null)
+        {
+            this.SetSubmissionFeedback("Slash commands will be available when startup completes. Your draft was preserved.");
+            return false;
+        }
+
         // Intercept slash commands on the default (primary) composer. Non-default queue
         // composers are used to append steering messages; slash commands are not applicable there.
         if (this.IsDefaultComposer
@@ -551,6 +579,7 @@ public sealed class QueueComposerViewModel : ViewModelBase, IQueueImmediacyViewM
 
     private void OnInputTextChanged(string text)
     {
+        this.SetSubmissionFeedback(null);
         this.completionsCts?.Cancel();
         this.completionsCts?.Dispose();
         this.completionsCts = null;

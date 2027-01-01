@@ -105,12 +105,12 @@ public sealed class RemoteModelHostTests
 
     private sealed class RuntimeFiles : IDisposable
     {
+        private readonly Phantom.Workspaces.Testing.TempDirectory directory =
+            Phantom.Workspaces.Testing.TempDirectory.ForTest("runtime");
+
         public RuntimeFiles()
         {
-            BaseDirectory = Path.Combine(
-                Environment.CurrentDirectory,
-                "TestResults",
-                $"remote-copilot-runtime-{Guid.NewGuid():N}");
+            BaseDirectory = this.directory.Path;
             var native = Directory.CreateDirectory(
                 Path.Combine(BaseDirectory, "runtimes", "win-x64", "native"));
             File.WriteAllText(Path.Combine(native.FullName, "copilot.exe"), "cli");
@@ -123,6 +123,6 @@ public sealed class RemoteModelHostTests
         public string BaseDirectory { get; }
         public string LaunchRoot { get; }
 
-        public void Dispose() => Directory.Delete(BaseDirectory, recursive: true);
+        public void Dispose() => this.directory.Dispose();
     }
 }

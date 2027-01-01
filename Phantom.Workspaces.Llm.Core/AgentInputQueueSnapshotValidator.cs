@@ -30,6 +30,7 @@ internal static class AgentInputQueueSnapshotValidator
                 if (string.IsNullOrWhiteSpace(item.ItemId)
                     || item.Messages.IsDefaultOrEmpty
                     || item.Messages.Any(static message => message is null)
+                    || !Enum.IsDefined(item.DeliveryState)
                     || !itemIds.Add(item.ItemId))
                 {
                     throw new ArgumentException("Queue snapshot contains invalid item identity or messages.", nameof(snapshot));

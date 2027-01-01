@@ -8,7 +8,7 @@ using Phantom.Workspaces.Services.DevTunnel;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class MainWindowRemoteAccessTests
+public sealed class MainWindowRemoteAccessTests : MainGuiTest
 {
     [AvaloniaFact(Timeout = 15_000)]
     public async Task ApplyRemoteAccessChangeAsync_DisablingActiveDevTunnel_DisposesWithoutRestart()

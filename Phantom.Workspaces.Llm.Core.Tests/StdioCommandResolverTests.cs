@@ -15,7 +15,8 @@ public sealed class StdioCommandResolverTests
         if (!OperatingSystem.IsWindows())
             return;
 
-        var tempDir = CreateTestDirectory("cmd-shim");
+        using var directory = Phantom.Workspaces.Testing.TempDirectory.ForTest("cmd-shim");
+        var tempDir = directory.Path;
         try
         {
             // Create a .cmd shim on a synthetic PATH so the resolver picks it up deterministically.
@@ -42,14 +43,15 @@ public sealed class StdioCommandResolverTests
         }
         finally
         {
-            try { Directory.Delete(tempDir, recursive: true); } catch { }
+            directory.Dispose();
         }
     }
 
     [Fact]
     public void ResolveCommand_MissingCommand_Throws()
     {
-        var tempDir = CreateTestDirectory("missing");
+        using var directory = Phantom.Workspaces.Testing.TempDirectory.ForTest("missing");
+        var tempDir = directory.Path;
         try
         {
             var environment = new StdioCommandResolver.ResolverEnvironment(
@@ -61,15 +63,8 @@ public sealed class StdioCommandResolverTests
         }
         finally
         {
-            try { Directory.Delete(tempDir, recursive: true); } catch { }
+            directory.Dispose();
         }
     }
 
-    private static string CreateTestDirectory(string suffix)
-    {
-        var path = Path.Combine(
-            AppContext.BaseDirectory,
-            $"stdio-command-resolver-{suffix}-{Guid.NewGuid():N}");
-        return Directory.CreateDirectory(path).FullName;
-    }
 }

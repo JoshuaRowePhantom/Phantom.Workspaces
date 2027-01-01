@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using AgentSchema;
 using Avalonia.Threading;
 using Phantom.Workspaces.Agent.Gui;
@@ -19,6 +21,7 @@ using Phantom.Workspaces.Llm.Remote;
 using Phantom.Workspaces.Llm.SlashCommands;
 using Phantom.Workspaces.Llm.Trust;
 using Phantom.Workspaces.Services;
+using Phantom.Workspaces.Services.Logging;
 using Phantom.Workspaces.Services.Navigation;
 using Phantom.Workspaces.Transport;
 using Phantom.Workspaces.Utilities;
@@ -34,6 +37,16 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
     private readonly IAgentSessionOwnerDecisionProvider ownerDecisionProvider;
     private readonly ITransportFactoryRegistry? transportFactoryRegistry;
     private readonly Func<Action, Task> invokeOnUiThreadAsync;
+    private readonly TimeProvider timeProvider;
+    private readonly TimeSpan stageDeadline;
+    private readonly ConcurrentDictionary<string, ObservableLoggerFactory> sessionLoggers =
+        new(StringComparer.Ordinal);
+
+    internal ObservableLoggerFactory GetSessionLogger(string sessionId)
+        => this.sessionLoggers.GetOrAdd(sessionId, static _ => new ObservableLoggerFactory());
+
+    internal void RegisterSessionLogger(string sessionId, ObservableLoggerFactory memoryFactory)
+        => this.sessionLoggers.TryAdd(sessionId, memoryFactory);
 
     /// <summary>
     /// The running-agent-chat table used by this handler. Exposed so co-located view models that
@@ -63,7 +76,9 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
         IRunningAgentChatTable runningAgentChatTable,
         IAgentSessionOwnerDecisionProvider ownerDecisionProvider,
         ITransportFactoryRegistry? transportFactoryRegistry = null,
-        Func<Action, Task>? invokeOnUiThreadAsync = null)
+        Func<Action, Task>? invokeOnUiThreadAsync = null,
+        TimeProvider? timeProvider = null,
+        TimeSpan? stageDeadline = null)
     {
         this.agentSessionShortcutContext = agentSessionShortcutContext;
         this.trustedExecutorSelector = trustedExecutorSelector;
@@ -72,6 +87,10 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             ?? throw new ArgumentNullException(nameof(ownerDecisionProvider));
         this.transportFactoryRegistry = transportFactoryRegistry;
         this.invokeOnUiThreadAsync = invokeOnUiThreadAsync ?? InvokeOnUiThreadAsync;
+        this.timeProvider = timeProvider ?? TimeProvider.System;
+        this.stageDeadline = stageDeadline ?? TimeSpan.FromSeconds(15);
+        if (this.stageDeadline <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(stageDeadline));
     }
 
     public ValueTask DisposeAsync() => lifetime.DisposeAsync();
@@ -79,7 +98,8 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
     public override ValueTask<bool> ShouldApplyTo(
         MainWindowViewModel mainWindowViewModel,
         Shortcut shortcut,
-        SubscribedEntityViewModel entityViewModel)
+        SubscribedEntityViewModel entityViewModel,
+        CancellationToken cancellationToken = default)
     {
         return ValueTask.FromResult(shortcut == Shortcut.Open
             && entityViewModel.IsEntityType("agent-session"));
@@ -95,6 +115,14 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             .FirstOrDefault(item => item.Tab.Entity?.EntityId == entityViewModel.EntityId);
         if (existingTab.Tab is not null)
         {
+            if (existingTab.Tab is AgentSessionWorkspaceTabViewModel failedTab
+                && failedTab.State == AgentTabState.Failed)
+            {
+                failedTab.ResetFailedLoading();
+                var scheduler = SynchronizationContextTaskScheduler.FromCurrent();
+                lifetime.Run(ct => InitializeTabInBackgroundAsync(
+                    mainWindowViewModel, entityViewModel, failedTab, scheduler, ct));
+            }
             return await mainWindowViewModel.NavigateToTabAsync(
                 new UiPath(existingTab.Pane.Id, existingTab.Tab.Id),
                 openEntityIfNoTab: true);
@@ -143,21 +171,64 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
     {
         (AgentViewModel agent, ObservableLoggerFactory loggerFactory, RunningAgentChatLease? lease)? result = null;
         var published = false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, tab.StartupCancellation);
+        ct = deadline.Token;
+        using var diagnosticScope = SessionAttachDiagnosticScope.Begin();
+        var stage = "service-initialization";
+        var correlation = SessionAttachDiagnosticScope.CurrentAttempt!;
+        var sessionEntityId = agentSessionEntity.EntityId.ToString();
+        var agentSessionId = tab.AgentSessionId
+            ?? (agentSessionEntity.Data is JsonElement data
+                ? ReadStringProperty(data, "agent-session-id")
+                : null)
+            ?? "unknown";
+        var ownerProfileEntityId = agentSessionEntity.Data is JsonElement ownerData
+            ? ReadOwnerProfileEntityId(ownerData) ?? "unknown"
+            : "unknown";
+        var started = this.timeProvider.GetTimestamp();
+        void SetWaitingForOwnerDecision(bool waiting)
+        {
+            if (waiting)
+                ReportStage("owner-decision");
+        }
+        var logger = mainWindowViewModel.ApplicationServices.LoggerFactory
+            .CreateLogger<OpenAgentSessionShortcutHandler>();
+        void ReportStage(string next)
+        {
+            logger.LogInformation(
+                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; outcome started. "
+                + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}.",
+                correlation,
+                next,
+                this.timeProvider.GetElapsedTime(started).TotalMilliseconds,
+                sessionEntityId,
+                agentSessionId,
+                ownerProfileEntityId);
+            stage = next;
+            _ = this.invokeOnUiThreadAsync(() =>
+            {
+                if (!ct.IsCancellationRequested)
+                    tab.StartupProgress.Report(tab.Title, next);
+            });
+        }
         try
         {
+            ReportStage(stage);
             result = await this.TryBuildAgentAsync(
-                mainWindowViewModel, agentSessionEntity, tab, foregroundScheduler, ct);
-            ct.ThrowIfCancellationRequested();
-            await this.invokeOnUiThreadAsync(() =>
+                mainWindowViewModel, agentSessionEntity, tab, foregroundScheduler,
+                deadline.Token, ReportStage, SetWaitingForOwnerDecision);
+            deadline.Token.ThrowIfCancellationRequested();
+            ReportStage("ready-publication");
+            await this.AwaitStageAsync(_ => this.invokeOnUiThreadAsync(() =>
             {
-                ct.ThrowIfCancellationRequested();
+                deadline.Token.ThrowIfCancellationRequested();
                 if (result is var (agent, loggerFactory, lease))
                 {
                     if (lease is not null)
                     {
                         tab.SetLease(lease);
                     }
-                    ct.ThrowIfCancellationRequested();
+                    deadline.Token.ThrowIfCancellationRequested();
                     tab.SetReady(agent, loggerFactory);
                     published = true;
                 }
@@ -168,35 +239,225 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
                 }
 
                 mainWindowViewModel.NotifyAgentTabStateChanged();
-            });
+            }), deadline.Token, "ready-publication");
+            if (result is not null)
+                logger.LogInformation(
+                    "Session loading; attempt {Attempt}; stage ready-publication; outcome ready. "
+                    + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}.",
+                    correlation,
+                    sessionEntityId,
+                    agentSessionId,
+                    ownerProfileEntityId);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            logger.LogInformation(
+                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; outcome cancelled. "
+                + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}.",
+                correlation,
+                stage,
+                this.timeProvider.GetElapsedTime(started).TotalMilliseconds,
+                sessionEntityId,
+                agentSessionId,
+                ownerProfileEntityId);
+        }
+        catch (SessionLoadingStageTimeoutException error)
+        {
+            logger.LogWarning(error,
+                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; reason stage-timeout. "
+                + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}.",
+                correlation,
+                error.Stage,
+                this.timeProvider.GetElapsedTime(started).TotalMilliseconds,
+                sessionEntityId,
+                agentSessionId,
+                ownerProfileEntityId);
+            await this.PublishLoadingFailureAsync(() =>
+            {
+                if (!ct.IsCancellationRequested && tab.State == AgentTabState.Loading)
+                {
+                    tab.SetFailed($"Session loading timed out at {error.Stage}. Check remote reachability and retry opening the session.");
+                    mainWindowViewModel.NotifyAgentTabStateChanged();
+                }
+            }, logger);
         }
         catch (Exception ex)
         {
-            await this.invokeOnUiThreadAsync(() =>
+            var diagnosticId = ex is RemoteAgentSessionException remote
+                ? remote.CorrelationId.ToString("D")
+                : "none";
+            var reason = ex is RemoteAgentStatusTimeoutException ? "status-timeout"
+                : ex is RemoteAgentStatusException status ? status.ReasonCode : "session-load-failure";
+            var snapshot = SessionLoadingDiagnostics.CaptureOperationalSnapshot(
+                stage, correlation, sessionEntityId, agentSessionId, ownerProfileEntityId,
+                this.timeProvider.GetElapsedTime(started).TotalMilliseconds,
+                agentSessionEntity.Data, diagnosticId, reason);
+            logger.LogWarning(ex,
+                "Session loading; attempt {Attempt}; stage {Stage}; elapsed-ms {ElapsedMs}; reason {Reason}. "
+                + "session-entity-id {SessionEntityId}; agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}; diagnostic-id {DiagnosticId}; "
+                + "operational-snapshot {Snapshot}.",
+                correlation,
+                stage,
+                this.timeProvider.GetElapsedTime(started).TotalMilliseconds,
+                reason,
+                sessionEntityId,
+                agentSessionId,
+                ownerProfileEntityId,
+                diagnosticId,
+                snapshot);
+            await this.PublishLoadingFailureAsync(() =>
             {
                 if (ct.IsCancellationRequested)
                 {
                     return;
                 }
 
-                tab.SetFailed(ex.Message);
+                var diagnosticSuffix = ex is RemoteAgentSessionException remoteSession
+                    ? $" Diagnostic id: {remoteSession.CorrelationId:D}."
+                    : string.Empty;
+                tab.SetFailed($"Session loading failed at {stage}. Check remote reachability and retry opening the session.{diagnosticSuffix}");
                 mainWindowViewModel.NotifyAgentTabStateChanged();
-            });
+            }, logger);
         }
         finally
         {
             if (!published && result is { } unpublished)
             {
-                await DisposeUnpublishedResultAsync(unpublished);
+                await this.AwaitLoadingCleanupAsync(DisposeUnpublishedResultAsync(unpublished), logger);
             }
         }
     }
 
     private static async Task InvokeOnUiThreadAsync(Action action)
         => await Dispatcher.UIThread.InvokeAsync(action);
+
+    internal Action CreateStartupCancellationAction(MainWindowViewModel main, AgentSessionWorkspaceTabViewModel tab)
+    {
+        var cancellation = tab.StartupCancellation;
+        return () => _ = this.invokeOnUiThreadAsync(() =>
+        {
+            if (cancellation.IsCancellationRequested)
+                return;
+            if (tab.State == AgentTabState.Loading)
+                tab.CancelStartup();
+            else if (tab.State == AgentTabState.Ready)
+                _ = main.RequestCloseTabAsync(tab);
+        });
+    }
+
+    private async Task PublishLoadingFailureAsync(Action action, ILogger logger)
+    {
+        using var timer = new CancellationTokenSource(this.stageDeadline, this.timeProvider);
+        try
+        {
+            var publication = this.invokeOnUiThreadAsync(() =>
+            {
+                if (!timer.IsCancellationRequested)
+                    action();
+            });
+            await publication.WaitAsync(timer.Token);
+        }
+        catch (OperationCanceledException) when (timer.IsCancellationRequested)
+        {
+            logger.LogWarning("Session loading; stage failure-publication; reason stage-timeout.");
+        }
+    }
+
+    internal async Task AwaitLoadingCleanupAsync(Task cleanup, ILogger? logger = null)
+    {
+        using var timer = new CancellationTokenSource(this.stageDeadline, this.timeProvider);
+        try
+        {
+            await cleanup.WaitAsync(timer.Token);
+        }
+        catch (OperationCanceledException) when (timer.IsCancellationRequested)
+        {
+            if (logger is not null)
+                logger.LogWarning("Session loading; stage resource-cleanup; reason stage-timeout.");
+            else
+                System.Diagnostics.Trace.TraceWarning("Session loading resource cleanup timed out.");
+        }
+    }
+
+    internal async Task<T> AwaitLoadingStageAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken ct,
+        string stage,
+        Func<T, Task>? disposeLate = null,
+        Action<string>? reportStage = null)
+        => await this.AwaitStageAsync(operation, ct, stage, disposeLate, reportStage);
+
+    private async Task<T> AwaitStageAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken ct,
+        string stage,
+        Func<T, Task>? disposeLate = null,
+        Action<string>? reportStage = null)
+    {
+        var boundedOperation = stage is "transport-choice" or "owner-profile-lookup" or "owner-takeover" or "local-profile-preferences";
+        using var timer = new CancellationTokenSource(
+            boundedOperation ? this.stageDeadline : Timeout.InfiniteTimeSpan,
+            this.timeProvider);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
+        var task = operation(linked.Token);
+        T result;
+        try
+        {
+            result = await task.WaitAsync(linked.Token);
+        }
+        catch (OperationCanceledException) when (timer.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            if (disposeLate is not null)
+                _ = this.DisposeLateStageAsync(task, disposeLate, stage, reportStage);
+            throw new SessionLoadingStageTimeoutException(stage);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            if (disposeLate is not null)
+                _ = this.DisposeLateStageAsync(task, disposeLate, stage, reportStage);
+            throw;
+        }
+        if (ct.IsCancellationRequested || timer.IsCancellationRequested)
+        {
+            if (disposeLate is not null)
+                await this.AwaitLoadingCleanupAsync(disposeLate(result));
+            ct.ThrowIfCancellationRequested();
+            throw new SessionLoadingStageTimeoutException(stage);
+        }
+        return result;
+    }
+
+    private async Task AwaitStageAsync(
+        Func<CancellationToken, Task> operation, CancellationToken ct, string stage)
+        => await this.AwaitStageAsync(async token =>
+        {
+            await operation(token);
+            return true;
+        }, ct, stage);
+
+    private async Task DisposeLateStageAsync<T>(
+        Task<T> task, Func<T, Task> dispose, string stage, Action<string>? reportStage)
+    {
+        try
+        {
+            await dispose(await task.ConfigureAwait(false)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+            reportStage?.Invoke("late-stage-cleanup-failed");
+            System.Diagnostics.Trace.TraceWarning(
+                "Session loading late-stage cleanup failed at {0}.", stage);
+        }
+    }
+
+    private sealed class SessionLoadingStageTimeoutException(string stage)
+        : TimeoutException("Session loading stage timed out.")
+    {
+        public string Stage { get; } = stage;
+    }
 
     private static async Task DisposeUnpublishedResultAsync(
         (AgentViewModel agent, ObservableLoggerFactory loggerFactory, RunningAgentChatLease? lease) result)
@@ -337,7 +598,11 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             ? ReadStringDictionary(pvElement)
             : null;
 
-        var agentServices = await this.agentSessionShortcutContext.CreateAgentServicesAsync(mainWindowViewModel);
+        var memoryFactory = this.GetSessionLogger(agentSessionId!);
+        var agentServices = await this.agentSessionShortcutContext.CreateAgentServicesAsync(
+            mainWindowViewModel,
+            new SessionTeeLoggerFactory(mainWindowViewModel.ApplicationServices.LoggerFactory, memoryFactory),
+            ct);
         var acquisition = await this.OpenPersistedSessionAsync(
             mainWindowViewModel,
             agentSessionEntityData,
@@ -363,25 +628,40 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             },
             ct);
 
-        if (lease.AgentChat is AgentChat localChat)
+        var resumed = false;
+        try
         {
-            localChat.EnqueueUserMessage(resumePrompt);
+            ct.ThrowIfCancellationRequested();
+            if (lease.AgentChat is AgentChat localChat)
+            {
+                localChat.EnqueueUserMessage(resumePrompt);
+            }
+            else
+            {
+                var queues = lease.AgentChat.InputQueues;
+                await queues.EnqueueAsync(
+                    new EnqueueAgentInputRequest
+                    {
+                        TargetQueueId = queues.DefaultQueue.Snapshot.QueueId,
+                        Messages = [new Microsoft.Extensions.AI.ChatMessage(
+                            Microsoft.Extensions.AI.ChatRole.User,
+                            resumePrompt)],
+                        CommandId = Guid.NewGuid(),
+                        ExpectedRevision = queues.Snapshot.Revision,
+                    },
+                    ct);
+            }
+            ct.ThrowIfCancellationRequested();
+            resumed = true;
+            return lease;
         }
-        else
+        finally
         {
-            var queues = lease.AgentChat.InputQueues;
-            await queues.EnqueueAsync(
-                new EnqueueAgentInputRequest
-                {
-                    TargetQueueId = queues.DefaultQueue.Snapshot.QueueId,
-                    Messages = [new Microsoft.Extensions.AI.ChatMessage(
-                        Microsoft.Extensions.AI.ChatRole.User,
-                        resumePrompt)],
-                    CommandId = Guid.NewGuid(),
-                    ExpectedRevision = queues.Snapshot.Revision,
-                });
+            if (!resumed)
+            {
+                await lease.DisposeAsync();
+            }
         }
-        return lease;
     }
 
     public async Task<AgentSessionWorkspaceTabViewModel> CreateAgentSessionTabAsync(
@@ -398,28 +678,31 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
 
     internal async Task<AgentSessionWorkspaceTabViewModel> CreateAgentSessionTabWithRemoteProfileAsync(
         CreateAgentSessionTabRequest request,
-        string? remoteProfileDisplayName)
+        string? remoteProfileDisplayName,
+        ObservableLoggerFactory sessionMemoryFactory)
     {
         ArgumentNullException.ThrowIfNull(request);
         return await this.CreateAgentSessionTabAsync(
             request.MainWindowViewModel,
             request.AgentSessionEntity,
             request.AgentChat,
-            remoteProfileDisplayName);
+            remoteProfileDisplayName,
+            sessionMemoryFactory);
     }
 
     private async Task<AgentSessionWorkspaceTabViewModel> CreateAgentSessionTabAsync(
         MainWindowViewModel mainWindowViewModel,
         SubscribedEntityViewModel agentSessionEntity,
         IAgentChat agentChat,
-        string? remoteProfileDisplayName)
+        string? remoteProfileDisplayName,
+        ObservableLoggerFactory? sessionMemoryFactory = null)
     {
         // #1122: Capture the UI-thread scheduler synchronously before any awaits so it truly
         // reflects the calling thread's SynchronizationContext, then thread it through to
         // AgentViewModel so its sub-agent restore continuation mutates UI-bound state on the
         // UI thread.
         var foregroundScheduler = SynchronizationContextTaskScheduler.FromCurrent();
-        var loggerFactory = new ObservableLoggerFactory();
+        var loggerFactory = sessionMemoryFactory ?? this.GetSessionLogger(agentChat.Information.AgentSessionId);
         var tab = new AgentSessionWorkspaceTabViewModel
         {
             Id = agentSessionEntity.EntityId.ToString(),
@@ -451,7 +734,9 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
         SubscribedEntityViewModel agentSessionEntity,
         AgentSessionWorkspaceTabViewModel tab,
         TaskScheduler foregroundScheduler,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<string>? reportStage = null,
+        Action<bool>? setWaitingForOwnerDecision = null)
     {
         if (agentSessionEntity.Data is not JsonElement agentSessionEntityData
             || !agentSessionEntityData.TryGetProperty("agent-session-id", out var agentSessionIdElement)
@@ -466,8 +751,14 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             ? ReadStringDictionary(pvElement)
             : null;
 
-        var loggerFactory = new ObservableLoggerFactory();
-        var agentServices = await this.agentSessionShortcutContext.CreateAgentServicesAsync(mainWindowViewModel, loggerFactory);
+        var loggerFactory = this.GetSessionLogger(agentSessionId!);
+        reportStage?.Invoke("service-initialization");
+        var agentServices = await this.AwaitStageAsync(stageToken =>
+            this.agentSessionShortcutContext.CreateAgentServicesAsync(
+                mainWindowViewModel,
+                new SessionTeeLoggerFactory(mainWindowViewModel.ApplicationServices.LoggerFactory, loggerFactory),
+                stageToken),
+            ct, "service-initialization");
 
         // Extract display-name and description from entity data to populate AgentChat properties
         string? entityDisplayName = null;
@@ -489,12 +780,21 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             mainWindowViewModel,
             agentSessionEntityData,
             AgentSessionOpenIntent.StartOrAttach,
-            ct);
+            ct, reportStage, setWaitingForOwnerDecision);
         tab.SetRemoteProfileDisplayName(acquisition.RemoteProfileDisplayName);
 
-        var lease = await this.runningAgentChatTable.AcquireAsync(
+        reportStage?.Invoke("remote-flight-chat-acquisition");
+        var lease = await this.AwaitStageAsync(stageToken => this.runningAgentChatTable.AcquireAsync(
             new AcquireAgentChatRequest
             {
+                ObserveInitializingChat = chat =>
+                {
+                    if (!ct.IsCancellationRequested)
+                        tab.StartupProgress.Observe(chat);
+                },
+                UseBoundedDisplayHistory = true,
+                ProgressCancellation = tab.StartupCancellation,
+                CancelStartup = this.CreateStartupCancellationAction(mainWindowViewModel, tab),
                 AgentSessionId = new AgentSessionId(agentSessionId!),
                 AgentSessionEntity = acquisition.Entity,
                 AgentServices = agentServices,
@@ -512,26 +812,31 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
                 AcquisitionMode = acquisition.Mode,
                 OwningProfileTransport = acquisition.Transport,
             },
-            ct);
-        var agentChat = lease.AgentChat;
-
-        // #1429: build + wire slash commands through the single GUI session-composition seam so this
-        // path can never diverge from the other launch paths.
-        var agent = this.ComposeSessionAgentViewModel(
-            new ComposeSessionAgentViewModelOptions
-            {
-                MainWindowViewModel = mainWindowViewModel,
-                LoggerFactory = loggerFactory,
-                AgentChat = agentChat,
-                AgentSessionEntity = agentSessionEntity,
-                Tab = tab,
-                ForegroundScheduler = foregroundScheduler,
-            });
-
-        var profileEntityId = mainWindowViewModel.EntityBroker.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId;
-        if (profileEntityId != default)
+            stageToken), ct, "remote-flight-chat-acquisition",
+            async late => await late.DisposeAsync(), reportStage);
+        AgentViewModel? agent = null;
+        try
         {
-            var profileEntities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync([profileEntityId]);
+            ct.ThrowIfCancellationRequested();
+            // #1429: build + wire slash commands through the single GUI session-composition seam.
+            agent = this.ComposeSessionAgentViewModel(
+                new ComposeSessionAgentViewModelOptions
+                {
+                    MainWindowViewModel = mainWindowViewModel,
+                    LoggerFactory = loggerFactory,
+                    AgentChat = lease.AgentChat,
+                    AgentSessionEntity = agentSessionEntity,
+                    Tab = tab,
+                    ForegroundScheduler = foregroundScheduler,
+                });
+
+            var profileEntityId = mainWindowViewModel.EntityBroker.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId;
+            if (profileEntityId != default)
+            {
+                reportStage?.Invoke("local-profile-preferences");
+                var profileEntities = await this.AwaitStageAsync(
+                    stageToken => mainWindowViewModel.EntityBroker.GetEntitiesAsync([profileEntityId], stageToken),
+                    ct, "local-profile-preferences");
             var profileEntity = profileEntities.FirstOrDefault();
             if (profileEntity?.Data is JsonElement profileData)
             {
@@ -543,17 +848,26 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
                 }
             }
 
-            agent.PropertyChanged += (sender, e) =>
-            {
-                if (e.PropertyName == nameof(AgentViewModel.ShowChatInputHelpText)
-                    && sender is AgentViewModel vm)
+                agent.PropertyChanged += (sender, e) =>
                 {
-                    _ = SaveChatInputHelpTextAsync(mainWindowViewModel, profileEntityId, vm.ShowChatInputHelpText);
-                }
-            };
-        }
+                    if (e.PropertyName == nameof(AgentViewModel.ShowChatInputHelpText)
+                        && sender is AgentViewModel vm)
+                    {
+                        _ = SaveChatInputHelpTextAsync(mainWindowViewModel, profileEntityId, vm.ShowChatInputHelpText);
+                    }
+                };
+            }
 
-        return (agent, loggerFactory, lease);
+            ct.ThrowIfCancellationRequested();
+            return (agent, loggerFactory, lease);
+        }
+        catch
+        {
+            if (agent is not null)
+                await this.AwaitLoadingCleanupAsync(agent.DisposeViewResourcesAsync().AsTask());
+            await this.AwaitLoadingCleanupAsync(lease.DisposeAsync().AsTask());
+            throw;
+        }
     }
 
     internal async Task<(
@@ -564,7 +878,9 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
         MainWindowViewModel mainWindowViewModel,
         JsonElement agentSessionEntity,
         AgentSessionOpenIntent openIntent,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<string>? reportStage = null,
+        Action<bool>? setWaitingForOwnerDecision = null)
     {
         if (!agentSessionEntity.TryGetProperty("ownership-generation", out _)
             || !agentSessionEntity.TryGetProperty("host-profile-entity-id", out var ownerElement)
@@ -581,7 +897,10 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             return (AgentChatAcquisitionMode.Local, null, agentSessionEntity, null);
         }
 
-        var ownerProfiles = await mainWindowViewModel.EntityBroker.GetEntitiesAsync([new EntityId(owner)]);
+        reportStage?.Invoke("owner-profile-lookup");
+        var ownerProfiles = await this.AwaitStageAsync(
+            stageToken => mainWindowViewModel.EntityBroker.GetEntitiesAsync([new EntityId(owner)], stageToken),
+            ct, "owner-profile-lookup");
         var remoteProfileDisplayName = ownerProfiles.FirstOrDefault()?.DisplayName;
         var registry = this.transportFactoryRegistry
             ?? mainWindowViewModel.TransportComposition?.TransportFactoryRegistry
@@ -589,11 +908,13 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
                 "The persisted agent session is owned by another profile, but remote transport is unavailable.");
         using var descriptor = JsonDocument.Parse(
             $$"""{"type":"user-computer-profile","entity-id":"{{owner:D}}"}""");
-        var transport = await registry.ConnectToAsync(
-            descriptor.RootElement,
-            ct);
+        reportStage?.Invoke("transport-choice");
+        var transport = await this.AwaitStageAsync(
+            stageToken => registry.ConnectToAsync(descriptor.RootElement, stageToken),
+            ct, "transport-choice", async late => await late.DisposeAsync(), reportStage);
         var acquisition = await this.ResolveRemoteOwnerAsync(
-            agentSessionEntity, owner, localOwner.Value, transport, openIntent, ct);
+            agentSessionEntity, owner, localOwner.Value, transport, openIntent, ct,
+            reportStage, setWaitingForOwnerDecision);
         return (
             acquisition.Mode,
             acquisition.Transport,
@@ -609,14 +930,15 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
         Guid owner,
         Guid localOwner,
         Phantom.Workspaces.Transport.ITransport transport,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<string>? reportStage = null)
         => await this.ResolveRemoteOwnerAsync(
             agentSessionEntity,
             owner,
             localOwner,
             transport,
             AgentSessionOpenIntent.StartOrAttach,
-            ct);
+            ct, reportStage);
 
     private async Task<(
         AgentChatAcquisitionMode Mode,
@@ -627,7 +949,9 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
         Guid localOwner,
         Phantom.Workspaces.Transport.ITransport transport,
         AgentSessionOpenIntent openIntent,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<string>? reportStage = null,
+        Action<bool>? setWaitingForOwnerDecision = null)
     {
         var transferTransport = false;
         try
@@ -635,13 +959,14 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             var generation = agentSessionEntity.GetProperty("ownership-generation").GetInt64();
             var statusRequest = new AgentSessionOpenRequest
             {
-                ProtocolVersion = 1,
+                ProtocolVersion = Phantom.Workspaces.Llm.Remote.AgentSessionProtocol.Version,
                 AgentSessionId = agentSessionEntity.GetProperty("agent-session-id").GetString()
                     ?? throw new InvalidOperationException("The persisted agent session id is missing."),
                 ExpectedOwningProfileEntityId = owner.ToString("D"),
                 ExpectedOwnershipGeneration = generation,
                 OpenIntent = AgentSessionOpenIntent.Status,
                 AttachmentToken = Guid.NewGuid().ToString("N"),
+                DiagnosticAttempt = SessionAttachDiagnosticScope.CurrentAttempt,
                 Capabilities = [],
             };
             var status = await RemoteAgentSessionClient.GetStatusAsync(
@@ -650,9 +975,19 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
                     Transport = transport,
                     OpenRequest = statusRequest,
                 },
-                ct);
-            var decision = await this.ownerDecisionProvider.ChooseAsync(
-                new AgentSessionOwnerDecisionContext(status, owner.ToString("D")), ct);
+                ct, this.stageDeadline, this.timeProvider, reportStage);
+            reportStage?.Invoke("owner-decision");
+            setWaitingForOwnerDecision?.Invoke(true);
+            AgentSessionOwnerDecision decision;
+            try
+            {
+                decision = await this.ownerDecisionProvider.ChooseAsync(
+                    new AgentSessionOwnerDecisionContext(status, owner.ToString("D")), ct);
+            }
+            finally
+            {
+                setWaitingForOwnerDecision?.Invoke(false);
+            }
             if (decision == AgentSessionOwnerDecision.ConnectOnOwner)
             {
                 transferTransport = true;
@@ -664,8 +999,9 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
                     agentSessionEntity);
             }
 
-            await RemoteAgentSessionClient.TakeOverAsync(
-                transport, statusRequest, localOwner.ToString(), ct);
+            reportStage?.Invoke("owner-takeover");
+            await this.AwaitStageAsync(stageToken => RemoteAgentSessionClient.TakeOverAsync(
+                transport, statusRequest, localOwner.ToString(), stageToken), ct, "owner-takeover");
             return (
                 AgentChatAcquisitionMode.Local,
                 null,
@@ -674,7 +1010,7 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
         finally
         {
             if (!transferTransport)
-                await transport.DisposeAsync();
+                await this.AwaitLoadingCleanupAsync(transport.DisposeAsync().AsTask());
         }
     }
 
@@ -692,6 +1028,16 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
         values["ownership-generation"] = generation;
         return JsonSerializer.SerializeToElement(values);
     }
+
+    private static string? ReadStringProperty(JsonElement data, string propertyName)
+        => data.TryGetProperty(propertyName, out var value)
+            && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+
+    private static string? ReadOwnerProfileEntityId(JsonElement entityData)
+        => ReadStringProperty(entityData, "host-profile-entity-id")
+            ?? ReadStringProperty(entityData, "owning-profile-entity-id");
 
     private static EntityId ReadHostProfileEntityId(JsonElement entityData)
     {
@@ -724,13 +1070,28 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
     public AgentViewModel ComposeSessionAgentViewModel(ComposeSessionAgentViewModelOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        options.Tab.ComposeRuntimeReplacement = replacement =>
+            Task.Factory.StartNew(
+                () => this.ComposeSessionAgentViewModel(options with { AgentChat = replacement }),
+                CancellationToken.None,
+                TaskCreationOptions.DenyChildAttach,
+                options.ForegroundScheduler);
+        var display = this.runningAgentChatTable.RunningSessions.FirstOrDefault(
+            session => session.SessionId.Value == options.AgentChat.Information.AgentSessionId);
+        if (display is not null)
+            options.Tab.ObserveSessionDisplay(display);
         var agent = BuildAgentViewModel(
             options.MainWindowViewModel,
             options.LoggerFactory,
             options.AgentChat,
             options.AgentSessionEntity.DisplayName,
             options.Tab.Id,
-            options.ForegroundScheduler);
+            options.ForegroundScheduler,
+            options.AgentChat is RemoteAgentChat
+                ? (parent, agentId, ct) => this.AttachRemoteChildAsync(
+                    options.MainWindowViewModel, parent, agentId, options.ForegroundScheduler, ct)
+                : null,
+            options.Tab.State == AgentTabState.Loading ? options.Tab.StartupProgress : null);
 
         var trustedExecutorIdentifier = ResolveTrustedExecutorIdentifier(options.MainWindowViewModel, options.AgentSessionEntity);
 
@@ -760,7 +1121,14 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
                 RenameSessionAsync = async (newName, ct) =>
                 {
                     await options.AgentSessionEntity.SaveDisplayNameAsync(newName);
-                    options.Tab.SetTitleExplicit(newName);
+                    // Publish the canonical rename to the running-agent projection so the popup and
+                    // ordinary headers update live even when no viewer tab exists for the session.
+                    if (options.Tab.AgentSessionId is { Length: > 0 } renamedSessionId)
+                    {
+                        this.runningAgentChatTable.ApplyAuthoritativeDisplayName(
+                            new AgentSessionId(renamedSessionId),
+                            newName);
+                    }
                 },
                 SetTabTitleAsync = (newTitle, ct) =>
                 {
@@ -793,35 +1161,101 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             : TrustProfile.LocalClientInstance;
     }
 
+    private async Task<IAgentChat> AttachRemoteChildAsync(
+        MainWindowViewModel window, IAgentChat parent, string agentId,
+        TaskScheduler foregroundScheduler, CancellationToken ct)
+    {
+        if (parent is not RemoteAgentChat remote)
+            throw new InvalidOperationException("The parent is not a remote session.");
+        var descriptor = await remote.OpenSubagentAsync(agentId, ct).ConfigureAwait(false);
+        if (descriptor.AgentId != agentId || string.IsNullOrWhiteSpace(descriptor.AgentSessionId)
+            || !Guid.TryParse(descriptor.OwningProfileEntityId, out var owner))
+            throw new InvalidOperationException("The owner returned an invalid child identity.");
+        var registry = this.transportFactoryRegistry
+            ?? window.TransportComposition?.TransportFactoryRegistry
+            ?? throw new InvalidOperationException("Remote transport is unavailable.");
+        using var profile = JsonDocument.Parse(
+            $$"""{"type":"user-computer-profile","entity-id":"{{owner:D}}"}""");
+        var transport = await registry.ConnectToAsync(profile.RootElement, ct).ConfigureAwait(false);
+        var client = new RemoteAgentSessionClient(transport);
+        try
+        {
+            var chat = await RemoteAgentChat.AttachAsync(new RemoteAgentChatAttachOptions
+            {
+                Client = client,
+                ForegroundScheduler = foregroundScheduler,
+                OpenRequest = new AgentSessionOpenRequest
+                {
+                    ProtocolVersion = Phantom.Workspaces.Llm.Remote.AgentSessionProtocol.Version,
+                    AgentSessionId = descriptor.AgentSessionId,
+                    ExpectedOwningProfileEntityId = descriptor.OwningProfileEntityId,
+                    ExpectedOwnershipGeneration = descriptor.OwnershipGeneration,
+                    OpenIntent = AgentSessionOpenIntent.Attach,
+                    AttachmentToken = Guid.NewGuid().ToString("N"),
+                    Capabilities = [],
+                },
+            }, ct).ConfigureAwait(false);
+            if (chat.Information.AgentSessionId != descriptor.AgentSessionId
+                || client.LastAppliedCursor?.Epoch != descriptor.RuntimeEpoch)
+            {
+                await chat.DisposeAsync().ConfigureAwait(false);
+                throw new InvalidOperationException("The child runtime changed during attachment.");
+            }
+            return chat;
+        }
+        catch
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
     private static AgentViewModel BuildAgentViewModel(
         MainWindowViewModel mainWindowViewModel,
         ObservableLoggerFactory loggerFactory,
         IAgentChat agentChat,
         string title,
         string agentSessionTabId,
-        TaskScheduler foregroundScheduler)
+        TaskScheduler foregroundScheduler,
+        Func<IAgentChat, string, CancellationToken, Task<IAgentChat>>? remoteChildResolver = null,
+        AgentStartupProgress? startupProgress = null)
     {
         // #1122: foregroundScheduler is a required constructor parameter on AgentViewModel so
         // sub-agent restore continuations run on the UI thread. Callers capture the scheduler
         // on the UI thread and thread it through.
-        return new AgentViewModel(new AgentViewModelOptions
+        var viewModel = new AgentViewModel(new AgentViewModelOptions
         {
             AgentChat = agentChat,
             DisplayName = title,
             Description = agentChat.Information.Description,
             LoggerFactory = loggerFactory,
             ForegroundScheduler = foregroundScheduler,
+            RemoteChildResolver = remoteChildResolver,
+            StartupProgress = startupProgress,
         })
         {
-            OpenUrlHandler = url => _ = mainWindowViewModel.OpenTabAsync(
-                new WebViewModel(url, mainWindowViewModel)
+            OpenDocumentLinkHandler = async (origin, reference, recorded) =>
+            {
+                var context = origin as IAgentDocumentContext;
+                var destination = AgentDocumentLinkResolver.Resolve(
+                    reference,
+                    recorded?.WorkingDirectory,
+                    origin is AgentChat && recorded is { IsLocalFileSystem: true }
+                        && recorded.MachineName == Environment.MachineName
+                        && (recorded.OwnerProfileId is null || recorded.OwnerProfileId == context?.DocumentOwnerProfileId));
+                var url = destination.IsFile ? destination.AbsoluteUri : reference;
+                await mainWindowViewModel.OpenTabAsync(
+                    new WebViewModel(url, mainWindowViewModel)
                 {
                     Id = $"web-{url}",
                     Title = url,
                 },
                 insertAfterTabId: agentSessionTabId,
-                workspacePaneId: mainWindowViewModel.FindWorkspacePaneIdForTab(agentSessionTabId)),
+                    workspacePaneId: mainWindowViewModel.FindWorkspacePaneIdForTab(agentSessionTabId));
+            },
         };
+        viewModel.OpenUrlHandler = reference => _ = viewModel.OpenDocumentLinkAsync(reference);
+        return viewModel;
     }
 
     private async Task<AgentSessionWorkspaceTabViewModel> CreateCloneTabAsync(

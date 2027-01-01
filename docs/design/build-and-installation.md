@@ -221,13 +221,16 @@ what `current` points at.
 #### What ends up in the release payload
 
 - `Phantom.Workspaces.exe` — the bundled GUI (runtime + all managed + native deps inside).
-- `runtimes\<rid>\native\copilot.exe` — the GitHub Copilot CLI, shipped as a **loose file** beside
-  the single-file exe, plus `copilot_runtime.dll` and the CLI `LICENSE.md` in the same folder.
+- `runtimes\<rid>\native\copilot-runtime.exe` — the SDK 1.0.13 runtime entrypoint, shipped as a
+  **loose file** alongside its identical `copilot.exe` compatibility alias, `runtime.node`,
+  `copilot_runtime.dll`, the SDK-staged native sidecars and the CLI `LICENSE.md`.
   `GitHub.Copilot.SDK` resolves the CLI strictly from
   `AppContext.BaseDirectory\runtimes\<rid>\native\copilot.exe` and does **not** search PATH, and
   single-file publish drops the SDK's Content-registered binary from the bundle, so the GUI csproj
-  target `PublishCopilotRuntimeLoose` copies it (and the license) from the build output into the
-  publish output. The CLI is redistributed **unmodified** under the GitHub Copilot CLI License; that
+  target `PublishCopilotRuntimeLoose` copies the SDK-staged native layout (and license) from the
+  build output into the publish output. The MXC containment binary
+  `phantom-copilot-wrapper.exe` is distinct from the SDK runtime entrypoint. The CLI is redistributed
+  **unmodified** under the GitHub Copilot CLI License; that
   license (added as content by `Phantom.Workspaces.Llm.Core.csproj`) ships beside the binary to
   satisfy the redistribution conditions (issue #1376).
 - A few assets the bundler intentionally leaves on disk if any (e.g. the WebView2 loader, if
@@ -283,12 +286,17 @@ Notes / proposed project settings (added to `Phantom.Workspaces.csproj` or a
 
 ### Versioning
 
-Single source of truth for version, consumed by the build, the `assemblyIdentity`, and any
-package manifest:
+Single source of truth for the application version, consumed by the build, the
+`assemblyIdentity`, and any package manifest:
 
-- Define `Version` / `InformationalVersion` centrally in `Directory.Build.props` (e.g.
-  `<Version>0.1.0</Version>`), or derive from Git tags via a tool (Nerdbank.GitVersioning or
-  `MinVer`) so a tag like `v0.1.0` drives the assembly + package version deterministically.
+- `Directory.Build.props` defines the repository's default `Version`. Release entry points pass
+  the tag-derived value as `PhantomReleaseVersion`; `Phantom.Workspaces.csproj` maps that scoped
+  property to its `Version`, from which the SDK derives the application's assembly, file, and
+  informational versions. Release entry points must not pass the well-known `Version` as a global
+  MSBuild property because it would override independently versioned transitive projects.
+- Vendored products keep their own version domains. In particular, `Microsoft.Mxc.Sdk`'s project
+  version must remain equal to the native `mxc_ffi` product version and must not be changed to the
+  Phantom application release version.
 - The Windows `app.manifest` version and the release tag are kept in sync with this value
   (the CI release job reads it). The deferred winget `PackageVersion` (`docs/design/winget.md`)
   would consume the same source.
@@ -547,6 +555,20 @@ environments, and release outputs) the build/installation design requires. Items
   integration suite. Scheduled (e.g. nightly), on-demand, and **gated before release**. A
   self-hosted Docker-capable Windows runner is only needed if a test ever requires *Windows*
   containers specifically.
+  - The Windows job downloads the standalone Copilot CLI version matching `GitHub.Copilot.SDK`
+    (and verifies the release archive's SHA-256), then sets `COPILOT_CLI_PATH` for real BYOK
+    tests. The SDK-staged `copilot.exe` is a server-only runtime, not the interactive CLI.
+    When upgrading the SDK, update the pinned CLI version and archive hash together. The
+    Windows test run uses the approved harness's `-maxcpucount:1` MSBuild serialization so
+    resource-heavy CLI, process, and browser tests do not compete across test hosts.
+  - The Linux job needs a working Docker daemon. The MongoDB broker creates both the data
+    directory and its `configdb` bind-mount source before `docker create`; unlike Docker
+    Desktop on Windows, Linux Docker rejects a missing `--mount` source. Hosted CI pre-pulls
+    Atlas Local before starting the test host and uses a 10-minute per-test inactivity
+    watchdog for cold replica-set/search startup. The image's non-root user also needs write
+    access to the bind mounts: CI sets `TMPDIR` to a dedicated workspace-local directory with
+    an inherited ACL for that image's UID, including the per-test replica-set directories.
+    Local test-harness defaults are unchanged.
   - **Targeting on Linux:** the full suite also contains **Windows-only** tests (Avalonia GUI,
     the `StartupTaskService`/scheduled-task and junction/symlink integration tests). The
     `ubuntu-latest` job therefore runs the **cross-platform data-layer Docker tests** (e.g. via
@@ -711,9 +733,12 @@ The **`release.yml`** workflow, triggered on a `v*` tag (or `workflow_dispatch`)
    caches, license-key env).
 2. **Build/test** — restore, build `-c Release`, run `.\scripts\run-tests.ps1`; fail on
    non-zero / failing log (upload the log artifact on failure).
-3. **Derive version** — read the single version source (tag → `Version`/`InformationalVersion`)
-   so every artifact and asset name is consistent.
-4. **Publish** — `dotnet publish` the GUI for `win-x64` (self-contained single-file, ReadyToRun).
+3. **Derive version** — read the tag and pass it as the application-scoped
+   `PhantomReleaseVersion`; use the same value for release asset names.
+4. **Publish** — `dotnet publish` the GUI for `win-x64` (self-contained single-file, ReadyToRun)
+   into clean, isolated build and publish directories. Validate the GUI assembly/executable
+   metadata from that exact build and validate every `Microsoft.Mxc.Sdk.dll` in that isolated
+   graph against the SDK project's own version and the published native runtime.
 5. **Package** — assemble the portable zip per arch (lead); later build Inno/WiX (or MSIX);
    **sign** the binaries/installer with the signing cert; compute each asset's `.sha256`.
 6. **Release** — create the GitHub Release for the tag, attach the assets + checksum files,
@@ -1051,19 +1076,38 @@ touch the developer's actual install or processes (respecting "don't kill my pro
 - **Copilot runtime bundled** (per RID) — `packaging\validate\Assert-CopilotRuntimePayload.ps1`
   asserts the published payload contains the loose file `runtimes\<rid>\native\copilot.exe`
   (`Publish_IncludesCopilotRuntime_ForEachRid`) and the GitHub Copilot CLI `LICENSE.md` beside it
-  (`Distribution_IncludesCopilotCliLicense`), and — for the host-arch RID — runs the bundled
-  `copilot.exe --version` to confirm the runtime launches (`InstalledPayload_StartsCopilotProvider_Smoke`).
-  Wired into `release.yml` (release gate) and `publish-validation.yml`. Rationale: the SDK resolves
-  the CLI strictly from `AppContext.BaseDirectory\runtimes\<rid>\native\copilot.exe` (no PATH
-  search); single-file publish drops that Content-registered binary, so it must be re-added as a
-  loose file (issue #1376). The `--version` smoke is skipped for the cross-arch payload because the
+  (`Distribution_IncludesCopilotCliLicense`), and — for the host-arch RID — launches the bundled
+  `copilot.exe` and confirms its expected server-mode argument validation, then starts a genuine
+  SDK `CopilotClient` from the published or ZIP-extracted layout. The probe explicitly sets
+  `RuntimeConnection.ForStdio` to the absolute payload `runtimes\<host-rid>\native\copilot.exe`
+  path, so inherited `COPILOT_CLI_PATH` or `COPILOT_SDK_DEFAULT_CONNECTION` settings cannot
+  substitute the invoking CLI's runtime or transport (issue #1808). A 20-second cancellation token
+  bounds startup, and an outer 90-second process-tree deadline bounds restore, launch, startup
+  and teardown. No credentials are passed to the probe, which performs only the SDK startup
+  handshake (not a model turn); cached user authentication may still be visible on the host.
+  This does not prove an authenticated chat turn or a deployed remote worker connection.
+  Wired into `release.yml` (release gate) and `publish-validation.yml`. Rationale: the payload must
+  contain `AppContext.BaseDirectory\runtimes\<rid>\native\copilot.exe` (no PATH search);
+  single-file publish drops that Content-registered binary, so it must be re-added as a
+  loose file (issue #1376). The startup smoke is skipped for the cross-arch payload because the
   bundled binary only executes on a matching CPU.
+  After deployment, rerun the same validator with `-PayloadDirectory` pointing to the worker's
+  **installed current directory** (the directory containing its `Phantom.Workspaces.exe`) and
+  `-RuntimeIdentifier win-x64`, without either skip switch. An extracted release ZIP has the
+  same installed-style layout and is tested locally, but does not establish that the actual
+  installation was updated or that a remote authenticated session completed a turn.
 - **Copilot SDK version pin** — `packaging\validate\Assert-CopilotSdkVersion.ps1` asserts
   `GitHub.Copilot.SDK` is pinned to the reviewed version in `Directory.Packages.props`
   (`PackageVersions_CopilotSdk_IsExpectedPinnedVersion`). The redistributed CLI version is fixed 1:1
   by the SDK version (SDK `1.0.13` -> CLI `1.0.83`), so an unreviewed bump would silently change the
   bundled binary.
 - **Version consistency** — assembly `InformationalVersion` == `app.manifest` == release tag.
+- **Independent version domains** —
+  `packaging\validate\Assert-PhantomReleaseVersion.ps1` checks the application assembly and
+  executable against `PhantomReleaseVersion`, while `Assert-MxcSdkVersion.ps1` checks every
+  managed SDK assembly in the clean build-artifact root against the SDK project and native
+  runtime versions. Payload and ZIP validation receive that artifact root explicitly; they never
+  select a newer assembly from a developer's repository-wide `bin` directories.
 - **Release-artifact hash** — uploaded asset SHA256 matches the published `.sha256`.
 - **Subsystem assertion** — verify the published exe's PE header is GUI-subsystem (no console
   flash) — a tiny header check in CI.

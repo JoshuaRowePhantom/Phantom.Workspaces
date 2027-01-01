@@ -1,9 +1,10 @@
 using Microsoft.Extensions.AI;
+using Moq;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 using System.Collections.Specialized;
-using System.Security;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Llm.Secrets;
 using Phantom.Workspaces.Llm.Trust;
 
@@ -161,6 +162,11 @@ public sealed class McpToolIntegrationTests
         });
 
         using var requestTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await chat.Initialization.WaitAsync(requestTimeout.Token);
+        var serverNode = Assert.Single(chat.Tools, tool => tool.Name == "test-mcp");
+        Assert.True(serverNode.IsEnabled, serverNode.Status);
+        Assert.Contains(serverNode.Children, tool =>
+            tool.IsEnabled && string.Equals(tool.Name, "ping", StringComparison.OrdinalIgnoreCase));
         chat.EnqueueUserMessage("hello");
         await client.WaitForRequestAsync(requestTimeout.Token);
 
@@ -238,15 +244,12 @@ public sealed class McpToolIntegrationTests
         }));
 
     [Fact]
-    public async Task AgentChat_SecretGatedMcpApiKey_ConnectsWithoutEnvironmentVariable()
+    public async Task AgentChat_SecretGatedMcpApiKey_RejectsHttpBeforeUsingMaterial()
     {
-        // #1398 end-to-end: a manifest whose MCP "key" server uses a ${SECRET:...} apiKey, with a
-        // stub SecretProvider (and no environment variable set), materializes the placeholder to an
-        // opaque handle and opens the server via the secret-aware key arm.
+        // The broker transport requires HTTPS even after a manifest credential was approved.
         await using var server = await TestMcpServerProcess.StartAsync();
 
-        var provider = new StubSecretProvider();
-        provider.Secrets["GitHubToken"] = ToSecureString("secret-gated-token");
+        var provider = new Secrets.ManifestAccessTestBroker { Material = "secret-gated-token" };
 
         var manifest = AgentManifestLoader.LoadManifestFromJson($$"""
         {
@@ -274,7 +277,7 @@ public sealed class McpToolIntegrationTests
             AgentManifest = manifest,
             AgentServices = new AgentServices
             {
-                SecretProvider = provider,
+                AccessBroker = provider,
                 ChatClientOverride = new DeterministicTestChatClient(),
             },
             PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
@@ -284,20 +287,20 @@ public sealed class McpToolIntegrationTests
 
         Assert.Contains(
             chat.History,
-            item => DiagnosticText(item).Contains("Opened MCP server 'github-secret-gated'", StringComparison.Ordinal));
-        Assert.True(provider.CallCount > 0, "The secret provider should have been consulted during materialization.");
-    }
-
-    private static SecureString ToSecureString(string value)
-    {
-        var secure = new SecureString();
-        foreach (var ch in value)
-        {
-            secure.AppendChar(ch);
-        }
-
-        secure.MakeReadOnly();
-        return secure;
+            item => DiagnosticText(item).Contains("MCP credential access is unavailable.", StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            chat.History,
+            item => DiagnosticText(item).Contains("Opened MCP server", StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            chat.History,
+            item => DiagnosticText(item).Contains(provider.Material, StringComparison.Ordinal));
+        Assert.Single(provider.Requests);
+        Mock.Get(provider.Context.Policy).Verify(
+            policy => policy.ValidateAsync(
+                It.IsAny<ReleaseAuthorizationIdentifier>(),
+                It.IsAny<ReleasePolicyRequest>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
     }
 
     [Fact]
@@ -312,12 +315,21 @@ public sealed class McpToolIntegrationTests
         {
             await using var server = await TestMcpServerProcess.StartAsync();
 
-            var provider = new StubSecretProvider();
-            provider.Secrets["GitHubToken"] = ToSecureString("secret-gated-token");
+            var provider = new Secrets.ManifestAccessTestBroker { Material = "secret-gated-token" };
+            var acquired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var broker = new Mock<IAccessBroker>(MockBehavior.Strict);
+            broker.Setup(value => value.AcquireAsync(
+                    It.IsAny<StoredSecretAccessRequest>(), It.IsAny<CancellationToken>()))
+                .Returns(async (StoredSecretAccessRequest storedRequest, CancellationToken cancellationToken) =>
+                {
+                    var result = await provider.AcquireAsync(storedRequest, cancellationToken);
+                    acquired.TrySetResult();
+                    return result;
+                });
 
             await using var cache = new AgentChatSessionCache(new AgentServices
             {
-                SecretProvider = provider,
+                AccessBroker = broker.Object,
                 AgentPersistenceStoreOverride = new InMemoryAgentPersistenceStore(),
             });
 
@@ -349,7 +361,10 @@ public sealed class McpToolIntegrationTests
             {
             }
 
-            Assert.True(provider.CallCount > 0, "The secret provider should have been consulted during session launch.");
+            await acquired.Task.WaitAsync(timeout.Token);
+            Assert.Equal("GitHubToken", Assert.Single(provider.Requests).Reference.Name);
+            broker.Verify(value => value.AcquireAsync(
+                It.IsAny<StoredSecretAccessRequest>(), It.IsAny<CancellationToken>()), Times.Once);
         }
         finally
         {
@@ -357,24 +372,4 @@ public sealed class McpToolIntegrationTests
         }
     }
 
-    private sealed class StubSecretProvider : ISecretProvider
-    {
-        public int CallCount { get; private set; }
-        public Dictionary<string, SecureString> Secrets { get; } = [];
-
-        public Task<RequestSecretsResult?> RequestSecretsAsync(IReadOnlyList<SecretRequest> requests, CancellationToken cancellationToken)
-        {
-            this.CallCount++;
-            var retrievers = requests
-                .Where(request => this.Secrets.ContainsKey(request.SecretName))
-                .Select(request => new SecretRetriever
-                {
-                    SecretName = request.SecretName,
-                    Secret = _ => Task.FromResult(this.Secrets[request.SecretName]),
-                })
-                .ToArray();
-
-            return Task.FromResult<RequestSecretsResult?>(new RequestSecretsResult(retrievers, []));
-        }
-    }
 }

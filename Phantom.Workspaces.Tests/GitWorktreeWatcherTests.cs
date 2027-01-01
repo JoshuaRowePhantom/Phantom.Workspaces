@@ -24,15 +24,15 @@ public sealed class GitWorktreeWatcherTests : IDisposable
     [AvaloniaFact(Timeout = 10_000)]
     public void GitWorktreeWatcher_AfterTestCompletes_LeavesNoTempDirectoryBehind()
     {
-        // Sentinel: dispose a sibling TempDirectory and assert the
-        // directory it allocated is fully removed. Regressions in the
-        // exception-safe cleanup path fail this test.
+        // This nested scenario completes explicitly; the fixture itself waits
+        // for the final test outcome before deleting its storage.
         string siblingPath;
         using (var sibling = new TempDirectory("pw-watcher-sentinel-"))
         {
             siblingPath = sibling.Path;
             File.WriteAllText(Path.Combine(siblingPath, "some-file.txt"), "content");
             Assert.True(Directory.Exists(siblingPath));
+            sibling.Complete();
         }
 
         Assert.False(Directory.Exists(siblingPath));

@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.ViewModels;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 
 namespace Phantom.Workspaces;
 
@@ -90,15 +91,52 @@ public sealed class EntityBroker
     public static async Task<EntityBroker> CreateInitializedAsync(
         RepositorySource repositorySource,
         CancellationToken cancellationToken = default,
-        string? userComputerProfileOverride = null)
-    {
-        var repository = await EntityRepository.CreateAsync(repositorySource, userComputerProfileOverride);
-        cancellationToken.ThrowIfCancellationRequested();
+        string? userComputerProfileOverride = null,
+        IAccessBroker? accessBroker = null,
+        Func<AccessPresentationScope>? accessPresentationScope = null,
+        DevTunnelIdentityRoute? devTunnelIdentityRoute = null)
+        => await CreateInitializedAsync(new EntityRepositoryInitializationOptions
+        {
+            RepositorySource = repositorySource,
+            UserComputerProfileOverride = userComputerProfileOverride,
+            AccessBroker = accessBroker,
+            AccessPresentationScope = accessPresentationScope,
+            DevTunnelIdentityRoute = devTunnelIdentityRoute,
+        }, cancellationToken);
 
-        var broker = new EntityBroker(repository);
-        await broker.InitializeAsync(cancellationToken);
-        broker.InterestCatalog = await InterestCatalog.CreateAsync(broker, cancellationToken);
-        return broker;
+    internal static async Task<EntityBroker> CreateInitializedAsync(
+        EntityRepositoryInitializationOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        using var startup = RepositoryStartupDiagnostics.Start("broker-initialization");
+        // In-memory awaits can complete synchronously through seed validation. Offload only
+        // repository work; broker construction and initialization retain the caller's UI context.
+        var repository = await Task.Run(
+            () => EntityRepository.CreateAsync(
+                options,
+                cancellationToken),
+            cancellationToken);
+
+        try
+        {
+            EntityBroker broker;
+            using (RepositoryStartupDiagnostics.Start("broker-construction"))
+                broker = new EntityBroker(repository);
+            using (RepositoryStartupDiagnostics.Start("broker-initialize"))
+                await broker.InitializeAsync(cancellationToken);
+            using (RepositoryStartupDiagnostics.Start("broker-interest-catalog"))
+                broker.InterestCatalog = await InterestCatalog.CreateAsync(broker, cancellationToken);
+            return broker;
+        }
+        catch (Exception initializationFailure)
+        {
+            try { await repository.DisposeAsync(); }
+            catch (Exception cleanupFailure)
+            {
+                throw new AggregateException("Broker initialization and cleanup failed.", initializationFailure, cleanupFailure);
+            }
+            throw;
+        }
     }
 
     public event EventHandler<EntityBrokerChangedEventArgs>? Changed;
@@ -159,6 +197,7 @@ public sealed class EntityBroker
         GetRequest request,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var key = JsonSerializer.Serialize(request);
 
         lock (this.gate)
@@ -171,6 +210,9 @@ public sealed class EntityBroker
         }
 
         var subscribedGet = new SubscribedGet(this, request);
+        // A cancelled population must not leave an unfinished subscription in the shared cache.
+        await subscribedGet.RefreshAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         lock (this.gate)
         {
             if (this.subscribedGets.TryGetValue(key, out var existingRef)
@@ -182,7 +224,6 @@ public sealed class EntityBroker
             this.subscribedGets[key] = new WeakReference<SubscribedGet>(subscribedGet);
         }
 
-        await subscribedGet.RefreshAsync(cancellationToken);
         return subscribedGet;
     }
 
@@ -195,6 +236,7 @@ public sealed class EntityBroker
         QueryRequest request,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var key = JsonSerializer.Serialize(request);
 
         lock (this.gate)
@@ -207,6 +249,8 @@ public sealed class EntityBroker
         }
 
         var subscribedQuery = new SubscribedQuery(this, request);
+        await subscribedQuery.RefreshAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         lock (this.gate)
         {
             if (this.subscribedQueries.TryGetValue(key, out var existingRef)
@@ -218,7 +262,6 @@ public sealed class EntityBroker
             this.subscribedQueries[key] = new WeakReference<SubscribedQuery>(subscribedQuery);
         }
 
-        await subscribedQuery.RefreshAsync(cancellationToken);
         return subscribedQuery;
     }
 

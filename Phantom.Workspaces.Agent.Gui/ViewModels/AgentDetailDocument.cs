@@ -22,6 +22,7 @@ public sealed class AgentDetailDocument : Document
     internal void Initialize(AgentDetailDocumentItem item)
     {
         base.Context = item;
+        item.PropertyChanged += this.OnItemChanged;
         this.Id = item.Key;
         this.Title = item.Title;
         this.CanClose = false;
@@ -30,5 +31,16 @@ public sealed class AgentDetailDocument : Document
         this.CanDrop = false;
         this.CanPin = false;
         this.CanDockAsDocument = false;
+    }
+
+    internal void DetachItem()
+    {
+        if (this.Item is { } item) item.PropertyChanged -= this.OnItemChanged;
+    }
+
+    private void OnItemChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AgentDetailDocumentItem.Content))
+            this.OnPropertyChanged(nameof(this.DetailContent));
     }
 }

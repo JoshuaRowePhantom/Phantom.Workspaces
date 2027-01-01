@@ -15,7 +15,7 @@ namespace Phantom.Workspaces.Tests;
 /// from <see cref="AgentManifestLaunchpadViewModel"/>. Verifies manifest-driven row construction,
 /// aggregate validity, by-name value/selection collection, and persist-by-name-until-launch behavior.
 /// </summary>
-public sealed class ManifestParametersViewModelTests
+public sealed class ManifestParametersViewModelTests : MainGuiTest
 {
     private const string ManifestAEntityId = "d1463001-0000-4000-8000-000000000001";
     private const string ManifestBEntityId = "d1463002-0000-4000-8000-000000000002";

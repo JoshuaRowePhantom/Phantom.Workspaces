@@ -1,5 +1,6 @@
 using AgentSchema;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Time.Testing;
 using MongoDB.Bson;
 using Phantom.Workspaces.Llm.Interfaces;
 
@@ -115,7 +116,7 @@ public class AgentChatPersistenceIntegrationTests
             new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new FunctionCallContent("c0", "tool", null)] });
         stream.EnqueueUpdate(
             new ChatResponseUpdate { Role = ChatRole.Tool, Contents = [new FunctionResultContent("c0", "r0")] });
-        stream.EnqueueUpdate(
+        var following = stream.EnqueueUpdate(
             new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new TextContent("after")], FinishReason = ChatFinishReason.Stop },
             isReady: false);
         stream.Complete(isReady: false);
@@ -128,10 +129,23 @@ public class AgentChatPersistenceIntegrationTests
             DisplayNameOverride = "test",
         });
 
+        var resultPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, change) =>
+        {
+            if (change.NewItems is null) return;
+            foreach (AgentChatRunningItem item in change.NewItems)
+                item.OwnedItems.DeltasApplied += (_, envelope) =>
+                {
+                    if (envelope.Changes.Any(delta => delta.Item?.Contents
+                        .OfType<FunctionResultContent>()
+                        .Any(result => result.CallId == "c0" && Equals(result.Result, "r0")) == true))
+                        resultPublished.TrySetResult();
+                };
+        };
         chat.EnqueueUserMessage("hi");
-
-        // Wait until FC and FR are both promoted to History (user + FC + FR = 3 items).
-        await WaitForHistoryCountAsync(chat.History, 3, "user + FC + FR promoted");
+        await following.WaitForClaimedAsync();
+        // FR remains running until sealed; FC is already checkpointed before this acknowledgement.
+        await resultPublished.Task;
 
         await chat.InterruptAsync(CancellationToken.None);
 
@@ -147,6 +161,78 @@ public class AgentChatPersistenceIntegrationTests
         Assert.Contains(messages, m =>
             m.Role == ChatRole.Assistant
             && m.Contents.OfType<FunctionCallContent>().Any(c => c.CallId == "c0"));
+    }
+
+    [Fact]
+    public async Task AgentChat_DisposeImmediatelyAfterTurnCompletes_PersistsFinalTurnMessage()
+    {
+        var store = new InMemoryAgentPersistenceStore();
+        var client = new DeterministicTestChatClient();
+        var frozenDomainTime = new FakeTimeProvider();
+        var frozenDisposalTime = new FakeTimeProvider();
+        var stream = client.EnqueueStreamingResponse();
+        stream.EnqueueUpdate(
+            new ChatResponseUpdate
+            {
+                Role = ChatRole.Assistant,
+                Contents = [new FunctionCallContent("call-shell-1", "shell", null)],
+            });
+        stream.EnqueueUpdate(
+            new ChatResponseUpdate
+            {
+                Role = ChatRole.Tool,
+                Contents = [new FunctionResultContent("call-shell-1", "shell-ok")],
+            });
+        var terminal = stream.EnqueueUpdate(
+            new ChatResponseUpdate
+            {
+                Role = ChatRole.Assistant,
+                FinishReason = ChatFinishReason.Stop,
+            },
+            isReady: false);
+        stream.Complete();
+
+        var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        {
+            AgentDefinition = AgentDefinitionLoader.LoadAgentFromJson(DefaultAgentDefinitionJson),
+            ConfiguredStore = store,
+            ClientOverride = client,
+            DisplayNameOverride = "test",
+            TimeProvider = frozenDomainTime,
+            DisposalTimeProvider = frozenDisposalTime,
+        });
+        var resultPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, change) =>
+        {
+            if (change.NewItems is null) return;
+            foreach (AgentChatRunningItem item in change.NewItems)
+                item.OwnedItems.DeltasApplied += (_, envelope) =>
+                {
+                    if (envelope.Changes.Any(delta => delta.Item?.Contents
+                        .OfType<FunctionResultContent>()
+                        .Any(result => result.CallId == "call-shell-1" && Equals(result.Result, "shell-ok")) == true))
+                        resultPublished.TrySetResult();
+                };
+        };
+        chat.EnqueueUserMessage("hi");
+        await terminal.WaitForClaimedAsync();
+        // The current result is published in RunningItems, not sealed History, until Stop arrives.
+        await resultPublished.Task;
+
+        var disposal = chat.DisposeAsync().AsTask();
+        Assert.False(disposal.IsCompleted);
+        terminal.MarkReady();
+        await disposal;
+
+        var messages = await store.ReadMessagesAsync(
+            new ReadMessagesRequest { AgentSessionId = chat.AgentSessionId },
+            CancellationToken.None);
+        var finalResult = Assert.Single(
+            messages
+                .SelectMany(message => message.Contents)
+                .OfType<FunctionResultContent>(),
+            result => result.CallId == "call-shell-1");
+        Assert.Equal("shell-ok", finalResult.Result);
     }
 
     [Fact]
@@ -190,7 +276,6 @@ public class AgentChatPersistenceIntegrationTests
         System.Collections.Specialized.INotifyCollectionChanged collection)
     {
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var timeout = Task.Delay(TimeSpan.FromSeconds(30));
 
         void OnChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
         {
@@ -208,11 +293,7 @@ public class AgentChatPersistenceIntegrationTests
                 return;
             }
 
-            var completed = await Task.WhenAny(signal.Task, timeout);
-            if (completed == timeout)
-            {
-                throw new TimeoutException("Timeout waiting for running items to become empty.");
-            }
+            await signal.Task;
         }
         finally
         {
@@ -226,7 +307,6 @@ public class AgentChatPersistenceIntegrationTests
         string description)
     {
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var timeout = Task.Delay(TimeSpan.FromSeconds(30));
 
         void OnChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
         {
@@ -244,11 +324,7 @@ public class AgentChatPersistenceIntegrationTests
                 return;
             }
 
-            var completed = await Task.WhenAny(signal.Task, timeout);
-            if (completed == timeout)
-            {
-                throw new TimeoutException($"Timeout waiting for {description}.");
-            }
+            await signal.Task;
         }
         finally
         {

@@ -142,31 +142,37 @@ public sealed class AgentChatInputQueueControlKeyTests
     }
 
     [Fact]
-    public async Task HandleEditKey_Enter_SavesEditAndExitsEditMode()
+    public Task HandleEditKey_Enter_SavesEditAndExitsEditMode() =>
+        InputQueueForegroundFixture.RunAsync(CreateAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "edited";
 
-        var handled = AgentChatInputQueueControl.HandleEditKey(entry, Key.Enter, KeyModifiers.None);
+        var handled = false;
+        await fixture.ChangeAsync(
+            () => handled = AgentChatInputQueueControl.HandleEditKey(entry, Key.Enter, KeyModifiers.None),
+            snapshot => InputQueueForegroundFixture.ReadText(snapshot.Queues.Single(q => q.QueueId == queue.Queue.QueueId).Items.Single()) == "edited");
+        await InputQueueForegroundFixture.WaitForEditCompletionAsync(entry);
 
         Assert.True(handled);
         Assert.False(entry.IsEditing);
         Assert.Equal("edited", Assert.Single(queue.Items).Text);
         Assert.Empty(chat.History);
-    }
+    });
 
     [Fact]
-    public async Task HandleEditKey_ShiftEnter_IsNotHandledSoNewlineInserts()
+    public Task HandleEditKey_ShiftEnter_IsNotHandledSoNewlineInserts() =>
+        InputQueueForegroundFixture.RunAsync(CreateAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "edited";
@@ -176,15 +182,16 @@ public sealed class AgentChatInputQueueControlKeyTests
         Assert.False(handled);
         Assert.True(entry.IsEditing);
         Assert.Equal("original", Assert.Single(queue.Items).Text);
-    }
+    });
 
     [Fact]
-    public async Task HandleEditKey_OrdinaryKey_IsNotHandled()
+    public Task HandleEditKey_OrdinaryKey_IsNotHandled() =>
+        InputQueueForegroundFixture.RunAsync(CreateAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "edited";
@@ -195,35 +202,41 @@ public sealed class AgentChatInputQueueControlKeyTests
         Assert.True(entry.IsEditing);
         Assert.Equal("edited", entry.EditText);
         Assert.Equal("original", Assert.Single(queue.Items).Text);
-    }
+    });
 
     [Fact]
-    public async Task HandleEditKey_CtrlEnter_RemovesFromQueueAndPostsToDefaultQueue()
+    public Task HandleEditKey_CtrlEnter_RemovesFromQueueAndPostsToDefaultQueue() =>
+        InputQueueForegroundFixture.RunAsync(CreateAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "send now";
 
-        var handled = AgentChatInputQueueControl.HandleEditKey(entry, Key.Enter, KeyModifiers.Control);
+        var handled = false;
+        await fixture.ChangeAsync(
+            () => handled = AgentChatInputQueueControl.HandleEditKey(entry, Key.Enter, KeyModifiers.Control),
+            snapshot => snapshot.Queues.Single(q => q.QueueId == queue.Queue.QueueId).Items.IsEmpty);
+        await InputQueueForegroundFixture.WaitForEditCompletionAsync(entry);
         await WaitForConditionAsync(chat.History, () => chat.History.Count >= 2, "edited queue item submission to complete");
 
         Assert.True(handled);
         Assert.False(entry.IsEditing);
         Assert.Empty(queue.Items);
         Assert.Equal("send now", string.Concat(chat.History[0].Contents.OfType<TextContent>().Select(static content => content.Text)));
-    }
+    });
 
     [Fact]
-    public async Task HandleEditKey_Escape_CancelsEditWithoutSaving()
+    public Task HandleEditKey_Escape_CancelsEditWithoutSaving() =>
+        InputQueueForegroundFixture.RunAsync(CreateAgentDefinition(), async fixture =>
     {
-        await using var chat = await CreateChatAsync();
-        var viewModel = new InputQueueViewModel(new InputQueueViewModelOptions { AgentChat = chat });
+        var chat = fixture.Chat;
+        var viewModel = fixture.CreateViewModel();
         var queue = chat.QueueManager.CreateInputQueue(immediacy: AgentInputQueueImmediacy.Held);
-        viewModel.AppendToQueue(queue.Queue.QueueId, "original");
+        await fixture.AppendAsync(viewModel, queue.Queue.QueueId, "original");
         var entry = Assert.Single(viewModel.Queues[1].Items);
         entry.EditCommand.Execute(null);
         entry.EditText = "discarded";
@@ -234,7 +247,7 @@ public sealed class AgentChatInputQueueControlKeyTests
         Assert.False(entry.IsEditing);
         Assert.Equal("original", entry.EditText);
         Assert.Equal("original", Assert.Single(queue.Items).Text);
-    }
+    });
 
     [Fact]
     public async Task HandleInputKey_CtrlQ_WithEmptyComposer_ReturnsFalse()

@@ -368,7 +368,7 @@ public sealed class RemoteExecutionProductionPathTests
         Peer = Peer(),
         OpenRequest = new AgentSessionOpenRequest
         {
-            ProtocolVersion = 1,
+            ProtocolVersion = Phantom.Workspaces.Llm.Remote.AgentSessionProtocol.Version,
             AgentSessionId = "production-takeover",
             ExpectedOwningProfileEntityId = owner.ToString(),
             ExpectedOwnershipGeneration = ownershipGeneration,

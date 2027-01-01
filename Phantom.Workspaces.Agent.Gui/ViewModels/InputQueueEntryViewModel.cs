@@ -17,6 +17,7 @@ public sealed class InputQueueEntryViewModel : ViewModelBase
     private string editText;
     private ImmutableArray<ChatMessage> messages;
     private ObservableCollection<InputQueueEntryAttachmentViewModel> attachments;
+    private AgentInputDeliveryState deliveryState;
 
     public event EventHandler? EditStarted;
 
@@ -28,6 +29,7 @@ public sealed class InputQueueEntryViewModel : ViewModelBase
         this.parent = parent;
         this.queueId = queueId;
         this.ItemId = item.ItemId;
+        this.deliveryState = item.DeliveryState;
         this.messages = item.Messages;
         this.Text = ReadText(item.Messages);
         this.editText = this.Text;
@@ -43,6 +45,19 @@ public sealed class InputQueueEntryViewModel : ViewModelBase
     public string ItemId { get; }
 
     public string Text { get; private set; }
+
+    public bool CanEdit => this.deliveryState == AgentInputDeliveryState.Pending;
+    public bool CanRemove => this.deliveryState is not (AgentInputDeliveryState.Sending
+        or AgentInputDeliveryState.AwaitingOrderedReceipt);
+    public string DeliveryStatus => this.deliveryState switch
+    {
+        AgentInputDeliveryState.Sending => "Sending; delivery not yet confirmed.",
+        AgentInputDeliveryState.AwaitingOrderedReceipt => "Sent; waiting for earlier input receipt.",
+        AgentInputDeliveryState.DeliveryUncertain => "Delivery uncertain. Not resent; review the conversation before submitting again.",
+        AgentInputDeliveryState.Failed => "Input delivery or history receipt failed. Not resent; review before submitting again.",
+        _ => string.Empty,
+    };
+    public bool HasDeliveryStatus => this.deliveryState != AgentInputDeliveryState.Pending;
 
     public ObservableCollection<InputQueueEntryAttachmentViewModel> Attachments
     {
@@ -87,6 +102,11 @@ public sealed class InputQueueEntryViewModel : ViewModelBase
 
     public void Refresh(AgentInputItemSnapshot item)
     {
+        this.deliveryState = item.DeliveryState;
+        this.RaisePropertyChanged(nameof(CanEdit));
+        this.RaisePropertyChanged(nameof(CanRemove));
+        this.RaisePropertyChanged(nameof(DeliveryStatus));
+        this.RaisePropertyChanged(nameof(HasDeliveryStatus));
         this.messages = item.Messages;
         this.Text = ReadText(item.Messages);
         if (!this.IsEditing)
@@ -109,6 +129,11 @@ public sealed class InputQueueEntryViewModel : ViewModelBase
 
     private void BeginEdit()
     {
+        if (!this.CanEdit)
+        {
+            this.parent.ReportQueueOperationFailure();
+            return;
+        }
         this.EditText = this.Text;
         this.IsEditing = true;
         this.EditStarted?.Invoke(this, EventArgs.Empty);

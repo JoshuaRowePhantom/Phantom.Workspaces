@@ -1,8 +1,39 @@
 using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Install.Tests;
+
+internal static class CopilotWrapperTestHostLease
+{
+    private static FileStream? lease;
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255",
+        Justification = "The test host must pin its prerequisite cache before running any tests.")]
+    [ModuleInitializer]
+    internal static void Start()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var pointer = Path.Combine(
+            AppContext.BaseDirectory, "copilot-wrapper-prerequisite.path");
+        if (!File.Exists(pointer))
+            return;
+        var cacheDirectory = File.ReadAllText(pointer).Trim();
+        lease = MxcRepositoryTestSupport.OpenCopilotWrapperPrerequisiteLease(cacheDirectory);
+        if (!string.Equals(cacheDirectory, File.ReadAllText(pointer).Trim(),
+                StringComparison.OrdinalIgnoreCase) || !Directory.Exists(cacheDirectory))
+        {
+            lease.Dispose();
+            lease = null;
+            throw new InvalidDataException("The prerequisite changed while the test host acquired its cache lease.");
+        }
+    }
+}
 
 [CollectionDefinition(Name, DisableParallelization = true)]
 public sealed class MxcIntegrationCollection
@@ -11,31 +42,61 @@ public sealed class MxcIntegrationCollection
 }
 
 [Collection(MxcIntegrationCollection.Name)]
-public sealed class BuildIntegrationTests
+public sealed partial class BuildIntegrationTests
 {
     [Fact]
     public async Task BuildSolution_MxcSourceDependency_BuildsThroughStandardEntryPoint()
     {
-        using var output = new MxcRepositoryTestSupport.TestDirectory();
-        var baseOutputPath = Path.Combine(
-            output.Path, "$(MSBuildProjectName)", "bin") + Path.DirectorySeparatorChar;
+        await using var output = new MxcRepositoryTestSupport.TestDirectory(compact: true);
         var result = await MxcRepositoryTestSupport.InvokeAsync(
             "dotnet",
             "build",
             "Phantom.Workspaces.slnx",
-            "--no-restore",
             "--nologo",
+            "-maxcpucount:1",
             "/nodeReuse:false",
-            $"-p:BaseOutputPath={baseOutputPath}");
+            "-p:UseArtifactsOutput=true",
+            "-p:UseSharedCompilation=false",
+            $"-p:ArtifactsPath={output.Path}");
 
         Assert.True(
             result.ExitCode == 0,
             $"Solution build failed.\nSTDOUT:\n{result.StandardOutput}\nSTDERR:\n{result.StandardError}");
         Assert.Contains("Microsoft.Mxc.Sdk", result.StandardOutput, StringComparison.Ordinal);
-        Assert.NotEmpty(Directory.EnumerateFiles(
-            output.Path, "mxc_ffi.dll", SearchOption.AllDirectories));
-        Assert.NotEmpty(Directory.EnumerateFiles(
-            output.Path, "plm.exe", SearchOption.AllDirectories));
+        string ProjectOutput(string project) => Path.Combine(output.Path, "bin", project, "debug");
+        foreach (var project in new[] { "Phantom.Workspaces", "Microsoft.Mxc.Sdk" })
+        {
+            Assert.True(File.Exists(Path.Combine(ProjectOutput(project), "mxc_ffi.dll")));
+            Assert.True(File.Exists(Path.Combine(ProjectOutput(project), "plm.exe")));
+        }
+        var worker = ProjectOutput("Phantom.Workspaces.Transport.TestWorker");
+        var copiedWorker = Path.Combine(ProjectOutput("Phantom.Workspaces.Transport.Tests"), "remote-split-worker");
+        var workerFiles = Directory.GetFiles(worker, "*", SearchOption.AllDirectories)
+            .Select(path => Path.GetRelativePath(worker, path)).Order().ToArray();
+        Assert.NotEmpty(workerFiles);
+        Assert.Equal(workerFiles, Directory.GetFiles(copiedWorker, "*", SearchOption.AllDirectories)
+            .Select(path => Path.GetRelativePath(copiedWorker, path)).Order());
+        foreach (var relativePath in workerFiles)
+            Assert.Equal(
+                MxcRepositoryTestSupport.ComputeSha256(Path.Combine(worker, relativePath)),
+                MxcRepositoryTestSupport.ComputeSha256(Path.Combine(copiedWorker, relativePath)));
+        foreach (var (consumer, helper) in new[]
+                 {
+                     ("Phantom.Workspaces.Transport.Tests", "Phantom.Workspaces.Transport.TestWorker"),
+                     ("Phantom.Workspaces.Agent.Gui.Tests", "Phantom.Workspaces.Llm.Test.Mcp"),
+                     ("Phantom.Workspaces.Data.Core.Tests", "Phantom.Workspaces.Test.WindowsProcessProbe"),
+                     ("Phantom.Workspaces.Install.Tests", "Phantom.Workspaces.Test.WindowsProcessProbe"),
+                     ("Phantom.Workspaces.Llm.Core.Tests", "Phantom.Workspaces.Test.WindowsProcessProbe"),
+                 })
+        {
+            var destination = consumer == "Phantom.Workspaces.Transport.Tests"
+                ? copiedWorker : ProjectOutput(consumer);
+            foreach (var suffix in new[] { ".exe", ".dll", ".deps.json", ".runtimeconfig.json" })
+                Assert.True(File.Exists(Path.Combine(destination, helper + suffix)));
+        }
+        var longestDestination = Directory.GetFiles(Path.Combine(output.Path, "bin"), "*", SearchOption.AllDirectories)
+            .Max(path => path.Length);
+        Assert.True(longestDestination < 260, $"Maximum destination length: {longestDestination}");
     }
 }
 
@@ -52,6 +113,81 @@ public sealed class ReleasePackagingTests
         Assert.Contains("<RuntimeIdentifiers>win-x64</RuntimeIdentifiers>", applicationProject, StringComparison.Ordinal);
         Assert.DoesNotContain("win-arm64", release, StringComparison.Ordinal);
         Assert.DoesNotContain("win-arm64", validation, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ReleaseVersion_EntryPointsUseApplicationScopedPropertyAndKeepArchiveNames()
+    {
+        var applicationProject = MxcRepositoryTestSupport.Read(
+            "Phantom.Workspaces", "Phantom.Workspaces.csproj");
+        var directoryBuildProps = MxcRepositoryTestSupport.Read("Directory.Build.props");
+        var release = MxcRepositoryTestSupport.Read(".github", "workflows", "release.yml");
+        var validation = MxcRepositoryTestSupport.Read(
+            ".github", "workflows", "publish-validation.yml");
+        var installScript = MxcRepositoryTestSupport.Read("scripts", "test-install.ps1");
+
+        Assert.Contains(
+            "<Version Condition=\"'$(PhantomReleaseVersion)' != ''\">$(PhantomReleaseVersion)</Version>",
+            applicationProject,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("PhantomReleaseVersion", directoryBuildProps, StringComparison.Ordinal);
+        Assert.All(
+            new[] { release, validation },
+            caller =>
+            {
+                Assert.Contains("-p:PhantomReleaseVersion=$version", caller, StringComparison.Ordinal);
+                Assert.DoesNotContain("-p:Version=", caller, StringComparison.Ordinal);
+                Assert.Contains("Assert-PhantomReleaseVersion.ps1", caller, StringComparison.Ordinal);
+                Assert.Contains("-ManagedOutputPath $buildArtifacts", caller, StringComparison.Ordinal);
+                Assert.Contains(
+                    "Remove-Item -LiteralPath $publishDir,$buildArtifacts",
+                    caller,
+                    StringComparison.Ordinal);
+            });
+        Assert.Contains(
+            "-p:PhantomReleaseVersion=$version",
+            installScript,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("-p:Version=", installScript, StringComparison.Ordinal);
+        Assert.Contains(
+            "Phantom.Workspaces-$version-$rid.zip",
+            release,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "Phantom.Workspaces-$version-$rid.zip",
+            validation,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReleaseVersion_ValidationSuffixEvaluatesOnlyOnApplicationEntryProject()
+    {
+        var property = "-p:PhantomReleaseVersion=0.0.0-validation";
+        var appResult = await MxcRepositoryTestSupport.InvokeAsync(
+            "dotnet",
+            "msbuild",
+            Path.Combine("Phantom.Workspaces", "Phantom.Workspaces.csproj"),
+            "-nologo",
+            "-getProperty:Version",
+            property);
+        var sdkResult = await MxcRepositoryTestSupport.InvokeAsync(
+            "dotnet",
+            "msbuild",
+            Path.Combine(
+                "microsoft",
+                "mxc",
+                "sdk",
+                "dotnet",
+                "Microsoft.Mxc.Sdk",
+                "Microsoft.Mxc.Sdk.csproj"),
+            "-nologo",
+            "-getProperty:Version",
+            property);
+
+        Assert.Equal(0, appResult.ExitCode);
+        Assert.Equal("0.0.0-validation", appResult.StandardOutput.Trim());
+        Assert.Equal(0, sdkResult.ExitCode);
+        Assert.Equal("0.8.0", sdkResult.StandardOutput.Trim());
     }
 }
 
@@ -88,12 +224,92 @@ public sealed class MxcNativeUnitTests
 public sealed class MxcSdkVersionTests
 {
     [Fact]
+    public void MxcSdkVersion_AppReleaseVersionOverride_LeavesSdkAssemblyVersionUnchanged()
+    {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+
+        Assert.Equal("0.0.21", prerequisite.Manifest.AppReleaseVersion);
+        Assert.Equal(
+            prerequisite.Manifest.AppReleaseVersion,
+            System.Reflection.AssemblyName
+                .GetAssemblyName(prerequisite.AppAssembly)
+                .Version!
+                .ToString(3));
+        Assert.Equal("0.0.21", prerequisite.Manifest.AppAssemblyVersion);
+        Assert.Equal("0.0.21", prerequisite.Manifest.AppFileVersion);
+        Assert.StartsWith(
+            "0.0.21",
+            prerequisite.Manifest.AppInformationalVersion,
+            StringComparison.Ordinal);
+        Assert.Equal("0.0.21", prerequisite.Manifest.AppExecutableFileVersion);
+        Assert.StartsWith(
+            "0.0.21",
+            prerequisite.Manifest.AppExecutableProductVersion,
+            StringComparison.Ordinal);
+        Assert.Equal(
+            "0.8.0",
+            System.Reflection.AssemblyName
+                .GetAssemblyName(prerequisite.MxcSdkAssembly)
+                .Version!
+                .ToString(3));
+        Assert.Equal("0.8.0", prerequisite.Manifest.MxcSdkProjectVersion);
+        Assert.Equal("0.8.0", prerequisite.Manifest.MxcSdkAssemblyVersion);
+        Assert.NotEqual(
+            prerequisite.Manifest.AppReleaseVersion,
+            prerequisite.Manifest.MxcSdkAssemblyVersion);
+        Assert.Equal("0.0.1", prerequisite.Manifest.CopilotWrapperAssemblyVersion);
+        Assert.Equal("0.0.1", prerequisite.Manifest.LlmCoreAssemblyVersion);
+        Assert.Equal(
+            "0.0.1",
+            System.Reflection.AssemblyName
+                .GetAssemblyName(prerequisite.CopilotWrapperAssembly)
+                .Version!
+                .ToString(3));
+        Assert.Equal(
+            "0.0.1",
+            System.Reflection.AssemblyName
+                .GetAssemblyName(prerequisite.LlmCoreAssembly)
+                .Version!
+                .ToString(3));
+        Assert.Equal(
+            "Phantom.Workspaces-0.0.21-win-x64.zip",
+            prerequisite.Manifest.ReleaseArchiveName);
+    }
+
+    [Fact]
+    public async Task MxcSdkVersion_ProductPublishWithReleaseVersion_ValidatorPasses()
+    {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        var appResult = await MxcRepositoryTestSupport.InvokePowerShellAsync(
+            "packaging", "validate", "Assert-PhantomReleaseVersion.ps1",
+            "-ExpectedVersion", prerequisite.Manifest.AppReleaseVersion,
+            "-ApplicationAssemblyPath", prerequisite.AppAssembly,
+            "-ApplicationExecutablePath", prerequisite.AppAssembly);
+        var mxcResult = await MxcRepositoryTestSupport.InvokePowerShellAsync(
+            "packaging", "validate", "Assert-MxcSdkVersion.ps1",
+            "-NativeLibraryPath", prerequisite.MxcFfi,
+            "-ManagedOutputPath", prerequisite.PreparedDirectory);
+
+        Assert.True(appResult.ExitCode == 0, appResult.StandardError);
+        Assert.Contains(
+            "application release version validated",
+            appResult.StandardOutput,
+            StringComparison.Ordinal);
+        Assert.True(mxcResult.ExitCode == 0, mxcResult.StandardError);
+        Assert.Contains(
+            "native runtime version validated",
+            mxcResult.StandardOutput,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task MxcSdkVersion_ManagedAndNativeUnits_Match()
     {
         var nativeLibrary = MxcRepositoryTestSupport.FindBuiltMxcFile("mxc_ffi.dll");
         var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-MxcSdkVersion.ps1",
-            "-NativeLibraryPath", nativeLibrary);
+            "-NativeLibraryPath", nativeLibrary,
+            "-ManagedOutputPath", MxcRepositoryTestSupport.BuiltMxcOutputDirectory);
 
         Assert.True(result.ExitCode == 0, result.StandardError);
         Assert.Contains("native runtime version validated", result.StandardOutput, StringComparison.Ordinal);
@@ -118,7 +334,8 @@ public sealed class MxcSdkVersionTests
         using var output = new MxcRepositoryTestSupport.TestDirectory();
         var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-MxcSdkVersion.ps1",
-            "-NativeLibraryPath", Path.Combine(output.Path, "missing.dll"));
+            "-NativeLibraryPath", Path.Combine(output.Path, "missing.dll"),
+            "-ManagedOutputPath", MxcRepositoryTestSupport.BuiltMxcOutputDirectory);
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains("MXC native library not found", result.StandardError, StringComparison.Ordinal);
@@ -131,6 +348,30 @@ public sealed class MxcSdkVersionTests
         File.Copy(
             typeof(MxcSdkVersionTests).Assembly.Location,
             Path.Combine(output.Path, "Microsoft.Mxc.Sdk.dll"));
+        var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
+            "packaging", "validate", "Assert-MxcSdkVersion.ps1",
+            "-NativeLibraryPath", MxcRepositoryTestSupport.FindBuiltMxcFile("mxc_ffi.dll"),
+            "-ManagedOutputPath", output.Path);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("does not match project version", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task MxcSdkVersion_StaleWrongAssemblyAlongsideCurrent_Fails()
+    {
+        using var output = new MxcRepositoryTestSupport.TestDirectory();
+        var staleDirectory = Path.Combine(output.Path, "stale");
+        var currentDirectory = Path.Combine(output.Path, "current");
+        Directory.CreateDirectory(staleDirectory);
+        Directory.CreateDirectory(currentDirectory);
+        var staleAssembly = Path.Combine(staleDirectory, "Microsoft.Mxc.Sdk.dll");
+        var currentAssembly = Path.Combine(currentDirectory, "Microsoft.Mxc.Sdk.dll");
+        File.Copy(typeof(MxcSdkVersionTests).Assembly.Location, staleAssembly);
+        File.Copy(MxcRepositoryTestSupport.FindBuiltMxcFile("Microsoft.Mxc.Sdk.dll"), currentAssembly);
+        File.SetLastWriteTimeUtc(staleAssembly, DateTime.UtcNow.AddDays(-1));
+        File.SetLastWriteTimeUtc(currentAssembly, DateTime.UtcNow);
+
         var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-MxcSdkVersion.ps1",
             "-NativeLibraryPath", MxcRepositoryTestSupport.FindBuiltMxcFile("mxc_ffi.dll"),
@@ -153,7 +394,8 @@ public sealed class MxcSdkVersionTests
             nativeVersion);
         var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-MxcSdkVersion.ps1",
-            "-NativeLibraryPath", nativeLibrary);
+            "-NativeLibraryPath", nativeLibrary,
+            "-ManagedOutputPath", MxcRepositoryTestSupport.BuiltMxcOutputDirectory);
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains(expectedError, result.StandardError, StringComparison.Ordinal);
@@ -166,9 +408,12 @@ public sealed class MxcRuntimePayloadTests
     [Fact]
     public void MxcRuntimePayload_CommandConsumesTopLevelNativeBuild()
     {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
         var arguments = MxcRepositoryTestSupport.CreateMxcRuntimePayloadArguments(
             "payload",
-            "isolated-artifacts");
+            "isolated-artifacts",
+            "empty-normal-output",
+            prerequisite);
 
         Assert.Equal("msbuild", arguments[0]);
         Assert.Contains("--disable-build-servers", arguments);
@@ -179,12 +424,17 @@ public sealed class MxcRuntimePayloadTests
         Assert.Contains("-p:ArtifactsPath=isolated-artifacts", arguments);
         Assert.Contains("-t:PublishMxcRuntimeLoose", arguments);
         Assert.Contains("-p:NoBuild=true", arguments);
+        Assert.Contains("-p:UsePreparedCopilotPayloadForTests=true", arguments);
+        Assert.Contains(
+            $"-p:PreparedCopilotPayloadDirectory={prerequisite.PreparedDirectory}",
+            arguments);
         Assert.DoesNotContain("publish", arguments);
     }
 
     [Fact]
     public async Task MxcRuntimePayload_RequiredNativeUnit_IsPresent()
     {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
         var processObserver = new RecordingProcessObserver();
         MxcRepositoryTestSupport.ProcessResult? publish = null;
         MxcRepositoryTestSupport.ProcessResult? validation = null;
@@ -212,6 +462,9 @@ public sealed class MxcRuntimePayloadTests
             new MxcRepositoryTestSupport.TestDirectory(
                 ObserveResourcesReleased,
                 message => Console.WriteLine($"MXC build artifacts {message}"));
+        await using var emptyNormalOutput =
+            new MxcRepositoryTestSupport.TestDirectory(
+                cleanupProgress: message => Console.WriteLine($"Empty normal output {message}"));
         publish = await MxcRepositoryTestSupport.InvokeAsync(
             "dotnet",
             new MxcRepositoryTestSupport.InvocationOptions
@@ -221,7 +474,9 @@ public sealed class MxcRuntimePayloadTests
             },
             MxcRepositoryTestSupport.CreateMxcRuntimePayloadArguments(
                 payload.Path,
-                buildArtifacts.Path));
+                buildArtifacts.Path,
+                emptyNormalOutput.Path,
+                prerequisite));
         Assert.True(
             publish.ExitCode == 0,
             $"Application publish failed.\nSTDOUT:\n{publish.StandardOutput}\nSTDERR:\n{publish.StandardError}");
@@ -240,7 +495,8 @@ public sealed class MxcRuntimePayloadTests
                 Observer = processObserver,
             },
             "-PayloadDirectory", payload.Path,
-            "-RuntimeIdentifier", "win-x64");
+            "-RuntimeIdentifier", "win-x64",
+            "-ManagedOutputPath", prerequisite.PreparedDirectory);
 
         Assert.True(validation.ExitCode == 0, validation.StandardError);
         Assert.Contains(
@@ -262,13 +518,15 @@ public sealed class MxcRuntimePayloadTests
         var nativeDirectory = Path.Combine(payload.Path, "runtimes", "win-x64", "native");
         Assert.Equal(
             MxcRepositoryTestSupport.ComputeSha256(
-                MxcRepositoryTestSupport.FindBuiltMxcFile("mxc_ffi.dll")),
+                prerequisite.MxcFfi),
             MxcRepositoryTestSupport.ComputeSha256(Path.Combine(nativeDirectory, "mxc_ffi.dll")));
         Assert.Equal(
             MxcRepositoryTestSupport.ComputeSha256(
-                MxcRepositoryTestSupport.FindBuiltMxcFile("plm.exe")),
+                prerequisite.Plm),
             MxcRepositoryTestSupport.ComputeSha256(Path.Combine(nativeDirectory, "plm.exe")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(emptyNormalOutput.Path));
 
+        await emptyNormalOutput.DisposeAsync();
         await buildArtifacts.DisposeAsync();
         await payload.DisposeAsync();
         Assert.True(
@@ -297,11 +555,11 @@ public sealed class MxcRuntimePayloadTests
         }
 
         await directory.DisposeAsync();
-        Assert.False(Directory.Exists(directory.Path));
+        Assert.True(Directory.Exists(directory.Path)); // Actual test outcome, not fixture disposal, authorizes deletion.
     }
 
     [Fact]
-    public async Task TestDirectory_CleanupProof_PrecedesEnumerationAndDeletion()
+    public async Task TestDirectory_ResourceProof_PrecedesDeferredOutcomeCleanup()
     {
         var proofRan = false;
         var cleanupStarted = false;
@@ -321,11 +579,18 @@ public sealed class MxcRuntimePayloadTests
         await directory.DisposeAsync();
 
         Assert.True(cleanupStarted);
-        Assert.False(Directory.Exists(directory.Path));
+        Assert.True(Directory.Exists(directory.Path));
     }
 
-    [Fact]
-    public async Task InvokePowerShellAsync_StalledValidator_TimesOutAndCleansProcessTreeAndArtifacts()
+    [Theory]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(false, false, false, true)]
+    public async Task InvokePowerShellAsync_StalledValidator_TimesOutAndCleansProcessTreeAndArtifacts(
+        bool lifecycleCancellation, bool evidenceFailure, bool departedMember,
+        bool departedCaptureTarget)
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -335,19 +600,42 @@ public sealed class MxcRuntimePayloadTests
         using var release = new EventWaitHandle(false, EventResetMode.ManualReset, releaseName);
         using var childReady = new EventWaitHandle(false, EventResetMode.ManualReset, childReadyName);
         var time = new ManualTimeoutTimeProvider();
+        using var lifecycle = new CancellationTokenSource();
         var observer = new RecordingProcessObserver();
         var validatorReady = new TaskCompletionSource<string>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         string payloadPath;
         string artifactsPath;
         int validatorProcessId;
-        int childProcessId;
+        int childProcessId = 0;
 
         try
         {
             using var fixture = new MxcRepositoryTestSupport.TestDirectory();
             using var payload = new MxcRepositoryTestSupport.TestDirectory();
             using var artifacts = new MxcRepositoryTestSupport.TestDirectory();
+            var evidenceDirectory = Path.Combine(fixture.Path, "native-evidence");
+            if (evidenceFailure)
+                File.WriteAllText(evidenceDirectory, "deliberately blocks evidence directory creation");
+            var capturedBeforeCleanup = false;
+            string? captureScript = null;
+            if (departedCaptureTarget)
+            {
+                captureScript = Path.Combine(fixture.Path, "departed-capture-target.ps1");
+                var collector = Path.Combine(MxcRepositoryTestSupport.Root.FullName,
+                    "scripts", "capture-owned-timeout-evidence.ps1");
+                File.WriteAllText(captureScript, $$"""
+                    param($OwnedProcessIds, $Stage, $OutputDirectory, $NativeCompilerName)
+                    $ErrorActionPreference = 'Stop'
+                    $global:syntheticDepartedCaptureTarget = [int] $OwnedProcessIds.Split(',')[0]
+                    function global:Get-Process {
+                        param([int] $Id)
+                        if ($Id -eq $global:syntheticDepartedCaptureTarget) { throw 'Synthetic target departed after snapshot.' }
+                        Microsoft.PowerShell.Management\Get-Process -Id $Id
+                    }
+                    & '{{collector}}' @PSBoundParameters
+                    """);
+            }
             payloadPath = payload.Path;
             artifactsPath = artifacts.Path;
             var scriptPath = Path.Combine(fixture.Path, "Assert-StalledMxcPayload.ps1");
@@ -391,8 +679,26 @@ public sealed class MxcRuntimePayloadTests
                 new MxcRepositoryTestSupport.InvocationOptions
                 {
                     Timeout = TimeSpan.FromDays(1),
+                    CancellationToken = lifecycle.Token,
                     TimeProvider = time,
                     Observer = observer,
+                    TimeoutEvidenceProcessOpener = member =>
+                        departedMember && member == childProcessId
+                            ? throw new ArgumentException("Synthetic departed job member.")
+                            : System.Diagnostics.Process.GetProcessById(member),
+                    BeforeTimeoutCleanupAsync = async (members, cancellation) =>
+                    {
+                        Assert.True(members.Count >= (departedMember ? 1 : 2));
+                        Assert.All(members, member =>
+                            Assert.True(MxcRepositoryTestSupport.IsProcessRunning(member)));
+                        capturedBeforeCleanup = true;
+                        return await NativeTimeoutEvidence.CaptureAsync(
+                            members, "stalled validator", evidenceDirectory, cancellation,
+                            departedCaptureTarget ? "*" : lifecycleCancellation
+                                ? "Phantom.Workspaces.Test.WindowsProcessProbe.exe"
+                                : "crossgen2.exe",
+                            captureScript);
+                    },
                     StandardOutputObserver = line =>
                     {
                         if (line.StartsWith("VALIDATOR_READY:", StringComparison.Ordinal))
@@ -427,11 +733,58 @@ public sealed class MxcRuntimePayloadTests
                 System.Globalization.CultureInfo.InvariantCulture);
             Assert.True(File.Exists(Path.Combine(payload.Path, "validator.tmp")));
             Assert.True(File.Exists(Path.Combine(artifacts.Path, "validator.tmp")));
-            time.Expire();
+            if (lifecycleCancellation)
+                lifecycle.Cancel();
+            else
+                time.Expire();
 
-            var exception = await Assert.ThrowsAsync<TimeoutException>(() => operation);
+            var exception = lifecycleCancellation
+                ? await Assert.ThrowsAsync<OperationCanceledException>(() => operation)
+                : (Exception)await Assert.ThrowsAsync<TimeoutException>(() => operation);
             Assert.Contains("validator-stderr-before-stall", exception.Message, StringComparison.Ordinal);
             Assert.Contains("VALIDATOR_READY:", exception.Message, StringComparison.Ordinal);
+            Assert.True(capturedBeforeCleanup);
+            if (evidenceFailure || departedCaptureTarget)
+            {
+                Assert.Contains("Pre-termination evidence capture failed", exception.Message);
+            }
+            if (!evidenceFailure)
+            {
+                if (!departedCaptureTarget)
+                    Assert.Contains("Pre-termination native evidence preserved", exception.Message);
+                var dumps = Directory.GetFiles(evidenceDirectory, "*.dmp");
+                var dump = departedCaptureTarget
+                    ? Assert.Single(dumps, path => Path.GetFileName(path).Contains(
+                        "Phantom.Workspaces.Test.WindowsProcessProbe.exe", StringComparison.Ordinal))
+                    : Assert.Single(dumps);
+                Assert.Contains(lifecycleCancellation || departedCaptureTarget
+                    ? "Phantom.Workspaces.Test.WindowsProcessProbe.exe"
+                    : "pwsh.exe", Path.GetFileName(dump));
+                Assert.Equal("MDMP", System.Text.Encoding.ASCII.GetString(
+                    File.ReadAllBytes(dump), 0, 4));
+                Assert.True(File.Exists(dump + ".sha256.json"));
+                using var snapshot = System.Text.Json.JsonDocument.Parse(
+                    File.ReadAllText(Path.Combine(evidenceDirectory, "processes.json")));
+                Assert.Equal("stalled validator", snapshot.RootElement.GetProperty("Stage").GetString());
+                var capturedIds = snapshot.RootElement.GetProperty("OwnedProcessIds")
+                    .EnumerateArray().Select(member => member.GetInt32()).ToArray();
+                Assert.Contains(validatorProcessId, capturedIds);
+                if (departedMember)
+                {
+                    Assert.DoesNotContain(childProcessId, capturedIds);
+                    Assert.Contains($"Skipped timeout evidence member {childProcessId}", exception.Message);
+                    Assert.Contains("Synthetic departed job member", exception.Message);
+                }
+                else
+                {
+                    Assert.Contains(childProcessId, capturedIds);
+                }
+                if (departedCaptureTarget)
+                {
+                    Assert.Contains("Synthetic target departed after snapshot",
+                        File.ReadAllText(Path.Combine(evidenceDirectory, "capture-errors.json")));
+                }
+            }
             Assert.False(MxcRepositoryTestSupport.IsProcessRunning(validatorProcessId));
             Assert.False(MxcRepositoryTestSupport.IsProcessRunning(childProcessId));
             Assert.Contains(
@@ -449,8 +802,8 @@ public sealed class MxcRuntimePayloadTests
             release.Set();
         }
 
-        Assert.False(Directory.Exists(payloadPath));
-        Assert.False(Directory.Exists(artifactsPath));
+        Assert.True(Directory.Exists(payloadPath));
+        Assert.True(Directory.Exists(artifactsPath));
     }
 
     [Theory]
@@ -514,7 +867,8 @@ public sealed class MxcRuntimePayloadTests
         var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-MxcRuntimePayload.ps1",
             "-PayloadDirectory", payload.Path,
-            "-RuntimeIdentifier", "win-arm64");
+            "-RuntimeIdentifier", "win-arm64",
+            "-ManagedOutputPath", MxcRepositoryTestSupport.BuiltMxcOutputDirectory);
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains("supports only win-x64", result.StandardError, StringComparison.Ordinal);
@@ -532,7 +886,8 @@ public sealed class MxcRuntimePayloadTests
         var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-MxcRuntimePayload.ps1",
             "-PayloadDirectory", payload.Path,
-            "-RuntimeIdentifier", "win-x64");
+            "-RuntimeIdentifier", "win-x64",
+            "-ManagedOutputPath", MxcRepositoryTestSupport.BuiltMxcOutputDirectory);
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains($"expected '", result.StandardError, StringComparison.Ordinal);
@@ -550,7 +905,8 @@ public sealed class MxcRuntimePayloadTests
         var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-MxcRuntimePayload.ps1",
             "-PayloadDirectory", payload.Path,
-            "-RuntimeIdentifier", "win-x64");
+            "-RuntimeIdentifier", "win-x64",
+            "-ManagedOutputPath", MxcRepositoryTestSupport.BuiltMxcOutputDirectory);
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains("unmodified upstream MIT license", result.StandardError, StringComparison.Ordinal);
@@ -567,7 +923,8 @@ public sealed class MxcRuntimePayloadTests
         var result = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-MxcRuntimePayload.ps1",
             "-PayloadDirectory", payload.Path,
-            "-RuntimeIdentifier", "win-x64");
+            "-RuntimeIdentifier", "win-x64",
+            "-ManagedOutputPath", MxcRepositoryTestSupport.BuiltMxcOutputDirectory);
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains("Unexpected mxc.lic", result.StandardError, StringComparison.Ordinal);
@@ -679,12 +1036,12 @@ public sealed class InstallScriptTests
 }
 
 [Collection(MxcIntegrationCollection.Name)]
-public sealed class CopilotWrapperNestedPublishTests
+public sealed partial class CopilotWrapperNestedPublishTests
 {
     [Fact]
     public void NestedPublish_CommandRequiresPreparedReleaseWrapper()
     {
-        var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
         var arguments = MxcRepositoryTestSupport.CreateCopilotWrapperPublishArguments(
             "payload",
             "isolated-artifacts",
@@ -694,26 +1051,55 @@ public sealed class CopilotWrapperNestedPublishTests
         Assert.Contains("-m:1", arguments);
         Assert.Contains("/nodeReuse:false", arguments);
         Assert.Contains("-p:UseSharedCompilation=false", arguments);
-        Assert.Contains("-p:RequirePreparedCopilotWrapper=true", arguments);
         Assert.Contains(
-            $"-p:CopilotWrapperPreparedExecutable={prerequisite.WrapperExecutable}",
+            $"-p:PreparedCopilotPayloadDirectory={prerequisite.PreparedDirectory}",
             arguments);
-        Assert.Contains("-p:CopilotWrapperPreparedConfiguration=Release", arguments);
-        Assert.Contains("-p:CopilotWrapperPreparedRuntimeIdentifier=win-x64", arguments);
+        Assert.Contains("-p:PreparedCopilotPayloadConfiguration=Release", arguments);
+        Assert.Contains("-p:PreparedCopilotPayloadRuntimeIdentifier=win-x64", arguments);
+        Assert.Contains("-p:UsePreparedCopilotPayloadForTests=true", arguments);
+        Assert.Contains("-p:NoBuild=true", arguments);
+        Assert.DoesNotContain("-restore", arguments);
     }
 
     [Fact]
     public void PreparedWrapper_SourceToolchainAndPayloadProvenanceAreCurrent()
     {
-        var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
 
-        Assert.Equal(1, prerequisite.Manifest.SchemaVersion);
+        Assert.Equal(5, prerequisite.Manifest.SchemaVersion);
+        Assert.True(prerequisite.Manifest.ProductionPublishValidated);
+        Assert.Equal("0.0.21", prerequisite.Manifest.AppReleaseVersion);
+        Assert.Equal("0.0.21", prerequisite.Manifest.AppAssemblyVersion);
+        Assert.Equal("0.8.0", prerequisite.Manifest.MxcSdkAssemblyVersion);
+        Assert.Equal(
+            "runtimes/win-x64/native/phantom-copilot-wrapper.exe",
+            prerequisite.Manifest.ProductionPublishWrapperPath);
+        Assert.Matches("^[0-9a-f]{64}$", prerequisite.Manifest.SourceFingerprint);
         Assert.Equal("Release", prerequisite.Manifest.Configuration);
         Assert.Equal("win-x64", prerequisite.Manifest.RuntimeIdentifier);
         Assert.Equal("x86_64-pc-windows-msvc", prerequisite.Manifest.NativeTarget);
         Assert.Equal("release", prerequisite.Manifest.NativeProfile);
         Assert.Equal(["mxc_ffi", "plm"], prerequisite.Manifest.NativePackages);
         Assert.Equal(["dotnetsdk"], prerequisite.Manifest.NativeFeatures);
+        Assert.Equal("1.0.13", prerequisite.Manifest.CopilotSdkPackageVersion);
+        Assert.False(string.IsNullOrWhiteSpace(
+            prerequisite.Manifest.CopilotSdkPackageSha512));
+        Assert.Equal("1.0.83", prerequisite.Manifest.CopilotCliVersion);
+        Assert.Equal("win32-x64", prerequisite.Manifest.CopilotCliPlatform);
+        Assert.EndsWith(
+            "/v1.0.83/github-copilot-1.0.83-win32-x64.tgz",
+            prerequisite.Manifest.CopilotCliDownloadUrl,
+            StringComparison.Ordinal);
+        Assert.EndsWith(
+            "/v1.0.83/SHA256SUMS.txt",
+            prerequisite.Manifest.CopilotCliChecksumsUrl,
+            StringComparison.Ordinal);
+        Assert.Matches(
+            "^[0-9a-f]{64}$",
+            prerequisite.Manifest.CopilotCliArchiveSha256);
+        Assert.Matches(
+            "^[0-9a-f]{64}$",
+            prerequisite.Manifest.CopilotCliChecksumsSha256);
         Assert.StartsWith(
             Path.GetFileName(prerequisite.CacheDirectory),
             prerequisite.Manifest.CacheKey,
@@ -723,6 +1109,10 @@ public sealed class CopilotWrapperNestedPublishTests
         Assert.Contains(
             "/release_win-x64/",
             prerequisite.Manifest.ContainerRuntimeConfigGraphPath,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(
+            "/Phantom.Workspaces.Copilot.Cli.Wrapper/release_win-x64/",
+            prerequisite.Manifest.CopilotCliGraphPath,
             StringComparison.OrdinalIgnoreCase);
     }
 
@@ -750,7 +1140,7 @@ public sealed class CopilotWrapperNestedPublishTests
     [Fact]
     public async Task NestedPublish_RidConsistentGraphProducesUniqueCompleteWrapperPayload()
     {
-        var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
         await using var payload = new MxcRepositoryTestSupport.TestDirectory(
             cleanupProgress: message => Console.WriteLine($"wrapper payload {message}"));
         await using var buildArtifacts = new MxcRepositoryTestSupport.TestDirectory(
@@ -768,12 +1158,17 @@ public sealed class CopilotWrapperNestedPublishTests
         Assert.True(publish.DirectProcessInJob);
         Assert.Equal(0U, publish.ActiveJobProcessesAfterCleanup);
 
-        var wrapperPublishDirectory = Path.Combine(
-            buildArtifacts.Path,
-            "obj",
-            "Phantom.Workspaces",
-            "release_win-x64",
-            "copilot-wrapper");
+        var wrapperPublishDirectory = Directory.GetDirectories(
+                buildArtifacts.Path,
+                "cw",
+                SearchOption.AllDirectories)
+            .SelectMany(directory => Directory.GetDirectories(
+                directory,
+                "*",
+                SearchOption.AllDirectories))
+            .Single(directory => File.Exists(Path.Combine(
+                directory,
+                "phantom-copilot-wrapper.exe")));
         var wrapperRelativePaths = Directory.GetFiles(
                 wrapperPublishDirectory,
                 "*",
@@ -801,9 +1196,158 @@ public sealed class CopilotWrapperNestedPublishTests
     }
 
     [Fact]
+    public async Task NestedPublish_CustomIntermediateWithSpaces_IsCanonicalAndInvocationUnique()
+    {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        await using var intermediateOwner = new MxcRepositoryTestSupport.TestDirectory();
+        await using var firstPayload = new MxcRepositoryTestSupport.TestDirectory();
+        await using var firstArtifacts = new MxcRepositoryTestSupport.TestDirectory();
+        await using var secondPayload = new MxcRepositoryTestSupport.TestDirectory();
+        await using var secondArtifacts = new MxcRepositoryTestSupport.TestDirectory();
+        var customIntermediate = Path.Combine(
+            intermediateOwner.Path,
+            "unused",
+            "..",
+            "custom intermediate with spaces");
+        var canonicalIntermediate = Path.GetFullPath(customIntermediate);
+
+        var results = await Task.WhenAll(
+            MxcRepositoryTestSupport.InvokeAsync(
+                "dotnet",
+                MxcRepositoryTestSupport.CreateCopilotWrapperPublishArguments(
+                    firstPayload.Path,
+                    firstArtifacts.Path,
+                    prerequisite,
+                    intermediateOutputPath: customIntermediate)),
+            MxcRepositoryTestSupport.InvokeAsync(
+                "dotnet",
+                MxcRepositoryTestSupport.CreateCopilotWrapperPublishArguments(
+                    secondPayload.Path,
+                    secondArtifacts.Path,
+                    prerequisite,
+                    intermediateOutputPath: customIntermediate)));
+
+        Assert.All(results, result => Assert.Equal(0, result.ExitCode));
+        var resolvedDirectories = results
+            .Select(result => MxcRepositoryTestSupport.ExtractWrapperPublishDirectory(
+                result.StandardOutput))
+            .ToArray();
+        Assert.Equal(2, resolvedDirectories.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.All(resolvedDirectories, directory =>
+        {
+            Assert.True(Path.IsPathFullyQualified(directory));
+            Assert.StartsWith(
+                $"cw{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}win-x64{Path.DirectorySeparatorChar}",
+                Path.GetRelativePath(canonicalIntermediate, directory),
+                StringComparison.Ordinal);
+            Assert.True(File.Exists(Path.Combine(directory, "phantom-copilot-wrapper.exe")));
+        });
+    }
+
+    [Fact]
+    public async Task NestedPublish_CustomBaseIntermediateWithSpaces_StaysUnderCanonicalBase()
+    {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        await using var intermediateOwner = new MxcRepositoryTestSupport.TestDirectory();
+        await using var payload = new MxcRepositoryTestSupport.TestDirectory();
+        await using var artifacts = new MxcRepositoryTestSupport.TestDirectory();
+        var customBase = Path.Combine(intermediateOwner.Path, "base intermediate with spaces");
+        var publish = await MxcRepositoryTestSupport.InvokeAsync(
+            "dotnet",
+            MxcRepositoryTestSupport.CreateCopilotWrapperPublishArguments(
+                payload.Path,
+                artifacts.Path,
+                prerequisite,
+                baseIntermediateOutputPath: customBase));
+
+        Assert.Equal(0, publish.ExitCode);
+        var resolved = MxcRepositoryTestSupport.ExtractWrapperPublishDirectory(
+            publish.StandardOutput);
+        Assert.StartsWith(
+            Path.GetFullPath(customBase) + Path.DirectorySeparatorChar,
+            resolved,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(Path.Combine(resolved, "phantom-copilot-wrapper.exe")));
+    }
+
+    [Fact]
+    public async Task NestedPublish_ReparseIntermediate_FailsBeforeWritingChildOutput()
+    {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        await using var intermediateOwner = new MxcRepositoryTestSupport.TestDirectory();
+        await using var payload = new MxcRepositoryTestSupport.TestDirectory();
+        await using var artifacts = new MxcRepositoryTestSupport.TestDirectory();
+        var junctionTarget = Path.Combine(intermediateOwner.Path, "target");
+        var junction = Path.Combine(intermediateOwner.Path, "junction");
+        Directory.CreateDirectory(junctionTarget);
+        var junctionCreation = await MxcRepositoryTestSupport.InvokeAsync(
+            "cmd.exe",
+            "/d",
+            "/c",
+            "mklink",
+            "/J",
+            junction,
+            junctionTarget);
+        Assert.Equal(0, junctionCreation.ExitCode);
+        try
+        {
+            var publish = await MxcRepositoryTestSupport.InvokeAsync(
+                "dotnet",
+                MxcRepositoryTestSupport.CreateCopilotWrapperPublishArguments(
+                    payload.Path,
+                    artifacts.Path,
+                    prerequisite,
+                    intermediateOutputPath: junction));
+
+            Assert.NotEqual(0, publish.ExitCode);
+            Assert.Contains(
+                "cannot traverse reparse point",
+                publish.StandardOutput + publish.StandardError,
+                StringComparison.Ordinal);
+            Assert.False(File.Exists(Path.Combine(
+                payload.Path,
+                "runtimes",
+                "win-x64",
+                "native",
+                "phantom-copilot-wrapper.exe")));
+        }
+        finally
+        {
+            Directory.Delete(junction);
+        }
+    }
+
+    [Fact]
+    public async Task NestedPublish_MissingChildOutput_FailsClosed()
+    {
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        await using var payload = new MxcRepositoryTestSupport.TestDirectory();
+        await using var artifacts = new MxcRepositoryTestSupport.TestDirectory();
+        var result = await MxcRepositoryTestSupport.InvokeAsync(
+            "dotnet",
+            MxcRepositoryTestSupport.CreateCopilotWrapperPublishArguments(
+                payload.Path,
+                artifacts.Path,
+                prerequisite,
+                simulateMissingChildOutput: true));
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains(
+            "Copilot MXC wrapper was not published",
+            result.StandardOutput + result.StandardError,
+            StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(
+            payload.Path,
+            "runtimes",
+            "win-x64",
+            "native",
+            "phantom-copilot-wrapper.exe")));
+    }
+
+    [Fact]
     public async Task NestedPublish_SharedPreparedWrapperProducesConcurrentIsolatedPayloads()
     {
-        var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
+        using var prerequisite = MxcRepositoryTestSupport.LoadCopilotWrapperPrerequisite();
         await using var firstPayload = new MxcRepositoryTestSupport.TestDirectory();
         await using var firstArtifacts = new MxcRepositoryTestSupport.TestDirectory();
         await using var secondPayload = new MxcRepositoryTestSupport.TestDirectory();
@@ -851,8 +1395,21 @@ internal static class MxcRepositoryTestSupport
 {
     private static readonly TimeSpan LongRunningProcessTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan ValidatorProcessTimeout = TimeSpan.FromSeconds(30);
+    // Two complete warm preparations get 90s each, then 30s for assertions/cleanup.
+    // The shared lifecycle still leaves 30s before the ordinary 240s blame watchdog.
+    internal static readonly TimeSpan WarmPreparationLifecycleTimeout = TimeSpan.FromSeconds(210);
 
     internal static DirectoryInfo Root { get; } = FindRepositoryRoot();
+    internal static string BuiltMxcOutputDirectory => Path.Combine(
+        Root.FullName,
+        "microsoft",
+        "mxc",
+        "sdk",
+        "dotnet",
+        "Microsoft.Mxc.Sdk",
+        "bin",
+        "Debug",
+        "net8.0");
 
     internal static string Read(params string[] relativePath)
         => File.ReadAllText(Path.Combine([Root.FullName, .. relativePath]));
@@ -860,12 +1417,14 @@ internal static class MxcRepositoryTestSupport
     internal static string[] CreateCopilotWrapperPublishArguments(
         string outputPath,
         string artifactsPath,
-        CopilotWrapperPrerequisite prerequisite) =>
+        CopilotWrapperPrerequisite prerequisite,
+        string? intermediateOutputPath = null,
+        string? baseIntermediateOutputPath = null,
+        bool simulateMissingChildOutput = false) =>
     [
         "msbuild",
         "--disable-build-servers",
         Path.Combine("Phantom.Workspaces", "Phantom.Workspaces.csproj"),
-        "-restore",
         "-nologo",
         "-m:1",
         "-t:PublishCopilotWrapperLoose",
@@ -877,76 +1436,120 @@ internal static class MxcRepositoryTestSupport
         "-p:UseSharedCompilation=false",
         "-p:UseArtifactsOutput=true",
         $"-p:ArtifactsPath={artifactsPath}",
+        .. intermediateOutputPath is null
+            ? Array.Empty<string>()
+            : new[] { $"-p:IntermediateOutputPath={intermediateOutputPath}{Path.DirectorySeparatorChar}" },
+        .. baseIntermediateOutputPath is null
+            ? Array.Empty<string>()
+            : new[] { $"-p:BaseIntermediateOutputPath={baseIntermediateOutputPath}{Path.DirectorySeparatorChar}" },
         $"-p:PublishDir={outputPath}{Path.DirectorySeparatorChar}",
-        "-p:RequirePreparedCopilotWrapper=true",
-        $"-p:CopilotWrapperPreparedExecutable={prerequisite.WrapperExecutable}",
-        $"-p:CopilotWrapperPreparedConfiguration={prerequisite.Manifest.Configuration}",
-        $"-p:CopilotWrapperPreparedRuntimeIdentifier={prerequisite.Manifest.RuntimeIdentifier}",
+        .. simulateMissingChildOutput
+            ? new[] { "-p:SimulateMissingCopilotWrapperChildOutputForTests=true" }
+            : Array.Empty<string>(),
+        .. CreatePreparedCopilotPayloadProperties(prerequisite),
     ];
+
+    internal static string ExtractWrapperPublishDirectory(string output)
+    {
+        const string prefix = "Copilot wrapper child PublishDir: ";
+        var line = output.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+            .Single(line => line.Contains(prefix, StringComparison.Ordinal));
+        return line[(line.IndexOf(prefix, StringComparison.Ordinal) + prefix.Length)..].Trim();
+    }
 
     internal static string[] CreateCopilotRuntimePayloadArguments(
         string outputPath,
-        string artifactsPath)
-    {
-        var targetFrameworkDirectory = new DirectoryInfo(
-            Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
-        var configuration = targetFrameworkDirectory.Parent?.Name
-            ?? throw new InvalidOperationException("Unable to identify the test build configuration.");
-        var applicationOutput = Path.Combine(
-            Root.FullName,
-            "Phantom.Workspaces",
-            "bin",
-            configuration,
-            "net10.0");
-        return
-        [
-            "msbuild",
-            "--disable-build-servers",
-            Path.Combine("Phantom.Workspaces", "Phantom.Workspaces.csproj"),
-            "-nologo",
-            "-m:1",
-            "/nodeReuse:false",
-            "-t:PublishCopilotRuntimeLoose;PublishMxcRuntimeLoose",
-            $"-p:Configuration={configuration}",
-            "-p:RuntimeIdentifier=win-x64",
-            "-p:UseSharedCompilation=false",
-            "-p:UseArtifactsOutput=true",
-            $"-p:ArtifactsPath={artifactsPath}",
-            $"-p:OutDir={applicationOutput}{Path.DirectorySeparatorChar}",
-            $"-p:PublishDir={outputPath}{Path.DirectorySeparatorChar}",
-            "-p:SkipCopilotWrapperPublish=true",
-        ];
-    }
+        string artifactsPath,
+        string normalOutputPath,
+        CopilotWrapperPrerequisite prerequisite,
+        string runtimeIdentifier = "win-x64",
+        string? preparedDirectory = null,
+        string? preparedFingerprint = null,
+        bool usePreparedPayload = true,
+        bool noBuild = true,
+        string? preparedCopilotCliSha256 = null) =>
+    [
+        "msbuild",
+        "--disable-build-servers",
+        Path.Combine("Phantom.Workspaces", "Phantom.Workspaces.csproj"),
+        "-nologo",
+        "-m:1",
+        "/nodeReuse:false",
+        "-t:PublishCopilotRuntimeLoose;PublishMxcRuntimeLoose",
+        $"-p:Configuration={prerequisite.Manifest.Configuration}",
+        $"-p:RuntimeIdentifier={runtimeIdentifier}",
+        "-p:UseSharedCompilation=false",
+        "-p:UseArtifactsOutput=true",
+        $"-p:ArtifactsPath={artifactsPath}",
+        $"-p:OutDir={normalOutputPath}{Path.DirectorySeparatorChar}",
+        $"-p:PublishDir={outputPath}{Path.DirectorySeparatorChar}",
+        .. CreatePreparedCopilotPayloadProperties(
+            prerequisite,
+            preparedDirectory: preparedDirectory,
+            preparedFingerprint: preparedFingerprint,
+            usePreparedPayload: usePreparedPayload,
+            noBuild: noBuild,
+            preparedCopilotCliSha256: preparedCopilotCliSha256),
+    ];
 
     internal static string[] CreateMxcRuntimePayloadArguments(
         string outputPath,
-        string artifactsPath)
-    {
-        var targetFrameworkDirectory = new DirectoryInfo(
-            Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
-        var configuration = targetFrameworkDirectory.Parent?.Name
-            ?? throw new InvalidOperationException("Unable to identify the test build configuration.");
-        var nativeSdkOutput = Path.GetDirectoryName(FindBuiltMxcFile("mxc_ffi.dll"))
-            ?? throw new InvalidOperationException("Unable to identify the native SDK output.");
-        return
-        [
-            "msbuild",
-            "--disable-build-servers",
-            Path.Combine("Phantom.Workspaces", "Phantom.Workspaces.csproj"),
-            "-nologo",
-            "-m:1",
-            "/nodeReuse:false",
-            "-t:PublishMxcRuntimeLoose",
-            "-p:NoBuild=true",
-            $"-p:Configuration={configuration}",
-            "-p:RuntimeIdentifier=win-x64",
-            "-p:UseSharedCompilation=false",
-            "-p:UseArtifactsOutput=true",
-            $"-p:ArtifactsPath={artifactsPath}",
-            $"-p:OutDir={nativeSdkOutput}{Path.DirectorySeparatorChar}",
-            $"-p:PublishDir={outputPath}{Path.DirectorySeparatorChar}",
-        ];
-    }
+        string artifactsPath,
+        string normalOutputPath,
+        CopilotWrapperPrerequisite prerequisite) =>
+    [
+        "msbuild",
+        "--disable-build-servers",
+        Path.Combine("Phantom.Workspaces", "Phantom.Workspaces.csproj"),
+        "-nologo",
+        "-m:1",
+        "/nodeReuse:false",
+        "-t:PublishMxcRuntimeLoose",
+        $"-p:Configuration={prerequisite.Manifest.Configuration}",
+        "-p:RuntimeIdentifier=win-x64",
+        "-p:UseSharedCompilation=false",
+        "-p:UseArtifactsOutput=true",
+        $"-p:ArtifactsPath={artifactsPath}",
+        $"-p:OutDir={normalOutputPath}{Path.DirectorySeparatorChar}",
+        $"-p:PublishDir={outputPath}{Path.DirectorySeparatorChar}",
+        .. CreatePreparedCopilotPayloadProperties(prerequisite),
+    ];
+
+    private static string[] CreatePreparedCopilotPayloadProperties(
+        CopilotWrapperPrerequisite prerequisite,
+        string? preparedDirectory = null,
+        string? preparedFingerprint = null,
+        bool usePreparedPayload = true,
+        bool noBuild = true,
+        string? preparedCopilotCliSha256 = null) =>
+    [
+        $"-p:NoBuild={noBuild.ToString().ToLowerInvariant()}",
+        $"-p:UsePreparedCopilotPayloadForTests={usePreparedPayload.ToString().ToLowerInvariant()}",
+        .. !string.Equals(
+            Directory.GetParent(prerequisite.CacheDirectory)!.FullName,
+            Path.Combine(Root.FullName, "Phantom.Workspaces.Install.Tests", "obj", "mxcw"),
+            StringComparison.OrdinalIgnoreCase)
+            ? new[]
+            {
+                $"-p:PreparedCopilotPayloadCacheRoot={Directory.GetParent(prerequisite.CacheDirectory)!.FullName}",
+                $"-p:PreparedCopilotPayloadProjectDirectory={GetPrerequisiteCacheProjectDirectory(prerequisite.CacheDirectory)}"
+            }
+            : Array.Empty<string>(),
+        $"-p:PreparedCopilotPayloadDirectory={preparedDirectory ?? prerequisite.PreparedDirectory}",
+        $"-p:PreparedCopilotPayloadFingerprint={preparedFingerprint ?? prerequisite.Manifest.CacheKey}",
+        $"-p:PreparedCopilotPayloadConfiguration={prerequisite.Manifest.Configuration}",
+        $"-p:PreparedCopilotPayloadRuntimeIdentifier={prerequisite.Manifest.RuntimeIdentifier}",
+        $"-p:PreparedCopilotPayloadManifestSha256={ComputeSha256(prerequisite.ManifestFile)}",
+        $"-p:PreparedCopilotWrapperSha256={prerequisite.ArtifactSha256("prepared/phantom-copilot-wrapper.exe")}",
+        $"-p:PreparedCopilotCliSha256={preparedCopilotCliSha256 ?? prerequisite.ArtifactSha256("prepared/copilot.exe")}",
+        $"-p:PreparedCopilotSdkWrapperSha256={prerequisite.ArtifactSha256("prepared/copilot-runtime.exe")}",
+        $"-p:PreparedCopilotRuntimeSha256={prerequisite.ArtifactSha256("prepared/copilot_runtime.dll")}",
+        $"-p:PreparedCopilotNodeSha256={prerequisite.ArtifactSha256("prepared/runtime.node")}",
+        $"-p:PreparedCopilotLicenseSha256={prerequisite.ArtifactSha256("prepared/LICENSE.md")}",
+        $"-p:PreparedMxcFfiSha256={prerequisite.ArtifactSha256("prepared/mxc_ffi.dll")}",
+        $"-p:PreparedPlmSha256={prerequisite.ArtifactSha256("prepared/plm.exe")}",
+        $"-p:PreparedMxcLicenseSha256={prerequisite.ArtifactSha256("prepared/MXC-LICENSE.md")}",
+    ];
 
     internal static Task<ProcessResult> InvokeAsync(string fileName, params string[] arguments) =>
         InvokeAsync(
@@ -960,30 +1563,36 @@ internal static class MxcRepositoryTestSupport
         params string[] arguments)
     {
         var startInfo = CreateStartInfo(fileName, arguments);
+        using var storage = TempDirectory.ForTest("p"); // Keep native payload descendants inside the Windows path budget.
+        const string customProjectPrefix = "-p:PreparedCopilotPayloadProjectDirectory=";
+        var customProject = arguments.Contains("-p:UsePreparedCopilotPayloadForTests=true", StringComparer.OrdinalIgnoreCase)
+            ? arguments.FirstOrDefault(argument =>
+                argument.StartsWith(customProjectPrefix, StringComparison.Ordinal))?[customProjectPrefix.Length..]
+            : null;
+        var scope = TestStorageBroker.GetOwnedScope(options.StorageScopePath ?? customProject ?? storage.Path);
+        var originalProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        scope.ConfigureChildProcess(startInfo);
+        startInfo.Environment["CARGO_HOME"] = Environment.GetEnvironmentVariable("CARGO_HOME")
+            ?? Path.Combine(originalProfile, ".cargo");
+        startInfo.Environment["RUSTUP_HOME"] = Environment.GetEnvironmentVariable("RUSTUP_HOME")
+            ?? Path.Combine(originalProfile, ".rustup");
+        if (string.Equals(Path.GetFileNameWithoutExtension(fileName), "cargo", StringComparison.OrdinalIgnoreCase))
+            startInfo.Environment["CARGO_TARGET_DIR"] = scope.CreateDirectory("cargo");
+        using (var assets = JsonDocument.Parse(File.ReadAllText(Path.Combine(Root.FullName,
+            "Phantom.Workspaces.Install.Tests", "obj", "project.assets.json"))))
+            startInfo.Environment["NUGET_PACKAGES"] = assets.RootElement.GetProperty("packageFolders")
+                .EnumerateObject().First().Name;
+        using var resourceUse = scope.AcquireUse("contained child exit, job retirement and both pipe drains");
+        if (options.StandardOutputObserver is not null)
+            Console.WriteLine($"Contained command: {startInfo.FileName} {string.Join(" ", arguments)}; limit {options.Timeout}");
         if (!string.IsNullOrEmpty(startInfo.Arguments))
         {
             throw new InvalidOperationException(
                 "Contained asynchronous commands must resolve to an executable, not a command script.");
         }
 
-        var result = await ProcessRunner.RunProcessAsync(new RunProcessParameters(
-            Command: startInfo.FileName,
-            Arguments: startInfo.ArgumentList.ToArray(),
-            KillOnClose: KillOnCloseAction.KillTree,
-            WorkingDirectory: startInfo.WorkingDirectory,
-            Timeout: options.Timeout,
-            EnvironmentVariables: new Dictionary<string, string>
-            {
-                ["PATH"] = startInfo.Environment["PATH"] ?? string.Empty,
-            })
-        {
-            WindowsTestOptions = new()
-            {
-                TimeProvider = options.TimeProvider,
-                Observer = options.Observer,
-                StandardOutputObserver = options.StandardOutputObserver,
-            },
-        }, options.CancellationToken);
+        var result = await ProcessRunner.RunProcessAsync(CreateContainedParameters(startInfo, options),
+            options.CancellationToken);
         return new ProcessResult(
             result.ExitCode,
             result.StandardOut,
@@ -991,6 +1600,29 @@ internal static class MxcRepositoryTestSupport
             result.DirectProcessInJob,
             result.ActiveJobProcessesBeforeCleanup,
             result.ActiveJobProcessesAfterCleanup);
+    }
+
+    internal static RunProcessParameters CreateContainedParameters(ProcessStartInfo startInfo, InvocationOptions options)
+    {
+        var environment = startInfo.Environment.ToDictionary(entry => entry.Key, entry => entry.Value!);
+        SyntheticCopilotEnvironment.ValidateChildProcessEnvironment(environment);
+        return new RunProcessParameters(
+            Command: startInfo.FileName,
+            Arguments: startInfo.ArgumentList.ToArray(),
+            KillOnClose: KillOnCloseAction.KillTree,
+            WorkingDirectory: startInfo.WorkingDirectory,
+            Timeout: options.Timeout,
+            EnvironmentVariables: environment)
+        {
+            WindowsTestOptions = new()
+            {
+                TimeProvider = options.TimeProvider,
+                Observer = options.Observer,
+                StandardOutputObserver = options.StandardOutputObserver,
+                BeforeTimeoutCleanupAsync = options.BeforeTimeoutCleanupAsync,
+                TimeoutEvidenceProcessOpener = options.TimeoutEvidenceProcessOpener,
+            },
+        };
     }
 
     internal static void AssertExclusivelyOpenable(string path)
@@ -1002,12 +1634,30 @@ internal static class MxcRepositoryTestSupport
     internal static CopilotWrapperPrerequisite LoadCopilotWrapperPrerequisite()
     {
         var pathFile = Path.Combine(
-            AppContext.BaseDirectory,
-            "copilot-wrapper-prerequisite.path");
-        Assert.True(
-            File.Exists(pathFile),
-            $"The pre-VSTest wrapper prerequisite path file is missing: '{pathFile}'.");
+            AppContext.BaseDirectory, "copilot-wrapper-prerequisite.path");
+        return LoadCopilotWrapperPrerequisite(pathFile);
+    }
+
+    internal static CopilotWrapperPrerequisite LoadCopilotWrapperPrerequisite(string pathFile)
+    {
         var cacheDirectory = File.ReadAllText(pathFile).Trim();
+        var lease = OpenCopilotWrapperPrerequisiteLease(cacheDirectory);
+        try
+        {
+            Assert.Equal(cacheDirectory, File.ReadAllText(pathFile).Trim(),
+                ignoreCase: true);
+            return LoadCopilotWrapperPrerequisiteCore(lease, cacheDirectory);
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    private static CopilotWrapperPrerequisite LoadCopilotWrapperPrerequisiteCore(
+        FileStream lease, string cacheDirectory)
+    {
         var manifestPath = Path.Combine(cacheDirectory, "prerequisite.json");
         Assert.True(
             File.Exists(manifestPath),
@@ -1015,6 +1665,22 @@ internal static class MxcRepositoryTestSupport
         var manifest = JsonSerializer.Deserialize<CopilotWrapperPrerequisiteManifest>(
             File.ReadAllText(manifestPath));
         Assert.NotNull(manifest);
+        Assert.Equal(5, manifest.SchemaVersion);
+        Assert.Matches("^[0-9a-f]{64}$", manifest.CacheKey);
+        Assert.Matches("^[0-9a-f]{64}$", manifest.SourceFingerprint);
+        var expectedCacheRoot = GetOwnedPrerequisiteCacheRoot(cacheDirectory);
+        Assert.Equal(
+            expectedCacheRoot,
+            Directory.GetParent(cacheDirectory)!.FullName,
+            ignoreCase: true);
+        Assert.Equal(
+            manifest.CacheKey[..16],
+            Path.GetFileName(Path.TrimEndingDirectorySeparator(cacheDirectory)));
+        var fingerprintFile = Path.Combine(cacheDirectory, "prerequisite.fingerprint");
+        Assert.True(
+            File.Exists(fingerprintFile),
+            $"The prepared wrapper prerequisite fingerprint is missing: '{fingerprintFile}'.");
+        Assert.Equal(manifest.CacheKey, File.ReadAllText(fingerprintFile).Trim());
 
         string ArtifactPath(string relativePath)
         {
@@ -1029,32 +1695,86 @@ internal static class MxcRepositoryTestSupport
                 artifact.RelativePath.Replace('/', Path.DirectorySeparatorChar));
         }
 
-        return new CopilotWrapperPrerequisite(
+        var prerequisite = new CopilotWrapperPrerequisite(
             cacheDirectory,
+            Path.Combine(cacheDirectory, "prepared"),
+            fingerprintFile,
+            manifestPath,
             manifest,
             ArtifactPath("prepared/phantom-copilot-wrapper.exe"),
+            ArtifactPath("prepared/copilot.exe"),
+            ArtifactPath("prepared/copilot_runtime.dll"),
+            ArtifactPath("prepared/LICENSE.md"),
             ArtifactPath("prepared/mxc_ffi.dll"),
             ArtifactPath("prepared/plm.exe"),
+            ArtifactPath("prepared/MXC-LICENSE.md"),
             ArtifactPath("prepared/NativeMethods.g.cs"),
-            ArtifactPath("prepared/Phantom.Workspaces.Containers.runtimeconfig.json"));
+            ArtifactPath("prepared/Phantom.Workspaces.Containers.runtimeconfig.json"),
+            ArtifactPath("prepared/Phantom.Workspaces.dll"),
+            ArtifactPath("prepared/Microsoft.Mxc.Sdk.dll"),
+            ArtifactPath("prepared/phantom-copilot-wrapper.dll"),
+            ArtifactPath("prepared/Phantom.Workspaces.Llm.Core.dll"),
+            lease);
+        prerequisite.AssertArtifactHashes();
+        return prerequisite;
+    }
+
+    internal static string GetOwnedPrerequisiteCacheRoot(string cacheDirectory)
+    {
+        var project = Path.Combine(Root.FullName, "Phantom.Workspaces.Install.Tests");
+        var root = Directory.GetParent(cacheDirectory)?.FullName
+            ?? throw new InvalidDataException("The prerequisite cache directory has no parent.");
+        if (!root.StartsWith(project + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            project = TestStorageBroker.GetOwnedScope(root).Path;
+        if (!Path.IsPathFullyQualified(cacheDirectory) ||
+            !string.Equals(Path.GetFullPath(cacheDirectory),
+                Path.TrimEndingDirectorySeparator(cacheDirectory),
+                StringComparison.OrdinalIgnoreCase) ||
+            !root.StartsWith(project + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetFileName(root), "mxcw",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException("The prerequisite cache root is not project-owned and canonical.");
+        }
+        var current = project;
+        foreach (var part in Path.GetRelativePath(project, root)
+                     .Split(Path.DirectorySeparatorChar))
+        {
+            current = Path.Combine(current, part);
+            if ((Directory.Exists(current) || File.Exists(current)) &&
+                (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new InvalidDataException(
+                    $"The prerequisite cache path contains a reparse point: '{current}'.");
+            }
+        }
+        return root;
+    }
+
+    private static string GetPrerequisiteCacheProjectDirectory(string cacheDirectory)
+    {
+        var root = GetOwnedPrerequisiteCacheRoot(cacheDirectory);
+        var project = Path.Combine(Root.FullName, "Phantom.Workspaces.Install.Tests");
+        return root.StartsWith(project + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            ? project
+            : TestStorageBroker.GetOwnedScope(root).Path;
+    }
+
+    internal static FileStream OpenCopilotWrapperPrerequisiteLease(string cacheDirectory)
+    {
+        var root = GetOwnedPrerequisiteCacheRoot(cacheDirectory);
+        var lockPath = Path.Combine(Directory.GetParent(root)!.FullName, "mxcw.lock");
+        if (File.Exists(lockPath) &&
+            (File.GetAttributes(lockPath) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidDataException($"The prerequisite lease is a reparse point: '{lockPath}'.");
+        }
+        return File.Open(lockPath, FileMode.Open, FileAccess.Read, FileShare.Read);
     }
 
     internal static string ComputeSha256(string path) =>
         Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
-
-    internal static IDisposable LockSharedRuntimeConfig()
-    {
-        var path = Path.Combine(
-            Root.FullName,
-            "Phantom.Workspaces.Containers",
-            "bin",
-            "Release",
-            "net10.0",
-            "win-x64",
-            "Phantom.Workspaces.Containers.runtimeconfig.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        return new ExclusiveFileLease(path);
-    }
 
     internal static bool IsProcessRunning(int processId)
     {
@@ -1124,7 +1844,9 @@ internal static class MxcRepositoryTestSupport
         {
             foreach (var argument in resolved.Arguments)
             {
-                startInfo.ArgumentList.Add(argument);
+                var input = Path.Combine(Root.FullName, argument);
+                startInfo.ArgumentList.Add(!argument.StartsWith('-') && !Path.IsPathRooted(argument) &&
+                    (File.Exists(input) || Directory.Exists(input)) ? input : argument);
             }
         }
         startInfo.Environment["PATH"] = path;
@@ -1137,9 +1859,20 @@ internal static class MxcRepositoryTestSupport
         var scriptParts = arguments.TakeWhile(argument => !argument.StartsWith('-')).Count();
         return InvokePowerShellAsync(
             scriptPath,
-            new InvocationOptions { Timeout = ValidatorProcessTimeout },
+            CreateValidatorInvocationOptions(),
             [.. arguments.Skip(scriptParts)]);
     }
+
+    internal static InvocationOptions CreateValidatorInvocationOptions() =>
+        new() { Timeout = ValidatorProcessTimeout };
+
+    internal static InvocationOptions CreateWarmPreparationInvocationOptions(CancellationToken cancellationToken) =>
+        new()
+        {
+            Timeout = TimeSpan.FromSeconds(90),
+            CancellationToken = cancellationToken,
+            StandardOutputObserver = line => Console.WriteLine($"[warm preparation] {line}"),
+        };
 
     internal static Task<ProcessResult> InvokePowerShellAsync(
         string scriptPath,
@@ -1158,9 +1891,7 @@ internal static class MxcRepositoryTestSupport
 
     internal static string FindBuiltMxcFile(string fileName)
     {
-        var outputDirectory = Path.Combine(
-            Root.FullName, "microsoft", "mxc", "sdk", "dotnet", "Microsoft.Mxc.Sdk", "bin", "Debug", "net8.0");
-        var path = Path.Combine(outputDirectory, fileName);
+        var path = Path.Combine(BuiltMxcOutputDirectory, fileName);
         Assert.True(File.Exists(path), $"Expected the solution build to produce '{path}'.");
         return path;
     }
@@ -1214,33 +1945,118 @@ internal static class MxcRepositoryTestSupport
     internal sealed record InvocationOptions
     {
         internal required TimeSpan Timeout { get; init; }
+        internal string? StorageScopePath { get; init; }
         internal CancellationToken CancellationToken { get; init; }
         internal TimeProvider TimeProvider { get; init; } = TimeProvider.System;
         internal IProcessRunnerWindowsObserver? Observer { get; init; }
         internal Action<string>? StandardOutputObserver { get; init; }
+        internal Func<IReadOnlyList<int>, CancellationToken, Task<string>>? BeforeTimeoutCleanupAsync { get; init; }
+        internal Func<int, System.Diagnostics.Process>? TimeoutEvidenceProcessOpener { get; init; }
     }
 
     internal sealed record CopilotWrapperPrerequisite(
         string CacheDirectory,
+        string PreparedDirectory,
+        string FingerprintFile,
+        string ManifestFile,
         CopilotWrapperPrerequisiteManifest Manifest,
         string WrapperExecutable,
+        string CopilotExecutable,
+        string CopilotRuntimeLibrary,
+        string CopilotLicense,
         string MxcFfi,
         string Plm,
+        string MxcLicense,
         string NativeBindings,
-        string ContainerRuntimeConfig)
+        string ContainerRuntimeConfig,
+        string AppAssembly,
+        string MxcSdkAssembly,
+        string CopilotWrapperAssembly,
+        string LlmCoreAssembly,
+        FileStream Lease) : IDisposable
     {
+        public void Dispose() => Lease.Dispose();
+        internal string ArtifactSha256(string relativePath) =>
+            Assert.Single(
+                Manifest.Artifacts,
+                artifact => string.Equals(
+                    artifact.RelativePath,
+                    relativePath,
+                    StringComparison.Ordinal)).Sha256;
+
         internal void AssertArtifactHashes()
         {
+            var expectedArtifacts = new[]
+            {
+                "prepared/Microsoft.Mxc.Sdk.dll",
+                "prepared/Phantom.Workspaces.Llm.Core.dll",
+                "prepared/Phantom.Workspaces.dll",
+                "prepared/phantom-copilot-wrapper.exe",
+                "prepared/phantom-copilot-wrapper.dll",
+                "prepared/copilot.exe",
+                "prepared/copilot-runtime.exe",
+                "prepared/copilot_runtime.dll",
+                "prepared/runtime.node",
+                "prepared/LICENSE.md",
+                "prepared/mxc_ffi.dll",
+                "prepared/plm.exe",
+                "prepared/MXC-LICENSE.md",
+                "prepared/NativeMethods.g.cs",
+                "prepared/Phantom.Workspaces.Containers.runtimeconfig.json",
+            };
+            Assert.Equal(
+                expectedArtifacts,
+                Manifest.Artifacts
+                    .Select(artifact => artifact.RelativePath));
+            Assert.Equal(Manifest.CacheKey, ComputeCacheKey());
             foreach (var artifact in Manifest.Artifacts)
             {
-                var path = Path.Combine(
+                Assert.Matches("^[0-9a-f]{64}$", artifact.Sha256);
+                Assert.False(Path.IsPathFullyQualified(artifact.RelativePath));
+                var path = Path.GetFullPath(Path.Combine(
                     CacheDirectory,
-                    artifact.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+                    artifact.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
+                Assert.True(
+                    path.StartsWith(
+                        Path.TrimEndingDirectorySeparator(CacheDirectory)
+                            + Path.DirectorySeparatorChar,
+                        StringComparison.OrdinalIgnoreCase),
+                    $"Prepared artifact path escapes its cache: '{artifact.RelativePath}'.");
                 Assert.True(
                     File.Exists(path),
                     $"Prepared wrapper artifact is missing: '{path}'.");
                 Assert.Equal(artifact.Sha256, ComputeSha256(path));
             }
+        }
+
+        private string ComputeCacheKey()
+        {
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+            void Add(string value)
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes(value);
+                hasher.AppendData(BitConverter.GetBytes(bytes.Length));
+                hasher.AppendData(bytes);
+            }
+
+            Add("copilot-wrapper-test-prerequisite-v5-cache");
+            Add(Manifest.SourceFingerprint);
+            Add(Manifest.CopilotSdkPackageVersion);
+            Add(Manifest.CopilotSdkPackageSha512);
+            Add(Manifest.CopilotCliVersion);
+            Add(Manifest.CopilotCliPlatform);
+            Add(Manifest.CopilotCliDownloadUrl);
+            Add(Manifest.CopilotCliChecksumsUrl);
+            Add(Manifest.CopilotCliArchiveSha256);
+            Add(Manifest.CopilotCliChecksumsSha256);
+            foreach (var artifact in Manifest.Artifacts)
+            {
+                Add(artifact.RelativePath);
+                Add(artifact.Sha256);
+            }
+
+            return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
         }
     }
 
@@ -1248,16 +2064,39 @@ internal static class MxcRepositoryTestSupport
     {
         public required int SchemaVersion { get; init; }
         public required string CacheKey { get; init; }
+        public required string SourceFingerprint { get; init; }
+        public required string AppReleaseVersion { get; init; }
+        public required string AppAssemblyVersion { get; init; }
+        public required string AppFileVersion { get; init; }
+        public required string AppInformationalVersion { get; init; }
+        public required string AppExecutableFileVersion { get; init; }
+        public required string AppExecutableProductVersion { get; init; }
+        public required string MxcSdkProjectVersion { get; init; }
+        public required string MxcSdkAssemblyVersion { get; init; }
+        public required string CopilotWrapperAssemblyVersion { get; init; }
+        public required string LlmCoreAssemblyVersion { get; init; }
+        public required string ReleaseArchiveName { get; init; }
         public required string Configuration { get; init; }
         public required string RuntimeIdentifier { get; init; }
         public required string NativeTarget { get; init; }
         public required string NativeProfile { get; init; }
         public required string[] NativePackages { get; init; }
         public required string[] NativeFeatures { get; init; }
+        public required string CopilotSdkPackageVersion { get; init; }
+        public required string CopilotSdkPackageSha512 { get; init; }
+        public required string CopilotCliVersion { get; init; }
+        public required string CopilotCliPlatform { get; init; }
+        public required string CopilotCliDownloadUrl { get; init; }
+        public required string CopilotCliChecksumsUrl { get; init; }
+        public required string CopilotCliArchiveSha256 { get; init; }
+        public required string CopilotCliChecksumsSha256 { get; init; }
+        public required string CopilotCliGraphPath { get; init; }
         public required string ContainerRuntimeConfigGraphPath { get; init; }
         public required string RustcIdentity { get; init; }
         public required string CargoIdentity { get; init; }
         public required string DotNetIdentity { get; init; }
+        public required bool ProductionPublishValidated { get; init; }
+        public required string ProductionPublishWrapperPath { get; init; }
         public required CopilotWrapperPrerequisiteArtifact[] Artifacts { get; init; }
     }
 
@@ -1291,119 +2130,57 @@ internal static class MxcRepositoryTestSupport
         uint? ActiveJobProcessesBeforeCleanup = null,
         uint? ActiveJobProcessesAfterCleanup = null);
 
-    private sealed class ExclusiveFileLease : IDisposable
-    {
-        private readonly string path;
-        private readonly bool deleteOnDispose;
-        private readonly FileStream stream;
-
-        internal ExclusiveFileLease(string path)
-        {
-            this.path = path;
-            deleteOnDispose = !File.Exists(path);
-            stream = File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        }
-
-        public void Dispose()
-        {
-            stream.Dispose();
-            if (deleteOnDispose)
-                File.Delete(path);
-        }
-    }
-
     internal sealed class TestDirectory : IDisposable, IAsyncDisposable
     {
-        private const int MaxCleanupConcurrency = 8;
+        private readonly TempDirectory owner;
         private readonly Action? beforeCleanup;
         private readonly Action<string>? cleanupProgress;
-        private readonly SemaphoreSlim cleanupLock = new(1, 1);
 
         internal TestDirectory(
             Action? beforeCleanup = null,
-            Action<string>? cleanupProgress = null)
+            Action<string>? cleanupProgress = null,
+            bool compact = false,
+            int compactPathPadding = 0)
         {
+            ArgumentOutOfRangeException.ThrowIfNegative(compactPathPadding);
             this.beforeCleanup = beforeCleanup;
             this.cleanupProgress = cleanupProgress;
-            Path = System.IO.Path.Combine(
-                Root.FullName, "TestResults", $"mxc-integration-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(Path);
+            owner = TempDirectory.ForTest("m");
+            Path = owner.Path;
+            var prefixBudget = Root.FullName.Length + 32 + compactPathPadding;
+            if (compact && compactPathPadding > 0 && prefixBudget > Path.Length + 1)
+                Path = Directory.CreateDirectory(System.IO.Path.Combine(Path,
+                    new string('d', prefixBudget - Path.Length - 1))).FullName;
+        }
+
+        internal static string CompactPath(string root, Guid identifier)
+        {
+            // Lowercase base32 retains all 128 bits and remains distinct on Windows'
+            // case-insensitive filesystem, unlike a case-sensitive base64 alphabet.
+            const string alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+            var value = new BigInteger(identifier.ToByteArray(), isUnsigned: true);
+            Span<char> name = stackalloc char[26];
+            for (var index = name.Length - 1; index >= 0; index--)
+            {
+                value = BigInteger.DivRem(value, 32, out var remainder);
+                name[index] = alphabet[(int)remainder];
+            }
+            return System.IO.Path.Combine(root, ".mxc", new string(name));
         }
 
         internal string Path { get; }
 
-        public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
-
-        public ValueTask DisposeAsync() => new(DisposeAsyncCore());
-
-        private async Task DisposeAsyncCore()
+        public void Dispose()
         {
-            await cleanupLock.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                if (!Directory.Exists(Path))
-                    return;
-
-                beforeCleanup?.Invoke();
-                await DeleteDirectoryAsync(
-                    Path,
-                    cleanupProgress,
-                    CancellationToken.None).ConfigureAwait(false);
-            }
-            finally
-            {
-                cleanupLock.Release();
-            }
+            beforeCleanup?.Invoke();
+            cleanupProgress?.Invoke("resource proof completed; cleanup awaits actual test outcome");
+            owner.Dispose();
         }
 
-        internal static async Task DeleteDirectoryAsync(
-            string path,
-            Action<string>? progress,
-            CancellationToken cancellationToken)
+        public ValueTask DisposeAsync()
         {
-            var files = Directory.GetFiles(path, "*", SearchOption.AllDirectories);
-            var directories = Directory.GetDirectories(path, "*", SearchOption.AllDirectories);
-            progress?.Invoke(
-                $"cleanup snapshot completed; enumeration handles closed"
-                + $" ({files.Length} files, {directories.Length} directories)");
-
-            var options = new ParallelOptions
-            {
-                CancellationToken = cancellationToken,
-                MaxDegreeOfParallelism = MaxCleanupConcurrency,
-            };
-            await Parallel.ForEachAsync(
-                files,
-                options,
-                static (file, _) =>
-                {
-                    File.Delete(file);
-                    return ValueTask.CompletedTask;
-                }).ConfigureAwait(false);
-            progress?.Invoke($"deleted {files.Length} files");
-
-            var directoryGroups = directories
-                .GroupBy(directory => PathDepth(path, directory))
-                .OrderByDescending(group => group.Key);
-            foreach (var group in directoryGroups)
-            {
-                await Parallel.ForEachAsync(
-                    group,
-                    options,
-                    static (directory, _) =>
-                    {
-                        Directory.Delete(directory);
-                        return ValueTask.CompletedTask;
-                    }).ConfigureAwait(false);
-            }
-
-            Directory.Delete(path);
-            progress?.Invoke($"cleanup completed ({directories.Length + 1} directories)");
+            Dispose();
+            return ValueTask.CompletedTask;
         }
-
-        private static int PathDepth(string root, string path) =>
-            System.IO.Path.GetRelativePath(root, path).Count(
-                character => character == System.IO.Path.DirectorySeparatorChar
-                    || character == System.IO.Path.AltDirectorySeparatorChar);
     }
 }

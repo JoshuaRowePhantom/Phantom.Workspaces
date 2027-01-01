@@ -113,6 +113,16 @@
               "type": "string",
               "description": "Optional OAuth client secret. Omit for a public client (PKCE). '${ENV_VAR}' reads an environment variable, a literal value is used as-is, and '${SECRET:Name}' is resolved via the secret-aware resolver (secret store)."
             },
+            "callbackUrlTemplate": {
+              "type": ["string", "null"],
+              "description": "Optional system-browser callback for the approved OAuth client. Use literal HTTP IPv4 loopback with an explicit port or {port} for an OS-assigned port. Omit for automatic loopback."
+            },
+            "callbackUrlTemplateByPlatform": {
+              "type": "object",
+              "description": "Optional per-platform overrides for the same OAuth registration.",
+              "propertyNames": { "enum": ["windows", "macos", "linux"] },
+              "additionalProperties": { "type": ["string", "null"] }
+            },
             "tokenUrl": {
               "type": "string",
               "description": "Optional explicit OAuth token endpoint; normally discovered automatically from 'endpoint'."

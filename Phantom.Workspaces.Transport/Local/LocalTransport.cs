@@ -24,6 +24,7 @@ public sealed class LocalTransport : ITransport
     public Task<IMessageChannel> ConnectToMessageChannelAsync(JsonElement request, CancellationToken ct = default)
     {
         var (clientChannel, serverChannel) = LocalMessageChannel.CreatePair();
+        var channelId = Guid.NewGuid().ToString("D");
         this.authenticateServerChannel?.Invoke(serverChannel);
         var sessionCompletion = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -46,12 +47,14 @@ public sealed class LocalTransport : ITransport
                 lease = await this.registry.OnChannelOpenAsync(request.Clone(), serverChannel, ct).ConfigureAwait(false);
                 if (lease is null)
                 {
-                    clientChannel.Complete(new TransportException("No local listener handled the channel request."));
+                    clientChannel.Complete(ChannelOpenRejectedException.Create(channelId,
+                        ChannelOpenRejectedException.ReadCorrelation(request), "no-listener",
+                        "No local listener handled the channel request."));
                     serverChannel.Complete();
                     return;
                 }
 
-                await serverChannel.Reader.Completion.ConfigureAwait(false);
+                await serverChannel.Closed.ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -72,6 +75,11 @@ public sealed class LocalTransport : ITransport
                 }
 
                 await serverChannel.DisposeAsync().ConfigureAwait(false);
+                lock (this.gate)
+                {
+                    this.channels.Remove(clientChannel);
+                    this.channelSessions.Remove(sessionCompletion.Task);
+                }
                 sessionCompletion.TrySetResult();
             }
         }, CancellationToken.None);
@@ -159,12 +167,14 @@ public sealed class LocalTransport : ITransport
     private sealed class LocalMessageChannel : IMessageChannel
     {
         private readonly Channel<JsonElement> inbound = Channel.CreateUnbounded<JsonElement>();
+        private readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private LocalMessageChannel? peer;
-        private bool disposed;
+        private int disposed;
 
         public ChannelWriter<JsonElement> Writer => new ForwardingWriter(this);
 
         public ChannelReader<JsonElement> Reader => this.inbound.Reader;
+        public Task Closed => this.closed.Task;
 
         public static (LocalMessageChannel client, LocalMessageChannel server) CreatePair()
         {
@@ -178,18 +188,18 @@ public sealed class LocalTransport : ITransport
         public void Complete(Exception? exception = null)
         {
             this.inbound.Writer.TryComplete(exception);
+            this.closed.TrySetResult();
         }
 
         public ValueTask DisposeAsync()
         {
-            if (this.disposed)
+            if (Interlocked.Exchange(ref this.disposed, 1) != 0)
             {
                 return ValueTask.CompletedTask;
             }
 
-            this.disposed = true;
-            this.inbound.Writer.TryComplete();
-            this.peer?.inbound.Writer.TryComplete();
+            this.Complete();
+            this.peer?.Complete();
             return ValueTask.CompletedTask;
         }
 

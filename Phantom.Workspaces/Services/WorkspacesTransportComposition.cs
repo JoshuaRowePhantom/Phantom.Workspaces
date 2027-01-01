@@ -14,6 +14,8 @@ using Phantom.Workspaces.Transport.Http;
 using Phantom.Workspaces.Transport.Local;
 using Phantom.Workspaces.Transport.ReverseHttp;
 using Phantom.Workspaces.Services.AgentSessions;
+using Phantom.Workspaces.Transport.Logging;
+using Microsoft.Extensions.Logging;
 
 namespace Phantom.Workspaces.Services;
 
@@ -39,14 +41,19 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
     public WorkspacesTransportComposition(
         IDataAccessLayer dataAccessLayer,
         WorkspaceEntitySession workspaceEntitySession,
+        ILoggerFactory loggerFactory,
         IReadOnlyList<ReverseHttpClientTransportFactory>? hubFactories = null,
         AgentServices? agentServices = null,
         TransportFactoryRegistryProvider? registryProvider = null,
         ITransportListener? agentSessionTransportListener = null,
-        IRunningAgentChatTable? runningAgentChats = null)
+        IRunningAgentChatTable? runningAgentChats = null,
+        TransportMetadataLoggingOptions? metadataLogging = null,
+        ITransportFactory? outboundHttpTransportFactory = null)
     {
         ArgumentNullException.ThrowIfNull(dataAccessLayer);
         ArgumentNullException.ThrowIfNull(workspaceEntitySession);
+        var traceOptions = metadataLogging ?? TransportMetadataLoggingOptions.FromEnvironment();
+        var traceMetadata = traceOptions.Enabled;
 
         var effectiveRegistryProvider = registryProvider ?? new TransportFactoryRegistryProvider();
         var localPeer = new TransportPeerIdentity
@@ -57,7 +64,8 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
             UserComputerProfileEntityId = workspaceEntitySession.UserComputerProfileEntityId.ToString(),
         };
         this.ConnectionStatusRegistry = new ReverseConnectionStatusRegistry();
-        this.LocalListeners = new TransportRegistry();
+        this.ReachabilityRouteStore = new DataAccessReachabilityRouteStore(dataAccessLayer);
+        this.LocalListeners = new TransportRegistry(traceMetadata ? loggerFactory : null);
 
         // Issue #1314: register the server-side chat-client transport listener in the production
         // composition so that an incoming `chat-client` channel carrying an `agent-definition`
@@ -69,7 +77,7 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
             {
                 var result = await AgentFactory.CreateChatClientAsync(
                     definition,
-                    agentServices,
+                    agentServices is null ? new AgentServices { LoggerFactory = loggerFactory } : agentServices with { LoggerFactory = loggerFactory },
                     queueManager: null,
                     cancellationToken: ct).ConfigureAwait(false);
                 return result.ChatClient;
@@ -82,6 +90,7 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
         // return null so the listener declines them.
         var remoteHostServices = (agentServices ?? new AgentServices()) with
         {
+            LoggerFactory = loggerFactory,
             ProcessExecutor = agentServices?.ProcessExecutor ?? new ProcessExecutor(),
             TrustProfilePolicyCompiler =
                 agentServices?.TrustProfilePolicyCompiler ?? new MxcTrustProfilePolicyCompiler(),
@@ -97,7 +106,7 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
         // model-bound CopilotSdkChatClient on another machine — is served by building a LOCAL
         // ICopilotClient here and bridging only its SDK session back over the channel. This is
         // distinct from ChatClientTransportListener above, which remotes the whole AgentChat.
-        this.LocalListeners.Register(new Phantom.Workspaces.Llm.Core.Transport.Chat.CopilotClientTransportListener(agentServices));
+        this.LocalListeners.Register(new Phantom.Workspaces.Llm.Core.Transport.Chat.CopilotClientTransportListener(remoteHostServices));
         if (runningAgentChats is RunningAgentChatTable runningTable)
             runningTable.ConfigureLocalRuntimeRegistry(
                 new LocalAgentSessionRuntimeRegistry(dataAccessLayer));
@@ -112,13 +121,34 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
                 AgentSessionRuntimeContextFactory.FromProvider(effectiveRegistryProvider),
                 TimeProvider.System,
                 remoteHostServices);
-            var host = new RemoteAgentSessionHost(authorizer, runtimeRegistry, runtimeFactory);
-            agentSessionTransportListener = new AgentSessionTransportListener(host, peerIdentities);
+            var host = new RemoteAgentSessionHost(authorizer, runtimeRegistry, runtimeFactory,
+                loggerFactory.CreateLogger<RemoteAgentSessionHost>());
+            if (runningAgentChats is RunningAgentChatTable ownerTable)
+                ownerTable.ConfigureOwnerRuntime(host, localPeer);
+            var listener = new AgentSessionTransportListener(
+                host,
+                peerIdentities,
+                loggerFactory.CreateLogger<AgentSessionTransportListener>());
+            agentSessionTransportListener = listener;
+            this.AgentSessionListener = listener;
             this.AgentSessionPeerIdentities = peerIdentities;
         }
         if (agentSessionTransportListener is not null)
         {
             this.LocalListeners.Register(agentSessionTransportListener);
+        }
+
+        this.ReverseHttpServerTransportFactory = new ReverseHttpServerTransportFactory(
+            this.ConnectionStatusRegistry,
+            requireAuthenticatedRelays: this.AgentSessionPeerIdentities is not null,
+            hubProfileEntityId: workspaceEntitySession.UserComputerProfileEntityId,
+            loggerFactory: loggerFactory,
+            metadataLogging: traceOptions);
+        foreach (var hubFactory in hubFactories ?? [])
+        {
+            hubFactory.ConfigureReachability(
+                this.ReachabilityRouteStore,
+                workspaceEntitySession.UserComputerProfileEntityId);
         }
 
         var registry = new TransportFactoryRegistry();
@@ -128,16 +158,26 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
                 ? channel => identities.SetIdentity(channel, localPeer)
                 : null);
         this.userComputerProfileTransportFactory =
-            new UserComputerProfileTransportFactory(dataAccessLayer, workspaceEntitySession, registry);
+            new UserComputerProfileTransportFactory(
+                dataAccessLayer,
+                workspaceEntitySession,
+                registry,
+                hubFactories?.Where(static factory => factory.HasPersistableAdvertisedHubUrl)
+                    .Select(static factory => factory.AdvertisedHubUrl).Distinct(StringComparer.Ordinal).ToArray(),
+                this.ReverseHttpServerTransportFactory,
+                this.ReachabilityRouteStore,
+                trustedTransientRoutesEnabled: true,
+                logger: loggerFactory.CreateLogger<UserComputerProfileTransportFactory>());
         this.httpClientTransportFactory = new HttpClientTransportFactory();
         this.reverseHttpForwardingTransportFactory = new ReverseHttpForwardingTransportFactory(
-            new HttpClientTransportFactory(),
-            authenticatedPeer: this.AgentSessionPeerIdentities is not null ? localPeer : null);
+            outboundHttpTransportFactory ?? new HttpClientTransportFactory(),
+            authenticatedPeer: this.AgentSessionPeerIdentities is not null ? localPeer : null,
+            logger: loggerFactory.CreateLogger<ReverseHttpForwardingTransportFactory>());
 
-        registry.Register(this.localTransportFactory);
-        registry.Register(this.userComputerProfileTransportFactory);
-        registry.Register(this.httpClientTransportFactory);
-        registry.Register(this.reverseHttpForwardingTransportFactory);
+        registry.Register(traceMetadata ? this.localTransportFactory.WithLogging(loggerFactory) : this.localTransportFactory);
+        registry.Register(traceMetadata ? this.userComputerProfileTransportFactory.WithLogging(loggerFactory) : this.userComputerProfileTransportFactory);
+        registry.Register(traceMetadata ? this.httpClientTransportFactory.WithLogging(loggerFactory) : this.httpClientTransportFactory);
+        registry.Register(traceMetadata ? this.reverseHttpForwardingTransportFactory.WithLogging(loggerFactory) : this.reverseHttpForwardingTransportFactory);
         this.TransportFactoryRegistry = registry;
         effectiveRegistryProvider.Publish(registry);
 
@@ -145,7 +185,14 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
 
         this.HubFactories = hubFactories ?? [];
         this.TransportHost = new WorkspacesTransportHost(
-            this.LocalListeners, this.HubFactories, this.AgentSessionPeerIdentities);
+            this.LocalListeners,
+            this.HubFactories,
+            loggerFactory,
+            this.AgentSessionPeerIdentities,
+            this.ReachabilityRouteStore,
+            workspaceEntitySession.UserComputerProfileEntityId,
+            traceOptions);
+
     }
 
     /// <summary>The resolved registry that builds transports for every registered descriptor type.</summary>
@@ -160,6 +207,12 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
     /// <summary>Transport-layer connection-status surface for inbound reverse-HTTP registrations.</summary>
     public ReverseConnectionStatusRegistry ConnectionStatusRegistry { get; }
 
+    /// <summary>The DAL-backed persistent route store shared by all publishers and the profile router.</summary>
+    public IReachabilityRouteStore ReachabilityRouteStore { get; }
+
+    /// <summary>The live inbound reverse registry shared with the web host and profile router.</summary>
+    public ReverseHttpServerTransportFactory ReverseHttpServerTransportFactory { get; }
+
     /// <summary>The transport-backed <see cref="Llm.Interfaces.ITrustedExecutor"/> over the registry.</summary>
     public TransportTrustedExecutor TrustedExecutor { get; }
 
@@ -170,6 +223,8 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
     public IReadOnlyList<ReverseHttpClientTransportFactory> HubFactories { get; }
 
     internal TransportPeerIdentityProvider? AgentSessionPeerIdentities { get; }
+
+    internal AgentSessionTransportListener? AgentSessionListener { get; }
 
     /// <summary>Starts the GUI-side transport host (hub registration + dispatcher hosting).</summary>
     public Task StartAsync(CancellationToken cancellationToken = default)
@@ -183,5 +238,6 @@ public sealed class WorkspacesTransportComposition : IAsyncDisposable
         await this.localTransportFactory.DisposeAsync().ConfigureAwait(false);
         await this.reverseHttpForwardingTransportFactory.DisposeAsync().ConfigureAwait(false);
         await this.httpClientTransportFactory.DisposeAsync().ConfigureAwait(false);
+        await this.ReverseHttpServerTransportFactory.DisposeAsync().ConfigureAwait(false);
     }
 }

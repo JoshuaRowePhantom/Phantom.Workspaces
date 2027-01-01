@@ -14,11 +14,15 @@ internal sealed record InternalCreateAgentChatRequest
 
     public string? AgentSessionId { get; init; }
 
+    public AgentRuntimeQueueCheckpoint? RuntimeQueueCheckpoint { get; init; }
+
     public AgentServices? AgentServices { get; init; }
 
     public AgentExecutionTrustContext? ExecutionTrustContext { get; init; }
 
     public required IAgentPersistenceStore ConfiguredStore { get; init; }
+
+    internal bool HasFreshPersistenceFallback { get; init; }
 
     public IChatClient? ClientOverride { get; init; }
 
@@ -53,6 +57,13 @@ internal sealed record InternalCreateAgentChatRequest
     /// to <see cref="System.TimeProvider.System"/>; tests inject a fake provider for determinism.
     /// </summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+
+    /// <summary>
+    /// The time source for bounded lifecycle safety waits. This is intentionally independent of
+    /// <see cref="TimeProvider"/>, which callers may freeze to control domain timestamps. The
+    /// production default uses real elapsed time so shutdown cannot be blocked by a frozen clock.
+    /// </summary>
+    public TimeProvider DisposalTimeProvider { get; init; } = TimeProvider.System;
 
     /// <summary>
     /// When set, overrides the <c>UseProvidedChatClientAsIs</c> value that would otherwise be

@@ -39,9 +39,14 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
     private readonly Dictionary<AgentSessionId, RemoteRunningSession> publishedRemoteSessions = new();
     private readonly Dictionary<AgentSessionId, JsonElement> localRuntimeEntities = new();
     private readonly Dictionary<AgentSessionId, SemaphoreSlim> localAcquisitionGates = new();
+    private readonly HashSet<AgentSessionId> restartingSessions = [];
     private readonly object _entityInfoLock = new();
     private readonly ObservableCollection<RunningAgentChatWithEntityInfo> _runningSessions = new();
     private ILocalAgentSessionRuntimeRegistry? localRuntimeRegistry;
+    private RemoteAgentSessionHost? ownerRuntimeHost;
+    private TransportPeerIdentity? localPeer;
+    private readonly Dictionary<IAgentChat, HashSet<RunningAgentChatLease>> localViewers =
+        new(ReferenceEqualityComparer.Instance);
 
     /// <inheritdoc/>
     public ObservableCollection<RunningAgentChatWithEntityInfo> RunningSessions => _runningSessions;
@@ -61,12 +66,168 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
     internal void ConfigureLocalRuntimeRegistry(ILocalAgentSessionRuntimeRegistry registry)
         => this.localRuntimeRegistry = registry ?? throw new ArgumentNullException(nameof(registry));
 
+    internal void ConfigureOwnerRuntime(RemoteAgentSessionHost host, TransportPeerIdentity peer)
+    {
+        this.ownerRuntimeHost = host;
+        this.localPeer = peer;
+    }
+
+    internal void ApplyOwnerRuntimeRetention(AgentSessionId sessionId, bool continueInBackground)
+        => this.FindEntry(sessionId)?.SetContinueInBackground(continueInBackground);
+
+    internal async ValueTask ApplyOwnerRuntimeRetentionAsync(
+        AgentSessionId sessionId,
+        bool continueInBackground,
+        CancellationToken cancellationToken)
+    {
+        SemaphoreSlim gate;
+        lock (this._entityInfoLock)
+            gate = this.localAcquisitionGates[sessionId];
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            RunningAgentChatLease? retained;
+            lock (this._entityInfoLock)
+                this._continueInBackgroundLeases.TryGetValue(sessionId, out retained);
+            if (continueInBackground && retained is null)
+            {
+                retained = await this._factory.GetAsync(
+                    sessionId, registerAsRunningAgent: false, cancellationToken).ConfigureAwait(false);
+                lock (this._entityInfoLock)
+                    this._continueInBackgroundLeases[sessionId] = retained;
+            }
+            else if (!continueInBackground && retained is not null)
+            {
+                lock (this._entityInfoLock)
+                    this._continueInBackgroundLeases.Remove(sessionId);
+                await retained.DisposeAsync().ConfigureAwait(false);
+            }
+            this.ApplyOwnerRuntimeRetention(sessionId, continueInBackground);
+        }
+        finally { gate.Release(); }
+    }
+
+    internal void ApplyOwnerRuntimeViewerCount(AgentSessionId sessionId, IAgentChat expected, int count)
+        => this.FindEntry(sessionId)?.SetViewerCountForRuntime(expected, count);
+
+    internal async Task<RunningAgentChatLease> RestartOwnedRuntimeAsync(
+        AgentSessionOwnerRestartRequest request,
+        IAgentChat expected,
+        AgentServices services,
+        Func<AgentRuntimeQueueCheckpoint, CancellationToken, ValueTask> persistCheckpointAsync,
+        Func<CancellationToken, ValueTask> persistStoppedAsync,
+        CancellationToken cancellationToken,
+        CancellationToken runtimeLifetimeCancellationToken,
+        TimeProvider cleanupTimeProvider,
+        Func<CancellationToken, Task> retirePresentationsAsync)
+    {
+        var sessionId = new AgentSessionId(request.ExpectedRuntime.AgentSessionId);
+        SemaphoreSlim gate;
+        lock (this._entityInfoLock)
+            gate = this.localAcquisitionGates[sessionId];
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (this._entityInfoLock)
+                this.restartingSessions.Add(sessionId);
+            if (this._factory is not AgentChatFactory factory)
+                throw new InvalidOperationException("The owning factory does not support runtime replacement.");
+            var replacement = await factory.RestartExactAsync(
+                sessionId, expected, services, persistCheckpointAsync, cancellationToken,
+                persistStoppedAsync, runtimeLifetimeCancellationToken,
+                cleanupTimeProvider: cleanupTimeProvider,
+                retirePresentationsAsync: retirePresentationsAsync).ConfigureAwait(false);
+            RunningAgentChatLease? previousPin;
+            lock (this._entityInfoLock)
+                this._continueInBackgroundLeases.TryGetValue(sessionId, out previousPin);
+            if (previousPin is not null && ReferenceEquals(previousPin.AgentChat, expected))
+            {
+                var replacementPin = await factory.GetAsync(
+                    sessionId, registerAsRunningAgent: false, runtimeLifetimeCancellationToken).ConfigureAwait(false);
+                lock (this._entityInfoLock)
+                    this._continueInBackgroundLeases[sessionId] = replacementPin;
+                await previousPin.DisposeAsync().ConfigureAwait(false);
+            }
+            return replacement;
+        }
+
+        finally
+        {
+            lock (this._entityInfoLock)
+                this.restartingSessions.Remove(sessionId);
+            gate.Release();
+        }
+    }
+
+    internal void PublishRestartState(
+        IAgentChat original, AgentSessionOwnerRestartRequest request, AgentSessionOwnerRestartResult result)
+    {
+        lock (this._entityInfoLock)
+        {
+            foreach (var pair in this.localViewers)
+                foreach (var viewer in pair.Value.Where(viewer => ReferenceEquals(pair.Key, original)
+                    || viewer.RestartCommandState.Pending?.ExpectedRuntime == request.ExpectedRuntime))
+                {
+                    viewer.RestartCommandState.Pending = result.State == AgentSessionOwnerRestartState.Succeeded ? null : request;
+                    viewer.RestartCommandState.Result = result;
+                }
+        }
+        TabCommands.AgentSessionTabCommandProvider.Instance.NotifyCommandsChanged();
+    }
+
+    internal async Task ReattachLocalViewersAsync(
+        IAgentChat original,
+        AgentSessionRuntimeIdentity replacementIdentity,
+        CancellationToken cancellationToken = default)
+    {
+        RunningAgentChatLease[] viewers;
+        lock (this._entityInfoLock)
+            viewers = this.localViewers.TryGetValue(original, out var current) ? current.ToArray() : [];
+        foreach (var viewer in viewers)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (viewer.ReattachAsync is not { } reattach)
+                continue;
+            var replacement = await this.AcquireAsync(new AcquireAgentChatRequest
+            {
+                AgentSessionId = new AgentSessionId(replacementIdentity.AgentSessionId),
+                OwnerRuntimeAcquisition = true,
+                IsViewerReattachment = true,
+            }, cancellationToken).ConfigureAwait(false);
+            replacement.ReattachmentCancellation = cancellationToken;
+            replacement.RestartIdentity = replacementIdentity;
+            replacement.RestartRuntimeAsync = viewer.RestartRuntimeAsync;
+            replacement.RestartStatusAsync = viewer.RestartStatusAsync;
+            replacement.RestartCommandState = viewer.RestartCommandState;
+            try
+            {
+                await reattach(replacement).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            catch
+            {
+                await replacement.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+    }
+
     /// <inheritdoc/>
-    public async Task<RunningAgentChatLease> AcquireAsync(
+    public Task<RunningAgentChatLease> AcquireAsync(
         AcquireAgentChatRequest request,
         CancellationToken ct = default)
+        => this.AcquireCoreAsync(request, ct, false);
+
+    private async Task<RunningAgentChatLease> AcquireCoreAsync(
+        AcquireAgentChatRequest request,
+        CancellationToken ct,
+        bool ownerAuthorized)
     {
         ArgumentNullException.ThrowIfNull(request);
+        using var progress = request.ObserveInitializingChat is { } observe
+            ? new AgentChatAcquisitionProgress(request.AgentSessionId.Value!, observe, request.CancelStartup,
+                request.ProgressCancellation ?? ct)
+            : null;
         try
         {
             ValidateAcquisitionRequest(request);
@@ -90,6 +251,12 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         {
             return await this.AcquireRemoteAsync(request, ct).ConfigureAwait(false);
         }
+        if (!ownerAuthorized && !request.OwnerRuntimeAcquisition
+            && request.AgentSessionEntity is { } ownerEntity
+            && ownerEntity.TryGetProperty("ownership-generation", out _)
+            && this.ownerRuntimeHost is { } host)
+            return await host.EnsureLocalRuntimeAsync(
+                this.localPeer!, request, () => this.AcquireCoreAsync(request, ct, true), ct).ConfigureAwait(false);
         SemaphoreSlim localGate;
         lock (this._entityInfoLock)
         {
@@ -116,11 +283,22 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         CancellationToken ct)
     {
         var sessionId = request.AgentSessionId;
+        var isViewer = !request.OwnerRuntimeAcquisition || request.IsViewerReattachment;
         // Store entity info before calling the factory so the CollectionChanged handler can read it
         // when the factory posts the Add mutation on the foreground scheduler.
         lock (_entityInfoLock)
         {
-            _entityInfo.TryAdd(sessionId, (request.EntityName, request.EntityId, request.WorkspaceId));
+            var canonicalName = request.AgentSessionEntity is { } metadata
+                ? ReadCanonicalDisplayName(metadata)
+                : request.EntityDisplayName;
+            var name = !string.IsNullOrWhiteSpace(canonicalName) ? canonicalName
+                : request.EntityName == sessionId.Value ? "" : request.EntityName;
+            if (!_entityInfo.TryGetValue(sessionId, out var previous)
+                || !string.IsNullOrWhiteSpace(name))
+                _entityInfo[sessionId] = (
+                    name ?? "",
+                    request.EntityId ?? previous.EntityId,
+                    request.WorkspaceId ?? previous.WorkspaceId);
         }
 
         var isRunning = IsRunning(sessionId);
@@ -160,15 +338,28 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                 CurrentSessionContext = CreateCurrentSessionContext(
                     services?.CurrentSessionContext as CurrentSessionContext,
                     sessionId,
-                    runtimeContext.Intent),
+                    runtimeContext.Intent) with
+                {
+                    ApprovalSession = Llm.Interfaces.Access.SafeWorkspaceEntityReference.FromEntity(
+                        Llm.Interfaces.Access.SafeWorkspaceEntityKind.Session,
+                        entity.TryGetProperty("entity-id", out var persistedEntityId)
+                            ? persistedEntityId.ValueKind == JsonValueKind.String ? persistedEntityId.GetString() : null
+                            : request.EntityId,
+                        ReadCanonicalDisplayName(entity) ?? request.EntityDisplayName ?? request.EntityName),
+                },
             };
             lock (this._entityInfoLock)
                 this.localRuntimeEntities[sessionId] = entity.Clone();
         }
 
-        var definition = await ResolveDefinitionIfNeededAsync(request, isRunning, ct).ConfigureAwait(false);
+        var definition = request.RuntimeQueueCheckpoint is null
+            ? await ResolveDefinitionIfNeededAsync(request, isRunning, ct).ConfigureAwait(false)
+            : null;
 
-        var lease = await _factory.GetOrCreateAsync(
+        var lease = request.RuntimeQueueCheckpoint is { } checkpoint && this._factory is AgentChatFactory checkpointFactory
+            ? await checkpointFactory.GetOrCreateAsync(
+                sessionId, null, services, request.EntityDisplayName, request.EntityDescription, true, ct, checkpoint)
+            : await _factory.GetOrCreateAsync(
             sessionId,
             definition,
             services,
@@ -179,7 +370,15 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         var entry = this.FindEntry(sessionId);
         if (entry is not null)
         {
-            entry.IncrementViewerCount();
+            var canonicalName = request.AgentSessionEntity is { } metadata
+                ? ReadCanonicalDisplayName(metadata)
+                : request.EntityDisplayName;
+            if (!string.IsNullOrWhiteSpace(canonicalName))
+                entry.ApplyAuthoritativeDisplayName(canonicalName);
+            else
+                entry.ApplyLaunchName(GetEntityInfo(sessionId).EntityName);
+            if (isViewer)
+                entry.IncrementViewerCount();
             if (!isRunning && continueInBackground)
             {
                 var retainedLease = await _factory.GetAsync(
@@ -192,11 +391,19 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
             }
         }
 
-        return new RunningAgentChatLease(
+        RunningAgentChatLease? viewer = null;
+        viewer = new RunningAgentChatLease(
             lease.SessionId,
             lease.AgentChat,
             onDispose: async () =>
             {
+                if (!isViewer)
+                {
+                    // The factory fences this exact owner lease. Its pending cleanup
+                    // must not reacquire the gate after an outer cleanup deadline.
+                    await lease.DisposeAsync().ConfigureAwait(false);
+                    return;
+                }
                 await localGate.WaitAsync().ConfigureAwait(false);
                 try
                 {
@@ -207,15 +414,58 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                     localGate.Release();
                 }
             },
-            afterDispose: () =>
+            afterDispose: async () =>
             {
-                var disposedEntry = this.FindEntry(sessionId);
-                if (disposedEntry is not null)
+                lock (this._entityInfoLock)
                 {
-                    disposedEntry.DecrementViewerCount();
+                    if (this.localViewers.TryGetValue(lease.AgentChat, out var viewers))
+                    {
+                        viewers.Remove(viewer!);
+                        if (viewers.Count == 0)
+                            this.localViewers.Remove(lease.AgentChat);
+                    }
                 }
-                return ValueTask.CompletedTask;
+                if (isViewer && ReferenceEquals(entry, this.FindEntry(sessionId)))
+                    entry?.DecrementViewerCount();
+                if (isViewer && this.ownerRuntimeHost is { } lifecycle)
+                    await lifecycle.ReleaseLocalViewerAsync(lease.AgentChat).ConfigureAwait(false);
+            },
+            prepareIdleClose: async token =>
+            {
+                await localGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    return await lease.TryPrepareIdleCloseAsync(token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    localGate.Release();
+                }
             });
+        if (isViewer)
+        {
+            viewer.RestartIdentity = this.ownerRuntimeHost?.GetIdentity(lease.AgentChat);
+            viewer.RestartIdentityProvider = () => this.ownerRuntimeHost?.GetIdentity(lease.AgentChat);
+            if (this.ownerRuntimeHost is { } runtimeHost)
+            {
+                viewer.RestartRuntimeAsync = (restart, token) =>
+                    runtimeHost.RestartAsync(this.localPeer!, restart, token);
+                viewer.RestartStatusAsync = (restart, token) =>
+                    runtimeHost.GetRestartStatusAsync(this.localPeer!, restart, token);
+            }
+            this.ownerRuntimeHost?.AddLocalViewer(lease.AgentChat);
+        }
+        lock (this._entityInfoLock)
+        {
+            if (!this.localViewers.TryGetValue(lease.AgentChat, out var viewers))
+            {
+                viewers = [];
+                this.localViewers.Add(lease.AgentChat, viewers);
+            }
+            if (isViewer)
+                viewers.Add(viewer);
+        }
+        return viewer;
     }
 
     private static AgentExecutionTrustContext? CreateExecutionTrustContext(
@@ -245,6 +495,13 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         AcquireAgentChatRequest request,
         CancellationToken ct)
     {
+        var observationDelivered = 0;
+        Action<IAgentChat>? observe = request.UseBoundedDisplayHistory && request.ObserveInitializingChat is { } observer
+            ? chat =>
+            {
+                if (Interlocked.Exchange(ref observationDelivered, 1) == 0) observer(chat);
+            }
+            : null;
         var entity = request.AgentSessionEntity!.Value;
         AgentSessionRuntimeContext context;
         try
@@ -279,6 +536,7 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                         key,
                         request,
                         context,
+                        observe,
                         cancellationToken));
                 this.remoteSessions.Add(key, flight);
             }
@@ -289,6 +547,8 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
             flight.AddWaiter();
         }
 
+        // Each waiter keeps its own attempt correlation; the flight id joins them to one host operation.
+        var waiterAttempt = SessionAttachDiagnosticScope.CurrentAttempt;
         var cancelledWaiter = false;
         RemoteRunningSession? abandonedSession = null;
         try
@@ -297,6 +557,8 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                 await redundantTransport.DisposeAsync().ConfigureAwait(false);
 
             var session = await flight.Creation.WaitAsync(ct).ConfigureAwait(false);
+            await session.Chat.EnsureHistoryProjectionAsync(
+                request.UseBoundedDisplayHistory, ct, observe).ConfigureAwait(false);
             return await session.AcquireAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -304,9 +566,28 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
             cancelledWaiter = true;
             throw;
         }
-        catch
+        catch (Exception error)
         {
             this.RemoveFailedRemoteFlight(key, flight);
+            try
+            {
+                this.logger.LogWarning(
+                    error,
+                    "Remote session acquisition failed; shared-flight {FlightDiagnosticId}; waiter-attempt {WaiterAttempt}; "
+                    + "agent-session-id {AgentSessionId}; owner-profile-entity-id {OwnerProfileEntityId}; "
+                    + "ownership-generation {OwnershipGeneration}; reason remote-flight-failure.",
+                    flight.DiagnosticId,
+                    waiterAttempt ?? "none",
+                    key.SessionId.Value,
+                    key.Owner,
+                    key.Generation);
+            }
+            catch
+            {
+                // A diagnostics/redaction failure must never replace the original acquisition
+                // failure, block this flight's cleanup, or disturb other sessions' leases.
+            }
+
             throw;
         }
         finally
@@ -391,6 +672,7 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         RemoteRuntimeKey key,
         AcquireAgentChatRequest request,
         AgentSessionRuntimeContext context,
+        Action<IAgentChat>? observeInitializingChat,
         CancellationToken ct)
     {
         var client = new RemoteAgentSessionClient(request.OwningProfileTransport!);
@@ -401,9 +683,10 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                 new RemoteAgentChatAttachOptions
                 {
                     Client = client,
+                    ObserveInitializingChat = observeInitializingChat,
                     OpenRequest = new AgentSessionOpenRequest
                     {
-                        ProtocolVersion = 1,
+                        ProtocolVersion = Phantom.Workspaces.Llm.Remote.AgentSessionProtocol.Version,
                         AgentSessionId = key.SessionId.Value,
                         ExpectedOwningProfileEntityId = key.Owner,
                         ExpectedOwnershipGeneration = key.Generation,
@@ -411,8 +694,11 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                             ? AgentSessionOpenIntent.Attach
                             : AgentSessionOpenIntent.StartOrAttach,
                         AttachmentToken = Guid.NewGuid().ToString("N"),
+                        DiagnosticAttempt = SessionAttachDiagnosticScope.CurrentAttempt,
                         ReplayCursor = request.ReplayCursor,
-                        Capabilities = [],
+                        Capabilities = request.UseBoundedDisplayHistory
+                            ? ["bounded-history", "main-admission-credit", AgentSessionInteractionControl.Capability]
+                            : ["main-admission-credit", AgentSessionInteractionControl.Capability],
                     },
                     ForegroundScheduler = request.ForegroundScheduler ?? TaskScheduler.Current,
                 },
@@ -438,6 +724,9 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                         request.EntityId,
                         request.WorkspaceId,
                         AgentChatInterruptState.For(chat));
+                    row.ApplyAuthoritativeDisplayName(request.AgentSessionEntity is { } metadata
+                        ? ReadCanonicalDisplayName(metadata)
+                        : request.EntityDisplayName);
                     row.SetIsRemote(true);
                     row.SetCanSetContinueInBackground(true);
                     row.SetContinueInBackground(chat.ContinueInBackground);
@@ -626,9 +915,13 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                         _runningSessions.RemoveAt(i);
                         lock (_entityInfoLock)
                         {
-                            _entityInfo.Remove(removed.SessionId);
-                            localAcquisitionGates.Remove(removed.SessionId);
-                            localRuntimeEntities.Remove(removed.SessionId);
+                            if (!this.restartingSessions.Contains(removed.SessionId))
+                            {
+                                _entityInfo.Remove(removed.SessionId);
+                                localRuntimeEntities.Remove(removed.SessionId);
+                            }
+                            // Keep the session gate across epochs: old waiters and replacement
+                            // acquisition must serialize on the same owner.
                         }
                         break;
                     }
@@ -643,7 +936,16 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         {
             return _entityInfo.TryGetValue(sessionId, out var info) ? info : ("", null, null);
         }
+
     }
+
+    internal static string? ReadCanonicalDisplayName(JsonElement data)
+        => data.TryGetProperty("display-name", out var names)
+            && names.ValueKind == JsonValueKind.Object
+            && names.TryGetProperty("default", out var name)
+            && name.ValueKind == JsonValueKind.String
+                ? name.GetString()
+                : null;
 
     /// <inheritdoc/>
     public async Task<bool> TerminateAsync(
@@ -655,7 +957,88 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
             await remote.TerminateAsync(ct).ConfigureAwait(false);
             return true;
         }
-        return await _factory.TerminateAsync(sessionId, ct).ConfigureAwait(false);
+        var local = this._factory.RunningSessions.FirstOrDefault(item => item.SessionId == sessionId)?.AgentChat;
+        if (local is not null && this.ownerRuntimeHost?.GetIdentity(local) is { } identity)
+            return await this.ownerRuntimeHost.TerminateLocalRuntimeAsync(
+                this.localPeer!, identity, ct).ConfigureAwait(false);
+        return await this.TerminateLocalAsync(sessionId, null, ct).ConfigureAwait(false);
+    }
+
+    internal async Task<bool> TerminateOwnerRuntimeExactAsync(
+        AgentSessionId sessionId,
+        IAgentChat expected,
+        CancellationToken cancellationToken,
+        TimeProvider? timeProvider = null)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15), timeProvider ?? TimeProvider.System);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancellationToken);
+        return await this.TerminateLocalAsync(sessionId, expected, lifetime.Token, boundCleanup: true).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TerminateLocalAsync(
+        AgentSessionId sessionId, IAgentChat? expected, CancellationToken ct, bool boundCleanup = false)
+    {
+        SemaphoreSlim gate;
+        lock (this._entityInfoLock)
+        {
+            if (!this.localAcquisitionGates.TryGetValue(sessionId, out gate!))
+                return false;
+        }
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var terminating = expected is null
+                ? this._factory.TerminateAsync(sessionId, boundCleanup ? ct : CancellationToken.None)
+                : this._factory.TerminateExactAsync(sessionId, expected, boundCleanup ? ct : CancellationToken.None);
+            if (boundCleanup)
+                ObserveOwnerCleanup(terminating);
+            var terminated = boundCleanup
+                ? await terminating.WaitAsync(ct).ConfigureAwait(false)
+                : await terminating.ConfigureAwait(false);
+            if (!terminated)
+                return false;
+
+            // Legacy self-closing tools must return before their own provider unwinds.
+            // Durable owner handoff instead holds acquisition until that cleanup settles.
+            if (boundCleanup && expected is AgentChat local)
+                await local.WaitForProviderCleanupAsync(ct).ConfigureAwait(false);
+
+            RunningAgentChatLease? retained = null;
+            lock (this._entityInfoLock)
+            {
+                if (this._continueInBackgroundLeases.TryGetValue(sessionId, out var pin)
+                    && (expected is null || ReferenceEquals(pin.AgentChat, expected)))
+                {
+                    this._continueInBackgroundLeases.Remove(sessionId);
+                    retained = pin;
+                }
+            }
+            if (retained is not null)
+            {
+                var disposing = retained.DisposeAsync().AsTask();
+                if (boundCleanup)
+                {
+                    ObserveOwnerCleanup(disposing);
+                    await disposing.WaitAsync(ct).ConfigureAwait(false);
+                }
+                else
+                    await disposing.ConfigureAwait(false);
+            }
+            return true;
+        }
+        finally { gate.Release(); }
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte> pendingOwnerCleanup = new();
+
+    private static void ObserveOwnerCleanup(Task task)
+    {
+        pendingOwnerCleanup.TryAdd(task, 0);
+        _ = task.ContinueWith(completed =>
+        {
+            _ = completed.Exception;
+            pendingOwnerCleanup.TryRemove(completed, out _);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <inheritdoc/>
@@ -666,10 +1049,36 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         return this.SetContinueInBackgroundCoreAsync(sessionId, continueInBackground, ct);
     }
 
+    public Task RetainForViewerCloseAsync(
+        AgentSessionId sessionId,
+        CancellationToken ct = default)
+        => this.SetContinueInBackgroundCoreAsync(sessionId, true, ct, requirePersistedEntity: true);
+
+    public Task<bool> TerminateExactAsync(AgentSessionId sessionId, IAgentChat expected, CancellationToken ct = default)
+    {
+        var remote = this.FindRemoteSession(sessionId);
+        if (remote is not null)
+            return ReferenceEquals(remote.Chat, expected) ? TerminateRemoteAsync() : Task.FromResult(false);
+        if (this.ownerRuntimeHost?.GetIdentity(expected) is { } identity)
+            return this.ownerRuntimeHost.TerminateLocalRuntimeAsync(this.localPeer!, identity, ct);
+        return this.TerminateLocalAsync(sessionId, expected, ct);
+
+        async Task<bool> TerminateRemoteAsync()
+        {
+            await remote!.TerminateAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+    }
+
+    public Task RetainExactForViewerCloseAsync(AgentSessionId sessionId, IAgentChat expected, CancellationToken ct = default)
+        => this.SetContinueInBackgroundCoreAsync(sessionId, true, ct, requirePersistedEntity: true, expected: expected);
+
     private async Task SetContinueInBackgroundCoreAsync(
         AgentSessionId sessionId,
         bool continueInBackground,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool requirePersistedEntity = false,
+        IAgentChat? expected = null)
     {
         var entry = this.FindEntry(sessionId)
             ?? throw new ArgumentException("The agent session is not running.", nameof(sessionId));
@@ -679,7 +1088,17 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         var remote = this.FindRemoteSession(sessionId);
         if (remote is not null)
         {
+            if (expected is not null && !ReferenceEquals(remote.Chat, expected))
+                throw new InvalidOperationException("The owning runtime changed.");
             await remote.SetContinueInBackgroundAsync(continueInBackground, ct).ConfigureAwait(false);
+            return;
+        }
+        var localChat = expected ?? this._factory.RunningSessions.FirstOrDefault(item => item.SessionId == sessionId)?.AgentChat;
+        if (localChat is not null && this.ownerRuntimeHost?.GetIdentity(localChat) is { } identity)
+        {
+            await this.ownerRuntimeHost.SetLocalRetentionAsync(
+                this.localPeer!, identity, continueInBackground, ct).ConfigureAwait(false);
+            entry.SetContinueInBackground(continueInBackground);
             return;
         }
 
@@ -695,8 +1114,19 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         await localGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (expected is not null && !this._factory.RunningSessions.Any(
+                item => item.SessionId == sessionId && ReferenceEquals(item.AgentChat, expected)))
+                throw new InvalidOperationException("The owning runtime changed.");
             entry = this.FindEntry(sessionId)
                 ?? throw new ArgumentException("The agent session is not running.", nameof(sessionId));
+            if (requirePersistedEntity)
+            {
+                lock (this._entityInfoLock)
+                {
+                    if (!this.localRuntimeEntities.ContainsKey(sessionId))
+                        throw new InvalidOperationException("Background retention requires a persisted session.");
+                }
+            }
             RunningAgentChatLease? newlyPinnedLease = null;
             if (continueInBackground)
             {
@@ -773,6 +1203,12 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         {
             localGate.Release();
         }
+    }
+
+    /// <inheritdoc/>
+    public void ApplyAuthoritativeDisplayName(AgentSessionId sessionId, string? displayName)
+    {
+        this.FindEntry(sessionId)?.ApplyAuthoritativeDisplayName(displayName);
     }
 
     private RunningAgentChatWithEntityInfo? FindEntry(AgentSessionId sessionId)
@@ -864,6 +1300,10 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
         internal ITransport Transport { get; }
         internal Task<RemoteRunningSession> Creation { get; }
 
+        // One stable id for the whole shared acquisition so every joined waiter's failure record can
+        // be correlated back to the single host operation without confusing their distinct attempts.
+        internal string DiagnosticId { get; } = Guid.NewGuid().ToString("D");
+
         internal bool WasCreatedFor(RemoteRunningSession session) =>
             ReferenceEquals(Volatile.Read(ref this.createdSession), session);
 
@@ -934,10 +1374,61 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
                     throw new ObjectDisposedException(nameof(RemoteRunningSession));
                 }
                 Interlocked.Increment(ref this.viewerCount);
+                var released = false;
+                var leaseGate = new SemaphoreSlim(1, 1);
                 return new RunningAgentChatLease(
                     this.Key.SessionId,
                     this.Chat,
-                    this.ReleaseAsync);
+                    async () =>
+                    {
+                        await leaseGate.WaitAsync().ConfigureAwait(false);
+                        try
+                        {
+                            if (!released)
+                            {
+                                released = true;
+                                await this.ReleaseAsync().ConfigureAwait(false);
+                            }
+                        }
+                        finally { leaseGate.Release(); }
+                    },
+                    prepareIdleClose: async token =>
+                    {
+                        await leaseGate.WaitAsync(token).ConfigureAwait(false);
+                        try
+                        {
+                            if (released) return true;
+                            var remove = false;
+                            await this.lifecycleGate.WaitAsync(token).ConfigureAwait(false);
+                            try
+                            {
+                                if (this.closing != 0 || this.closed != 0 || this.Chat.IsTerminal
+                                    || AgentChatActivity.HasPendingWork(this.Chat))
+                                    return false;
+                                remove = this.viewerCount == 1 && !this.continueInBackground;
+                                if (!await this.Chat.TryDetachIdleAsync(token, keepAttached: !remove).ConfigureAwait(false))
+                                    return false;
+                                Interlocked.Decrement(ref this.viewerCount);
+                                released = true;
+                                if (remove)
+                                {
+                                    Volatile.Write(ref this.closing, 1);
+                                    this.table.UnregisterRemoteFlight(this);
+                                }
+                            }
+                            finally { this.lifecycleGate.Release(); }
+                            if (remove)
+                                await this.table.RemoveRemoteAsync(this).ConfigureAwait(false);
+                            return true;
+                        }
+                        finally { leaseGate.Release(); }
+                    })
+                {
+                    RestartIdentity = this.Chat.RestartClient.RestartIdentity,
+                    RestartRuntimeAsync = this.Chat.RestartClient.RestartAsync,
+                    RestartStatusAsync = this.Chat.RestartClient.GetRestartStatusAsync,
+                    RestartCommandState = this.Chat.RestartClient.RestartCommandState,
+                };
             }
             finally
             {
@@ -1066,6 +1557,7 @@ public sealed class RunningAgentChatTable : IRunningAgentChatTable
 
         private void OnRuntimeStateChanged(object? sender, EventArgs args)
         {
+            TabCommands.AgentSessionTabCommandProvider.Instance.NotifyCommandsChanged();
             void Publish()
             {
                 this.Row?.SetIsConnected(this.Chat.IsConnected);

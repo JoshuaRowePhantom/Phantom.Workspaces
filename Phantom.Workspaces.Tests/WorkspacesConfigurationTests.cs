@@ -125,7 +125,7 @@ public sealed class WorkspacesConfigurationTests
 
     private static string CreateTempConfigPath()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"phantom-config-{Guid.NewGuid():N}");
+        var directory = MainTestStorage.Path("phantom-config");
         return Path.Combine(directory, "config.json");
     }
 
@@ -134,7 +134,7 @@ public sealed class WorkspacesConfigurationTests
         var directory = Path.GetDirectoryName(path);
         if (directory is not null && Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 }

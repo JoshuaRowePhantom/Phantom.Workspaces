@@ -35,6 +35,7 @@ public sealed class AgentInputQueue
 
     private ImmutableList<AgentInputItem> items;
     private long revision;
+    internal Action<Action>? ConfigureMutation { get; set; }
 
     public AgentInputQueue(
         Parameters? parameters = null)
@@ -62,6 +63,19 @@ public sealed class AgentInputQueue
     /// </summary>
     public long Revision => Volatile.Read(ref this.revision);
 
+    internal void Restore(AgentInputQueueSnapshot snapshot)
+    {
+        this.items = snapshot.Items.Select(item => new AgentInputItem
+        {
+            ItemId = item.ItemId,
+            Messages = item.Messages.ToArray(),
+            DeliveryState = item.DeliveryState is AgentInputDeliveryState.Sending
+                or AgentInputDeliveryState.AwaitingOrderedReceipt
+                ? AgentInputDeliveryState.DeliveryUncertain : item.DeliveryState,
+        }).ToImmutableList();
+        this.revision = snapshot.Revision;
+    }
+
     public int Priority { get; private set; }
 
     public AgentInputQueueImmediacy Immediacy { get; private set; }
@@ -74,6 +88,18 @@ public sealed class AgentInputQueue
         Parameters parameters)
     {
         ArgumentNullException.ThrowIfNull(parameters);
+        if (this.ConfigureMutation is { } mutate)
+        {
+            mutate(() => this.ConfigureCore(parameters));
+        }
+        else
+        {
+            this.ConfigureCore(parameters);
+        }
+    }
+
+    private void ConfigureCore(Parameters parameters)
+    {
         this.Priority = parameters.Priority;
         this.Immediacy = parameters.Immediacy;
         this.CoalescingKey = parameters.CoalescingKey;
@@ -106,6 +132,19 @@ public sealed class AgentInputQueue
     }
 
     public bool Update(
+        ref ImmutableList<AgentInputItem> existingItems,
+        ImmutableList<AgentInputItem> newItems)
+    {
+        if (this.ConfigureMutation is not { } mutate)
+            return this.UpdateCore(ref existingItems, newItems);
+        var expected = existingItems;
+        var succeeded = false;
+        mutate(() => succeeded = this.UpdateCore(ref expected, newItems));
+        existingItems = expected;
+        return succeeded;
+    }
+
+    private bool UpdateCore(
         ref ImmutableList<AgentInputItem> existingItems,
         ImmutableList<AgentInputItem> newItems)
     {

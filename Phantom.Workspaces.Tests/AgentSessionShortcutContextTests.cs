@@ -8,11 +8,11 @@ using System.Threading.Tasks;
 using AgentSchema;
 using Avalonia.Headless.XUnit;
 using Microsoft.Extensions.Time.Testing;
+using Moq;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.Llm;
-using Phantom.Workspaces.Llm.Secrets;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Services;
-using Phantom.Workspaces.Services.Secrets;
 using Phantom.Workspaces.ViewModels;
 
 namespace Phantom.Workspaces.Tests;
@@ -22,8 +22,63 @@ namespace Phantom.Workspaces.Tests;
 // the shared CurrentSessionContextFactory. This test asserts the GUI shortcut-context path delegates
 // to that shared factory so the resolved user / computer / profile identity matches exactly, rather
 // than resolving identity via a separate code path.
-public sealed class AgentSessionShortcutContextTests
+public sealed class AgentSessionShortcutContextTests : MainGuiTest
 {
+    [AvaloniaTheory(Timeout = 15_000)]
+    [InlineData("cancel")]
+    [InlineData("complete")]
+    [InlineData("fail")]
+    public async Task CreateAgentServices_SharedPersistenceCreation_PreservesCacheOwnershipAndObservesOutcome(
+        string outcome)
+    {
+        await using var viewModel = MainWindowIntegrationTests.CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var creation = new TaskCompletionSource<Phantom.Workspaces.Llm.Interfaces.IAgentPersistenceStore>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var cache = new Mock<IAgentPersistenceStoreCache>();
+        cache.Setup(value => value.GetOrCreateAsync(viewModel.RepositorySource)).Returns(creation.Task);
+        var context = new AgentSessionShortcutContext(persistenceStoreCache: cache.Object);
+        using var cancellation = new CancellationTokenSource();
+        var services = context.CreateAgentServicesAsync(
+            viewModel,
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            cancellation.Token);
+        Assert.False(services.IsCompleted);
+        var store = AgentPersistenceStoreFactory.CreateInMemory();
+        try
+        {
+            if (outcome == "cancel")
+            {
+                await cancellation.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => services);
+                Assert.False(creation.Task.IsCompleted);
+                creation.SetResult(store);
+                var next = await context.CreateAgentServicesAsync(
+                    viewModel,
+                    Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                    TestContext.Current.CancellationToken);
+                Assert.Same(store, next.AgentPersistenceStoreOverride);
+            }
+            else if (outcome == "fail")
+            {
+                var failure = new InvalidOperationException("Shared persistence creation failed");
+                creation.SetException(failure);
+                Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => services));
+            }
+            else
+            {
+                creation.SetResult(store);
+                Assert.Same(store, (await services).AgentPersistenceStoreOverride);
+            }
+            cache.Verify(value => value.GetOrCreateAsync(viewModel.RepositorySource),
+                outcome == "cancel" ? Times.Exactly(2) : Times.Once());
+        }
+        finally
+        {
+            creation.TrySetResult(store);
+        }
+    }
+
     [AvaloniaFact(Timeout = 15_000)]
     public async Task AgentSessionShortcutContext_BuildCurrentSessionContext_DelegatesToSharedFactory()
     {
@@ -41,7 +96,7 @@ public sealed class AgentSessionShortcutContextTests
 
         var shortcutContext = new AgentSessionShortcutContext();
 
-        var services = await shortcutContext.CreateAgentServicesAsync(viewModel);
+        var services = await shortcutContext.CreateAgentServicesAsync(viewModel, Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
 
         // The GUI path stashes the resolved host context on the returned AgentServices (issue #1236).
         var actual = Assert.IsType<CurrentSessionContext>(services.CurrentSessionContext);
@@ -144,7 +199,7 @@ public sealed class AgentSessionShortcutContextTests
         Assert.DoesNotContain(updateResult.EntityResults, static result => result.UpdateState == UpdateState.Failed);
 
         var shortcutContext = new AgentSessionShortcutContext();
-        var services = await shortcutContext.CreateAgentServicesAsync(viewModel);
+        var services = await shortcutContext.CreateAgentServicesAsync(viewModel, Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
         Assert.NotNull(services.ToolResourceFactory);
 
         var tool = await services.ToolResourceFactory!.ResolveToolResourceAsync(
@@ -301,61 +356,57 @@ public sealed class AgentSessionShortcutContextTests
         Assert.Contains("PC\"WITH\"QUOTES", displayName!);
     }
 
-    // Issue #1402 / #1403: the session-launch AgentServices is now produced by the single
-    // AgentServicesComposition root, which threads the process-wide McpOAuthOptions (and
-    // SecretProvider) from ApplicationServices. These helpers/tests prove the session path carries
-    // the same instances the app-level path does, so interactive MCP OAuth is wired on launch.
-    private static ApplicationServices CreateApplicationServicesWithMcpOAuthOptions(object mcpOAuthOptions)
+    private static ApplicationServices CreateApplicationServicesWithMcpCatalog(
+        IMcpOAuthCredentialRequestCatalog mcpOAuthCredentials)
         => new(
             MainWindowIntegrationTests.CreateTestRunningAgentChatTable(),
             new AgentPersistenceStoreCache(),
-            credentialPicker: new NullCredentialPicker(),
-            allowedSecretsStore: new AllowedSecretsStore(new AllowedSecretsStoreConfiguration()),
-            platformSecretStore: new NullPlatformSecretStore(),
-            mcpOAuthOptions: mcpOAuthOptions);
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>(),
+            mcpOAuthCredentials: mcpOAuthCredentials);
 
     [AvaloniaFact(Timeout = 15_000)]
-    public async Task ApplicationServices_McpOAuthOptions_ExposesInjectedInstance()
+    public async Task ApplicationServices_McpCatalog_ExposesExactTypedInstanceWithoutLegacySlot()
     {
-        var sentinel = new object();
-        var applicationServices = CreateApplicationServicesWithMcpOAuthOptions(sentinel);
+        var sentinel = Mock.Of<IMcpOAuthCredentialRequestCatalog>();
+        var applicationServices = CreateApplicationServicesWithMcpCatalog(sentinel);
 
-        Assert.Same(sentinel, applicationServices.McpOAuthOptions);
+        Assert.Same(sentinel, applicationServices.McpOAuthCredentials);
+        Assert.Null(typeof(ApplicationServices).GetProperty("McpOAuthOptions"));
         await Task.CompletedTask;
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public async Task AgentSessionShortcutContext_CreateAgentServices_ThreadsMcpOAuthOptions()
+    public async Task AgentSessionShortcutContext_CreateAgentServices_ThreadsTypedMcpCatalog()
     {
-        var sentinel = new object();
-        var applicationServices = CreateApplicationServicesWithMcpOAuthOptions(sentinel);
+        var sentinel = Mock.Of<IMcpOAuthCredentialRequestCatalog>();
+        var applicationServices = CreateApplicationServicesWithMcpCatalog(sentinel);
         await using var viewModel = MainWindowIntegrationTests.CreateTestMainWindowViewModel(
             applicationServices: applicationServices);
         await viewModel.InitializeAsync();
 
         var shortcutContext = new AgentSessionShortcutContext();
-        var services = await shortcutContext.CreateAgentServicesAsync(viewModel);
+        var services = await shortcutContext.CreateAgentServicesAsync(viewModel, Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
 
-        Assert.NotNull(services.McpOAuthOptions);
-        Assert.Same(sentinel, services.McpOAuthOptions);
+        Assert.Same(sentinel, services.McpOAuthCredentials);
     }
 
     [AvaloniaFact(Timeout = 15_000)]
     public async Task AgentSessionShortcutContext_CreateAgentServices_DelegatesToCompositionRoot()
     {
-        var sentinel = new object();
-        var applicationServices = CreateApplicationServicesWithMcpOAuthOptions(sentinel);
+        var sentinel = Mock.Of<IMcpOAuthCredentialRequestCatalog>();
+        var applicationServices = CreateApplicationServicesWithMcpCatalog(sentinel);
         await using var viewModel = MainWindowIntegrationTests.CreateTestMainWindowViewModel(
             applicationServices: applicationServices);
         await viewModel.InitializeAsync();
 
         var shortcutContext = new AgentSessionShortcutContext();
-        var services = await shortcutContext.CreateAgentServicesAsync(viewModel);
+        var services = await shortcutContext.CreateAgentServicesAsync(viewModel, Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
 
         // Same process-wide instances as the app-level path (both flow through
         // AgentServicesComposition.ComposeHostServices), not a hand-assembled bundle.
-        Assert.Same(applicationServices.McpOAuthOptions, services.McpOAuthOptions);
-        Assert.Same(applicationServices.SecretProvider, services.SecretProvider);
+        Assert.Same(applicationServices.McpOAuthCredentials, services.McpOAuthCredentials);
+        Assert.Same(applicationServices.AccessBroker, services.AccessBroker);
 
         // The full composition-root bundle is present (toolset factory, MCP tool-resource factory,
         // account-upsert service, current-session context all set).

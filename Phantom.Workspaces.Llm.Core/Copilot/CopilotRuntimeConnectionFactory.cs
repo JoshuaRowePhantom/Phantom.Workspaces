@@ -102,7 +102,9 @@ public sealed class CopilotRuntimeConnectionFactory : ICopilotRuntimeConnectionF
         ValidateNormalExecutable(realCliPath, "Copilot CLI");
         var runtimeDirectory = Path.GetDirectoryName(realCliPath)!;
         var wrapperPath = Path.GetFullPath(Path.Combine(runtimeDirectory, WrapperFileName));
-        ValidateNormalExecutable(wrapperPath, "Copilot wrapper");
+        ValidateNormalExecutable(wrapperPath, "Copilot wrapper",
+            " Run scripts\\run-desktop.ps1 from source or reinstall the complete Windows x64 release."
+            + " If using a CLI override, select a runtime directory with a matching containment wrapper.");
         if (string.Equals(wrapperPath, realCliPath, PathComparison))
             throw new InvalidOperationException("The Copilot wrapper and CLI paths must be different.");
 
@@ -128,25 +130,24 @@ public sealed class CopilotRuntimeConnectionFactory : ICopilotRuntimeConnectionF
     private string ResolveRealCliPath(string? cliPath)
     {
         var path = string.IsNullOrWhiteSpace(cliPath)
-            ? Path.Combine(
-                this.baseDirectory,
-                "runtimes",
-                this.runtimeIdentifier,
-                "native",
-                "copilot.exe")
+            ? GetBundledCliPath(this.baseDirectory, this.runtimeIdentifier)
             : cliPath;
         return Path.GetFullPath(path);
     }
 
-    private static void ValidateNormalExecutable(string path, string description)
+    internal static string GetBundledCliPath(string baseDirectory, string runtimeIdentifier) =>
+        Path.Combine(baseDirectory, "runtimes", runtimeIdentifier, "native", "copilot.exe");
+
+    private static void ValidateNormalExecutable(string path, string description, string remediation = "")
     {
+        var message = $"{description} path is missing or unsafe: '{path}'.{remediation}";
         try
         {
             if (!Path.IsPathFullyQualified(path)
                 || !File.Exists(path)
                 || Directory.Exists(path))
             {
-                throw new InvalidOperationException($"{description} path is missing or unsafe.");
+                throw new InvalidOperationException(message);
             }
             CopilotPathSecurity.EnsureNoReparsePoints(path);
         }
@@ -156,9 +157,7 @@ public sealed class CopilotRuntimeConnectionFactory : ICopilotRuntimeConnectionF
                 or ArgumentException
                 or NotSupportedException)
         {
-            throw new InvalidOperationException(
-                $"{description} path is missing or unsafe.",
-                exception);
+            throw new InvalidOperationException(message, exception);
         }
     }
 

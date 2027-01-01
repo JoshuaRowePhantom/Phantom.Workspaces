@@ -12,6 +12,7 @@ using Phantom.Workspaces.Data;
 using Phantom.Workspaces.Data.Offline;
 using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Llm.Remote;
 using Phantom.Workspaces.Llm.Core.Manifest;
 using Phantom.Workspaces.Llm.Secrets;
@@ -19,6 +20,7 @@ using Phantom.Workspaces.Llm.Trust;
 using Phantom.Workspaces.Services;
 using Phantom.Workspaces.Services.AgentSessions;
 using Phantom.Workspaces.Transport;
+using Phantom.Workspaces.Agent.Gui;
 using Moq;
 using IRunningAgentChatFactory = Phantom.Workspaces.Llm.IRunningAgentChatFactory;
 
@@ -26,6 +28,78 @@ namespace Phantom.Workspaces.Tests;
 
 public sealed class RunningAgentChatTableTests
 {
+    [Theory(Timeout = 30000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AcquireAsync_RecoveredOwner_UsesPersistedSessionOriginThroughBrokerAndDurableReload(bool misleadingLaunchFields)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var directory = MainTestStorage.Path("access-origin-tests");
+        var path = System.IO.Path.Combine(directory, "memory.json");
+        var entityId = Guid.NewGuid();
+        var manifestId = Guid.NewGuid();
+        var store = new Access.SavedCredentialAdministrationTests.Store();
+        store.Values["BuildApiKey"] = "synthetic-private-marker";
+        try
+        {
+            await using var host = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+            { PlatformSecretStore = store, Dispatch = action => action(), ReleaseMemoryFilePath = path });
+            host.EnterRuntime();
+            var authorization = new TaskCompletionSource<ViewModels.AuthorizationRequestRowViewModel>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ((INotifyCollectionChanged)host.AuthorizationRows.Rows).CollectionChanged += (_, e) =>
+            {
+                if (e.NewItems is not null)
+                    foreach (ViewModels.AuthorizationRequestRowViewModel row in e.NewItems)
+                        authorization.TrySetResult(row);
+            };
+            var manifest = AgentManifestLoader.LoadManifestFromJson($$$"""
+                {"name":"build","displayName":"Build manifest","metadata":{"entity-id":"{{{manifestId}}}"},
+                 "template":{"kind":"prompt","name":"build","instructions":"${SECRET:BuildApiKey}",
+                  "model":{"id":"echo","provider":"echo","apiType":"Echo"} } }
+                """);
+            var definition = await AgentFactory.CreateAgentDefinitionAsync(new CreateAgentDefinitionRequest { AgentManifest = manifest }, ct);
+            var services = new AgentServices { AccessBroker = host.Broker, ChatClientOverride = new DeterministicTestChatClient() };
+            await using var factory = new AgentChatFactory(new InMemoryAgentPersistenceStore(), services, TaskScheduler.Default);
+            var table = new RunningAgentChatTable(factory, new AgentSessionRuntimeContextFactory(null));
+            using var persisted = JsonDocument.Parse($$"""
+                {"entity-id":"{{entityId}}","entity-types":["agent-session"],"display-name":{"default":"Recovered review"},
+                 "agent-session-id":"recovered-review","host-profile-entity-id":"11111111-1111-1111-1111-111111111111",
+                 "ownership-generation":5}
+                """);
+            var acquisition = table.AcquireAsync(new AcquireAgentChatRequest
+            {
+                AgentSessionId = new("recovered-review"), AgentSessionEntity = persisted.RootElement.Clone(),
+                AgentDefinition = definition, AgentServices = services, OwnerRuntimeAcquisition = true,
+                EntityId = misleadingLaunchFields ? Guid.NewGuid().ToString() : null,
+                EntityDisplayName = misleadingLaunchFields ? "Unrelated launch title" : null,
+                EntityName = misleadingLaunchFields ? "Unrelated entity" : "",
+            }, ct);
+            if (await Task.WhenAny(authorization.Task, acquisition) == acquisition)
+            {
+                await using var completed = await acquisition;
+                Assert.True(authorization.Task.IsCompleted, "Acquisition bypassed required credential approval.");
+            }
+            var row = await authorization.Task;
+            row.SelectedMemoryOption = row.MemoryOptions.Single(option => option.Scope == ReleaseMemoryScopeKind.AllUses);
+            row.SelectedSourceOption = row.SourceOptions.Single(option => option.Kind == CredentialSourceKind.SecretStore);
+            await row.ApplyCommand.ExecuteAsync(null);
+            await using var lease = await acquisition;
+            Assert.Equal(1, store.Reads);
+            await using var reloaded = new Services.Access.ReleaseAuthorizationPolicy(new Services.Access.ReleaseMemoryStore(path));
+            var saved = Assert.Single(await reloaded.ListAsync(ct));
+            Assert.Equal(ReleaseMemoryScopeKind.AllUses, saved.Scope);
+            var origin = Assert.IsType<SafeApprovalOrigin>(saved.SafeContext!.Details);
+            Assert.Equal(entityId, origin.Session!.Identifier);
+            Assert.Equal("Recovered review", origin.Session.Name.Value);
+            Assert.Equal(manifestId, origin.Manifest!.Identifier);
+            Assert.Equal("BuildApiKey", origin.Credential!.Value);
+            Assert.Equal(CredentialSourceKind.SecretStore, saved.SafeContext.Source);
+            Assert.DoesNotContain("synthetic-private-marker", await System.IO.File.ReadAllTextAsync(path, ct));
+            Assert.DoesNotContain("Unrelated launch", saved.SafeContext.ToString());
+        }
+        finally { if (System.IO.Directory.Exists(directory)) MainTestStorage.RequestCleanup(directory); }
+    }
+
     // ── FakeRunningAgentChatFactory ────────────────────────────────────────────
 
     private sealed class FakeRunningAgentChatFactory : IRunningAgentChatFactory
@@ -488,6 +562,166 @@ public sealed class RunningAgentChatTableTests
     }
 
     [Fact]
+    public async Task RunningAgentChatTable_HeadlessAcquisition_PublishesSessionDisplayMetadata()
+    {
+        var factory = new FakeRunningAgentChatFactory();
+        var table = new RunningAgentChatTable(factory);
+
+        // A headless/owner acquisition can arrive without a GUI display name (issue #1671). The
+        // session identity must still be nonblank and must not surface a raw/empty value.
+        var sessionId = new AgentSessionId("abcdef1234567890");
+        await using var lease = await table.AcquireAsync(
+            Request(sessionId, entityName: string.Empty),
+            TestContext.Current.CancellationToken);
+
+        var entry = Assert.Single(table.RunningSessions);
+        Assert.False(string.IsNullOrWhiteSpace(entry.SessionTitle));
+        Assert.Equal("Agent session abcdef12", entry.SessionTitle);
+
+        // Authoritative display metadata resolves the real title without pinning or replacing the
+        // runtime; a blank acquisition value never becomes the sole title source.
+        table.ApplyAuthoritativeDisplayName(sessionId, "Resolved Headless Title");
+        Assert.Equal("Resolved Headless Title", entry.SessionTitle);
+
+        // A later blank/null authoritative value falls back rather than blanking the title.
+        table.ApplyAuthoritativeDisplayName(sessionId, null);
+        Assert.Equal("Agent session abcdef12", entry.SessionTitle);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("persisted-title")]
+    public async Task AcquireAsync_LaterPersistedMetadata_RepairsFirstAcquisition(string initialName)
+    {
+        var table = new RunningAgentChatTable(new FakeRunningAgentChatFactory(), new FakeRuntimeContextFactory());
+        var sessionId = new AgentSessionId("persisted-title");
+        await using var first = await table.AcquireAsync(Request(sessionId, entityName: initialName),
+            TestContext.Current.CancellationToken);
+        var entity = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["agent-session-id"] = sessionId.Value,
+            ["display-name"] = new Dictionary<string, string> { ["default"] = "Persisted title" },
+        });
+        await using var second = await table.AcquireAsync(new AcquireAgentChatRequest
+        {
+            AgentSessionId = sessionId,
+            AgentSessionEntity = entity,
+            EntityName = sessionId.Value,
+        }, TestContext.Current.CancellationToken);
+        var row = Assert.Single(table.RunningSessions);
+        Assert.Equal("Persisted title", row.SessionTitle);
+        await using var third = await table.AcquireAsync(Request(sessionId, entityName: ""),
+            TestContext.Current.CancellationToken);
+        Assert.Equal("Persisted title", row.SessionTitle);
+    }
+
+    [Fact]
+    public async Task LastViewerDetachesWithBackgroundRetention_KeepsNamedRuntimeWithoutTitleLease()
+    {
+        var table = new RunningAgentChatTable(new FakeRunningAgentChatFactory(), new FakeRuntimeContextFactory());
+        table.ConfigureLocalRuntimeRegistry(new FakeLocalRuntimeRegistry());
+        var sessionId = new AgentSessionId("retained-title");
+        var entity = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["agent-session-id"] = sessionId.Value,
+            ["display-name"] = new Dictionary<string, string> { ["default"] = "Named retained runtime" },
+        });
+        var lease = await table.AcquireAsync(new AcquireAgentChatRequest
+        {
+            AgentSessionId = sessionId,
+            AgentSessionEntity = entity,
+        },
+            TestContext.Current.CancellationToken);
+        await table.RetainForViewerCloseAsync(sessionId, TestContext.Current.CancellationToken);
+        var row = Assert.Single(table.RunningSessions);
+        await lease.DisposeAsync();
+        Assert.Same(row, Assert.Single(table.RunningSessions));
+        Assert.Equal(0, row.ViewerCount);
+        Assert.Equal("Named retained runtime", row.SessionTitle);
+        await table.SetContinueInBackgroundAsync(sessionId, false, TestContext.Current.CancellationToken);
+        Assert.Empty(table.RunningSessions);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("launch-repair")]
+    public async Task AcquireAsync_LaterLaunchOnlyName_RepairsSameRuntimeAndNotifiesOnlyOnChange(string initialName)
+    {
+        var table = new RunningAgentChatTable(new FakeRunningAgentChatFactory());
+        var sessionId = new AgentSessionId("launch-repair");
+        await using var first = await table.AcquireAsync(
+            Request(sessionId, entityName: initialName),
+            TestContext.Current.CancellationToken);
+        var record = Assert.Single(table.RunningSessions);
+        Assert.Equal("Agent session launch-r", record.SessionTitle);
+        var notifications = new List<string>();
+        record.PropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName == nameof(record.SessionTitle))
+                notifications.Add(record.SessionTitle);
+        };
+
+        await using var second = await table.AcquireAsync(
+            Request(sessionId, entityName: "Useful launch name"),
+            TestContext.Current.CancellationToken);
+        Assert.Same(record, Assert.Single(table.RunningSessions));
+        Assert.Same(first.AgentChat, second.AgentChat);
+        Assert.Equal("Useful launch name", record.SessionTitle);
+        Assert.Equal(["Useful launch name"], notifications);
+
+        await using var third = await table.AcquireAsync(
+            Request(sessionId, entityName: "Useful launch name"),
+            TestContext.Current.CancellationToken);
+        await using var fourth = await table.AcquireAsync(
+            Request(sessionId, entityName: ""),
+            TestContext.Current.CancellationToken);
+        Assert.Same(record, Assert.Single(table.RunningSessions));
+        Assert.Same(first.AgentChat, fourth.AgentChat);
+        Assert.Equal("Useful launch name", record.SessionTitle);
+        Assert.Equal(["Useful launch name"], notifications);
+    }
+
+    [Theory]
+    [InlineData("", "Canonical remote title", "Canonical remote title")]
+    [InlineData("remote-title", "Canonical remote title", "Canonical remote title")]
+    [InlineData("Stale name", "Canonical remote title", "Canonical remote title")]
+    [InlineData("", null, "Agent session remote-t")]
+    [InlineData("remote-title", null, "Agent session remote-t")]
+    [InlineData("Launch title", null, "Launch title")]
+    public async Task AcquireAsync_RemoteTitle_PrefersPersistedCanonicalNameThenLaunchOrStableFallback(
+        string launchName,
+        string? canonicalName,
+        string expectedTitle)
+    {
+        var factory = new FakeRunningAgentChatFactory();
+        var table = new RunningAgentChatTable(factory, new FakeRuntimeContextFactory());
+        var sessionId = new AgentSessionId("remote-title");
+        var entity = new JsonObject
+        {
+            ["host-profile-entity-id"] = "11111111-1111-1111-1111-111111111111",
+            ["ownership-generation"] = 2,
+        };
+        if (canonicalName is not null)
+            entity["display-name"] = new JsonObject { ["default"] = canonicalName };
+
+        await using var lease = await table.AcquireAsync(new AcquireAgentChatRequest
+        {
+            AgentSessionId = sessionId,
+            EntityName = launchName,
+            AgentSessionEntity = JsonSerializer.SerializeToElement(entity),
+            AcquisitionMode = AgentChatAcquisitionMode.AttachRemote,
+            OwningProfileTransport = new SnapshotTransport(sessionId.Value),
+        }, TestContext.Current.CancellationToken);
+
+        var record = Assert.Single(table.RunningSessions);
+        Assert.True(record.IsRemote);
+        Assert.Equal(sessionId, record.SessionId);
+        Assert.Equal(expectedTitle, record.SessionTitle);
+        Assert.IsType<RemoteAgentChat>(lease.AgentChat);
+        Assert.Empty(factory.RunningSessions);
+    }
+
+    [Fact]
     public async Task AcquireAsync_LastLeaseDisposed_RemovesFromRunningSessions()
     {
         var factory = new FakeRunningAgentChatFactory();
@@ -624,6 +858,23 @@ public sealed class RunningAgentChatTableTests
         Assert.Equal(cursor, request.ReplayCursor);
         Assert.Equal(AgentChatAcquisitionMode.AttachRemote, request.AcquisitionMode);
         Assert.Null(factory.LastServices);
+    }
+
+    [Fact]
+    public async Task AcquireAsync_RemoteRequestWithinDiagnosticScope_PropagatesAttemptToOpenRequest()
+    {
+        var table = new RunningAgentChatTable(
+            new FakeRunningAgentChatFactory(),
+            new FakeRuntimeContextFactory());
+        var transport = new SnapshotTransport("remote-attempt");
+
+        using var scope = SessionAttachDiagnosticScope.Begin();
+        var attempt = SessionAttachDiagnosticScope.CurrentAttempt;
+        await using var lease = await table.AcquireAsync(
+            RemoteRequest("remote-attempt", transport),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(attempt, transport.LastOpenRequest?.DiagnosticAttempt);
     }
 
     [Fact]
@@ -1026,6 +1277,93 @@ public sealed class RunningAgentChatTableTests
     }
 
     [Fact]
+    public async Task RunningAgentChatTable_SharedRemoteFlightFails_PreservesWaiterCorrelationAndCleanup()
+    {
+        using var loggerFactory = new ObservableLoggerFactory();
+        var table = new RunningAgentChatTable(
+            new FakeRunningAgentChatFactory(),
+            new FakeRuntimeContextFactory(),
+            loggerFactory.CreateLogger<RunningAgentChatTable>());
+
+        // Each waiter joins the shared host operation under its own attempt scope; the records must
+        // never be cross-attributed between attempts.
+        string? attemptA;
+        using (SessionAttachDiagnosticScope.Begin())
+        {
+            attemptA = SessionAttachDiagnosticScope.CurrentAttempt;
+            await Assert.ThrowsAsync<RemoteAgentSessionException>(() =>
+                table.AcquireAsync(RemoteRequest("shared-denied", new DeniedTransport()), TestContext.Current.CancellationToken));
+        }
+
+        string? attemptB;
+        using (SessionAttachDiagnosticScope.Begin())
+        {
+            attemptB = SessionAttachDiagnosticScope.CurrentAttempt;
+            await Assert.ThrowsAsync<RemoteAgentSessionException>(() =>
+                table.AcquireAsync(RemoteRequest("shared-denied", new DeniedTransport()), TestContext.Current.CancellationToken));
+        }
+
+        Assert.NotNull(attemptA);
+        Assert.NotNull(attemptB);
+        Assert.NotEqual(attemptA, attemptB);
+        Assert.Empty(table.RunningSessions);
+
+        var failures = loggerFactory.Entries
+            .Where(entry => entry.Contains("remote-flight-failure", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(2, failures.Length);
+        Assert.All(failures, entry =>
+        {
+            Assert.Contains("shared-flight", entry, StringComparison.Ordinal);
+            Assert.Contains("agent-session-id shared-denied", entry, StringComparison.Ordinal);
+            Assert.Contains("owner-profile-entity-id", entry, StringComparison.Ordinal);
+            Assert.Contains("RemoteAgentSessionException", entry, StringComparison.Ordinal);
+        });
+
+        var recordA = Assert.Single(failures, entry => entry.Contains(attemptA!, StringComparison.Ordinal));
+        var recordB = Assert.Single(failures, entry => entry.Contains(attemptB!, StringComparison.Ordinal));
+        Assert.DoesNotContain(attemptB!, recordA, StringComparison.Ordinal);
+        Assert.DoesNotContain(attemptA!, recordB, StringComparison.Ordinal);
+
+        // A diagnostics/logging failure must not replace the original acquisition failure, block the
+        // flight's cleanup, or disturb other sessions' leases.
+        var throwingTable = new RunningAgentChatTable(
+            new FakeRunningAgentChatFactory(),
+            new FakeRuntimeContextFactory(),
+            new ThrowingRemoteFlightLogger());
+        await Assert.ThrowsAsync<RemoteAgentSessionException>(() =>
+            throwingTable.AcquireAsync(RemoteRequest("shared-denied-2", new DeniedTransport()), TestContext.Current.CancellationToken));
+        Assert.Empty(throwingTable.RunningSessions);
+
+        await using var survivor = await throwingTable.AcquireAsync(
+            Request(new AgentSessionId("survivor-lease")), TestContext.Current.CancellationToken);
+        Assert.NotNull(survivor.AgentChat);
+        Assert.NotEmpty(throwingTable.RunningSessions);
+    }
+
+    private sealed class ThrowingRemoteFlightLogger : ILogger<RunningAgentChatTable>
+    {
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => NullDisposable.Instance;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (formatter(state, exception).Contains("remote-flight-failure", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("diagnostic sink failure must not surface");
+            }
+        }
+
+        private sealed class NullDisposable : IDisposable
+        {
+            public static readonly NullDisposable Instance = new();
+            public void Dispose() { }
+        }
+    }
+
+    [Fact]
     public async Task RunningSessions_RemoteRetentionAndViewerCount_MutateOnForegroundScheduler()
     {
         var scheduler = new CapturingScheduler();
@@ -1334,6 +1672,67 @@ public sealed class RunningAgentChatTableTests
     }
 
     [Fact]
+    public async Task TerminateExactAsync_RetainedOwner_SerializesReacquisitionAndCannotReleaseReplacementPin()
+    {
+        await using var factory = new AgentChatFactory(
+            new InMemoryAgentPersistenceStore(),
+            new AgentServices { ChatClientOverride = new DeterministicTestChatClient() },
+            TaskScheduler.Default);
+        var table = new RunningAgentChatTable(factory);
+        var id = new AgentSessionId("exact-retained-owner");
+        var request = new AcquireAgentChatRequest
+        {
+            AgentSessionId = id,
+            AgentDefinition = CreateTestAgentDefinition(),
+        };
+        var old = await table.AcquireAsync(request, TestContext.Current.CancellationToken);
+        await table.SetContinueInBackgroundAsync(id, true, TestContext.Current.CancellationToken);
+        var oldRow = Assert.Single(table.RunningSessions);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resource = new Mock<IAsyncDisposable>();
+        resource.Setup(value => value.DisposeAsync()).Returns(async () =>
+        {
+            started.TrySetResult();
+            await release.Task;
+        });
+        old.LocalAgentChat.RegisterOwnedResource(resource.Object);
+        var terminating = table.TerminateExactAsync(id, old.AgentChat, TestContext.Current.CancellationToken);
+        await started.Task.WaitAsync(TestContext.Current.CancellationToken);
+        var replacement = table.AcquireAsync(request, TestContext.Current.CancellationToken);
+        var oldRelease = old.DisposeAsync().AsTask();
+        using var cancellation = new CancellationTokenSource();
+        var canceledAcquisition = table.AcquireAsync(request, cancellation.Token);
+        cancellation.Cancel();
+        try
+        {
+            Assert.False(terminating.IsCompleted);
+            Assert.False(replacement.IsCompleted);
+            Assert.False(oldRelease.IsCompleted);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledAcquisition);
+        }
+        finally { release.TrySetResult(); }
+        Assert.True(await terminating);
+        var current = await replacement;
+        await oldRelease;
+        Assert.NotSame(old.AgentChat, current.AgentChat);
+        var row = Assert.Single(table.RunningSessions);
+        Assert.NotSame(oldRow, row);
+        Assert.Equal(1, row.ViewerCount);
+        Assert.False(row.ContinueInBackground);
+        await table.SetContinueInBackgroundAsync(id, true, TestContext.Current.CancellationToken);
+        Assert.False(await table.TerminateExactAsync(id, old.AgentChat, TestContext.Current.CancellationToken));
+        await old.DisposeAsync();
+        await current.DisposeAsync();
+        Assert.Same(row, Assert.Single(table.RunningSessions));
+        Assert.Equal(0, row.ViewerCount);
+        Assert.True(row.ContinueInBackground);
+        await table.SetContinueInBackgroundAsync(id, false, TestContext.Current.CancellationToken);
+        Assert.Empty(table.RunningSessions);
+        resource.Verify(value => value.DisposeAsync(), Times.Once);
+    }
+
+    [Fact]
     public async Task TerminateAsync_LocalSession_AwaitsOwningRuntimeTeardown()
     {
         var disposalStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1367,12 +1766,15 @@ public sealed class RunningAgentChatTableTests
         }
     }
 
-    [Fact]
-    public async Task SetContinueInBackgroundAsync_LocalOwner_PersistsBeforePublishingPreference()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SetContinueInBackgroundAsync_LocalOwner_PersistsBeforePublishingPreference(bool viewerClose)
     {
         var registry = new FakeLocalRuntimeRegistry();
+        var factory = new FakeRunningAgentChatFactory();
         var table = new RunningAgentChatTable(
-            new FakeRunningAgentChatFactory(), new FakeRuntimeContextFactory());
+            factory, new FakeRuntimeContextFactory());
         table.ConfigureLocalRuntimeRegistry(registry);
         var sessionId = new AgentSessionId("local-retention");
         var entity = JsonDocument.Parse(
@@ -1384,11 +1786,98 @@ public sealed class RunningAgentChatTableTests
         }, TestContext.Current.CancellationToken);
         var row = Assert.Single(table.RunningSessions);
 
-        await table.SetContinueInBackgroundAsync(sessionId, true, TestContext.Current.CancellationToken);
+        try
+        {
+            if (viewerClose)
+                await table.RetainForViewerCloseAsync(sessionId, TestContext.Current.CancellationToken);
+            else
+                await table.SetContinueInBackgroundAsync(sessionId, true, TestContext.Current.CancellationToken);
 
-        Assert.Equal(1, registry.Writes);
-        Assert.True(registry.LastValue);
-        Assert.True(row.ContinueInBackground);
+            Assert.Equal(1, registry.Writes);
+            Assert.True(registry.LastValue);
+            Assert.True(row.ContinueInBackground);
+        }
+        finally
+        {
+            try { await table.SetContinueInBackgroundAsync(sessionId, false, CancellationToken.None); }
+            finally { await lease.DisposeAsync(); }
+        }
+        Assert.Empty(factory.RunningSessions);
+        Assert.Empty(table.RunningSessions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetentionFixtureCleanup_AwaitsActualChatDisposal_EvenWhenBodyThrows(bool throwInBody)
+    {
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishDisposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new FakeRunningAgentChatFactory(disposeChatAsync: async chat =>
+        {
+            disposing.TrySetResult();
+            await finishDisposal.Task;
+            await (await chat).DisposeAsync();
+            disposed.TrySetResult();
+        });
+        var table = new RunningAgentChatTable(factory, new FakeRuntimeContextFactory());
+        table.ConfigureLocalRuntimeRegistry(new FakeLocalRuntimeRegistry());
+        var sessionId = new AgentSessionId("retention-cleanup");
+        await using var lease = await table.AcquireAsync(new AcquireAgentChatRequest
+        {
+            AgentSessionId = sessionId,
+            AgentSessionEntity = JsonSerializer.SerializeToElement(new Dictionary<string, object>
+            {
+                ["entity-id"] = "11111111-1111-1111-1111-111111111112",
+                ["agent-session-id"] = sessionId.Value!,
+            }),
+        }, TestContext.Current.CancellationToken);
+
+        async Task BodyAsync()
+        {
+            try
+            {
+                await table.SetContinueInBackgroundAsync(sessionId, true, TestContext.Current.CancellationToken);
+                Assert.True(Assert.Single(table.RunningSessions).ContinueInBackground);
+                if (throwInBody)
+                    throw new InvalidOperationException("Body failed after retaining the owner.");
+            }
+            finally
+            {
+                try { await table.SetContinueInBackgroundAsync(sessionId, false, CancellationToken.None); }
+                finally { await lease.DisposeAsync(); }
+            }
+        }
+
+        var body = BodyAsync();
+        try
+        {
+            await disposing.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.False(body.IsCompleted);
+            Assert.False(disposed.Task.IsCompleted);
+        }
+        finally
+        {
+            finishDisposal.TrySetResult();
+        }
+        if (throwInBody)
+            await Assert.ThrowsAsync<InvalidOperationException>(() => body);
+        else
+            await body;
+        await disposed.Task.WaitAsync(TestContext.Current.CancellationToken);
+        Assert.Empty(factory.RunningSessions);
+        Assert.Empty(table.RunningSessions);
+    }
+
+    [Fact]
+    public async Task RetainForViewerCloseAsync_InMemoryOnlySession_DoesNotClaimDurableRetention()
+    {
+        var table = new RunningAgentChatTable(new FakeRunningAgentChatFactory(), new FakeRuntimeContextFactory());
+        var sessionId = new AgentSessionId("in-memory-close");
+        await using var lease = await table.AcquireAsync(new AcquireAgentChatRequest { AgentSessionId = sessionId }, TestContext.Current.CancellationToken);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => table.RetainForViewerCloseAsync(sessionId, TestContext.Current.CancellationToken));
+        Assert.False(Assert.Single(table.RunningSessions).ContinueInBackground);
     }
 
     [Fact]
@@ -1475,7 +1964,58 @@ public sealed class RunningAgentChatTableTests
     }
 
     [Fact]
-    public async Task SetContinueInBackgroundAsync_LocalOwner_PersistsThroughDataAccessRegistry()
+    public Task SetContinueInBackgroundAsync_LocalOwner_PersistsThroughDataAccessRegistry()
+        => RunDataAccessRetentionFixtureAsync(new FakeRunningAgentChatFactory());
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetentionFixtureCleanup_DataAccessRegistry_AwaitsActualChatDisposalEvenWhenBodyThrows(bool throwInBody)
+    {
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishDisposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bodyFailure = new InvalidOperationException("Body failed after verifying durable retention.");
+        var factory = new FakeRunningAgentChatFactory(disposeChatAsync: async chat =>
+        {
+            disposing.TrySetResult();
+            await finishDisposal.Task;
+            await (await chat).DisposeAsync();
+            disposed.TrySetResult();
+        });
+        var scope = RunDataAccessRetentionFixtureAsync(factory,
+            () => throwInBody ? Task.FromException(bodyFailure) : Task.CompletedTask);
+        try
+        {
+            var milestone = await Task.WhenAny(disposing.Task, scope)
+                .WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Same(disposing.Task, milestone);
+            Assert.False(scope.IsCompleted);
+            Assert.False(disposed.Task.IsCompleted);
+        }
+        finally
+        {
+            finishDisposal.TrySetResult();
+            try
+            {
+                if (throwInBody)
+                    Assert.Same(bodyFailure, await Assert.ThrowsAsync<InvalidOperationException>(() => scope));
+                else
+                    await scope;
+            }
+            finally
+            {
+                // Keep a broken cleanup regression from abandoning its real chat after an assertion failure.
+                foreach (var entry in factory.RunningSessions.ToArray())
+                    await factory.TerminateAsync(entry.SessionId, CancellationToken.None);
+            }
+        }
+        Assert.True(disposed.Task.IsCompletedSuccessfully);
+        Assert.Empty(factory.RunningSessions);
+    }
+
+    private static async Task RunDataAccessRetentionFixtureAsync(
+        FakeRunningAgentChatFactory factory, Func<Task>? afterAssertions = null)
     {
         var dataAccess = new InMemoryDataAccessLayer();
         var entityId = Guid.NewGuid();
@@ -1498,7 +2038,7 @@ public sealed class RunningAgentChatTableTests
         }, TestContext.Current.CancellationToken);
         Assert.DoesNotContain(seeded.EntityResults, result => result.UpdateState == UpdateState.Failed);
         var table = new RunningAgentChatTable(
-            new FakeRunningAgentChatFactory(), new FakeRuntimeContextFactory());
+            factory, new FakeRuntimeContextFactory());
         table.ConfigureLocalRuntimeRegistry(new LocalAgentSessionRuntimeRegistry(dataAccess));
         await using var lease = await table.AcquireAsync(new AcquireAgentChatRequest
         {
@@ -1506,16 +2046,33 @@ public sealed class RunningAgentChatTableTests
             AgentSessionEntity = entity,
         }, TestContext.Current.CancellationToken);
 
-        await table.SetContinueInBackgroundAsync(
-            sessionId, true, TestContext.Current.CancellationToken);
-
-        var loaded = await dataAccess.GetAsync(new GetRequest
+        try
         {
-            Entities = [new GetEntityRequest { EntityId = new EntityId(entityId) }],
-            Timestamps = [null],
-        }, TestContext.Current.CancellationToken);
-        Assert.True(Assert.Single(loaded.Batches.SelectMany(batch => batch.Entities))
-            .Data!.Value.GetProperty("continue-in-background").GetBoolean());
+            await table.SetContinueInBackgroundAsync(
+                sessionId, true, TestContext.Current.CancellationToken);
+
+            var loaded = await dataAccess.GetAsync(new GetRequest
+            {
+                Entities = [new GetEntityRequest { EntityId = new EntityId(entityId) }],
+                Timestamps = [null],
+            }, TestContext.Current.CancellationToken);
+            Assert.True(Assert.Single(loaded.Batches.SelectMany(batch => batch.Entities))
+                .Data!.Value.GetProperty("continue-in-background").GetBoolean());
+            var row = Assert.Single(factory.RunningSessions);
+            await using (var ownerProbe = await row.AcquireLeaseAsync(TestContext.Current.CancellationToken))
+            {
+                Assert.Same(lease.AgentChat, ownerProbe.AgentChat);
+            }
+            if (afterAssertions is not null)
+                await afterAssertions();
+        }
+        finally
+        {
+            try { await table.SetContinueInBackgroundAsync(sessionId, false, CancellationToken.None); }
+            finally { await lease.DisposeAsync(); }
+            Assert.Empty(factory.RunningSessions);
+            Assert.Empty(table.RunningSessions);
+        }
     }
 
     [Fact]
@@ -1551,6 +2108,8 @@ public sealed class RunningAgentChatTableTests
                 JsonElement request,
                 CancellationToken ct = default)
             {
+                if (FeatureDiscoveryTestChannel.Open(request) is { } features)
+                    return Task.FromResult(features);
                 this.channel.Connected.TrySetResult();
                 return Task.FromResult<IMessageChannel>(this.channel);
             }
@@ -1580,6 +2139,7 @@ public sealed class RunningAgentChatTableTests
 
         internal int ConnectCount { get; private set; }
         internal int DisposeCount { get; private set; }
+        internal AgentSessionOpenRequest? LastOpenRequest { get; private set; }
         internal TaskCompletionSource DisposedSource { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task Disposed => this.DisposedSource.Task;
@@ -1595,6 +2155,9 @@ public sealed class RunningAgentChatTableTests
             CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
+            if (FeatureDiscoveryTestChannel.Open(request) is { } features)
+                return Task.FromResult(features);
+            this.LastOpenRequest = AgentSessionProtocolCodec.DeserializeOpen(request);
             this.ConnectCount++;
             return Task.FromResult<IMessageChannel>(this.channel);
         }
@@ -1666,6 +2229,7 @@ public sealed class RunningAgentChatTableTests
             JsonElement request,
             CancellationToken ct = default)
         {
+            if (FeatureDiscoveryTestChannel.Open(request) is { } features) return features;
             this.ConnectCount++;
             this.ConnectedSource.TrySetResult();
             try
@@ -1778,6 +2342,8 @@ public sealed class RunningAgentChatTableTests
             JsonElement request,
             CancellationToken ct = default)
         {
+            if (FeatureDiscoveryTestChannel.Open(request) is { } features)
+                return Task.FromResult(features);
             var channel = new DeniedChannel();
             return Task.FromResult<IMessageChannel>(channel);
         }
@@ -2500,16 +3066,20 @@ public sealed class RunningAgentChatTableTests
     }
 
     [Fact]
-    public async Task AcquireAsync_McpToolWithSecretPlaceholder_MaterializesToOpaqueHandleAndInvokesSecretProvider()
+    public async Task AcquireAsync_McpToolWithSecretPlaceholder_DefersMaterializationToConnectTime()
     {
-        // #1405: opening a session via the foreground RunningAgentChatTable path must materialize the
-        // ${SECRET:...} in an MCP tool connection — rewriting it to an opaque handle and invoking the
-        // SecretProvider — instead of passing the raw placeholder through to the MCP transport.
-        var provider = new FakeSecretProvider();
-        provider.Secrets["GitHubToken"] = ToSecureString("resolved-token");
+        // #1405 + #1672: opening a session via the foreground RunningAgentChatTable path must NOT
+        // acquire a top-level MCP server's connection credential during preflight. The credential is
+        // owned by that server's connection boundary, so preflight leaves the ${SECRET:...} placeholder
+        // intact (surfaced as a deferred reference) and the broker is only consulted when the MCP
+        // transport connects. This keeps a missing/denied optional-server credential from aborting the
+        // whole session: the server degrades to a disabled node while the chat stays usable. The raw
+        // placeholder is still never sent to the transport — the deferred reference is resolved via the
+        // broker at connect (covered by McpTransportFactoryTests).
+        var provider = new FakeAccessBroker();
         var services = new AgentServices
         {
-            SecretProvider = provider,
+            AccessBroker = provider,
             ChatClientOverride = new DeterministicTestChatClient(),
         };
         await using var factory = new AgentChatFactory(new InMemoryAgentPersistenceStore(), services, TaskScheduler.Default);
@@ -2526,10 +3096,9 @@ public sealed class RunningAgentChatTableTests
             },
             TestContext.Current.CancellationToken);
 
-        Assert.Equal(1, provider.CallCount);
+        Assert.Equal(0, provider.CallCount);
         var json = lease.AgentChat.Information.AgentDefinition.ToJson();
-        Assert.DoesNotContain("${SECRET:GitHubToken}", json, StringComparison.Ordinal);
-        Assert.Contains("${SECRET:", json, StringComparison.Ordinal);
+        Assert.Contains("${SECRET:GitHubToken}", json, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -2537,10 +3106,10 @@ public sealed class RunningAgentChatTableTests
     {
         // #1405: a definition without any ${SECRET:...} usages flows through the materialization gate
         // unchanged and never invokes the SecretProvider.
-        var provider = new FakeSecretProvider();
+        var provider = new FakeAccessBroker();
         var services = new AgentServices
         {
-            SecretProvider = provider,
+            AccessBroker = provider,
             ChatClientOverride = new DeterministicTestChatClient(),
         };
         await using var factory = new AgentChatFactory(new InMemoryAgentPersistenceStore(), services, TaskScheduler.Default);
@@ -2582,36 +3151,62 @@ public sealed class RunningAgentChatTableTests
             }
             """);
 
-    private static SecureString ToSecureString(string value)
-    {
-        var secure = new SecureString();
-        foreach (var ch in value)
-        {
-            secure.AppendChar(ch);
-        }
-
-        secure.MakeReadOnly();
-        return secure;
-    }
-
-    private sealed class FakeSecretProvider : ISecretProvider
+    private sealed class FakeAccessBroker : IAccessBroker
     {
         public int CallCount { get; private set; }
-        public Dictionary<string, SecureString> Secrets { get; } = [];
 
-        public Task<RequestSecretsResult?> RequestSecretsAsync(IReadOnlyList<SecretRequest> requests, CancellationToken cancellationToken)
+        public Task<AccessOutcome<TResult>> AcquireAsync<TResult>(
+            AccessRequest<TResult> request,
+            CancellationToken cancellationToken = default)
+            where TResult : IAccessResult
         {
             this.CallCount++;
-            var retrievers = requests
-                .Where(request => this.Secrets.ContainsKey(request.SecretName))
-                .Select(request => new SecretRetriever
+            var stored = Assert.IsType<StoredSecretAccessRequest>(request);
+            var lease = new SensitiveValueLease("resolved-token".AsMemory(), new CredentialLeaseBinding
+            {
+                AuthorizationIdentifier = new() { Value = Guid.NewGuid() },
+                MaterialGeneration = new() { Value = Guid.NewGuid() },
+                Request = new ReleasePolicyRequest
                 {
-                    SecretName = request.SecretName,
-                    Secret = _ => Task.FromResult(this.Secrets[request.SecretName]),
-                })
-                .ToArray();
+                    RequestIdentifier = new() { Value = Guid.NewGuid() },
+                    RequestGeneration = 1,
+                    Credential = stored.Credential,
+                    SourceIdentifier = stored.Sources[0].Identifier,
+                    RequestorIdentifier = stored.Requestor.Identifier,
+                    Use = stored.Use,
+                },
+            }, new FakeLeaseContext());
+            AccessOutcome<StoredSecretAccessResult> outcome = new AccessSucceeded<StoredSecretAccessResult>
+            {
+                Result = new StoredSecretAccessResult { Lease = lease },
+            };
+            return Task.FromResult(outcome is AccessOutcome<TResult> typed ? typed : throw new InvalidOperationException());
+        }
 
-            return Task.FromResult<RequestSecretsResult?>(new RequestSecretsResult(retrievers, []));
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        private sealed class FakeLeaseContext : ICredentialLeaseContext
+        {
+            public IReleaseAuthorizationPolicy Policy { get; }
+            public FakeLeaseContext()
+            {
+                var policy = new Mock<IReleaseAuthorizationPolicy>();
+                policy.Setup(value => value.ValidateAsync(
+                    It.IsAny<ReleaseAuthorizationIdentifier>(),
+                    It.IsAny<ReleasePolicyRequest>(),
+                    It.IsAny<CancellationToken>()))
+                    .ReturnsAsync(ReleaseAuthorizationValidation.Valid);
+                this.Policy = policy.Object;
+            }
+
+            public ValueTask<bool> IsCurrentGenerationAsync(
+                CredentialMaterialGenerationIdentifier generation,
+                CancellationToken cancellationToken) => ValueTask.FromResult(true);
+
+            public ValueTask<UserAuthorizationRequestIdentifier> RequireAsync(
+                ReleasePolicyRequest request,
+                CredentialLeaseRequiredActionKind action,
+                CancellationToken cancellationToken) => ValueTask.FromResult(new UserAuthorizationRequestIdentifier { Value = Guid.NewGuid() });
         }
     }
 

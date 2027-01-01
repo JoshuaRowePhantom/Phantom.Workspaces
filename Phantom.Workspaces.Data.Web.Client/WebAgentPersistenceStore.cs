@@ -8,19 +8,45 @@ using Phantom.Workspaces.Llm.Interfaces;
 
 namespace Phantom.Workspaces.Data.Web.Client;
 
-public sealed class WebAgentPersistenceStore : IAgentPersistenceStore
+public sealed class WebAgentPersistenceStore : IAgentPersistenceStore, IAgentDisplayHistoryStore, IAgentDisplayHistoryWriter
 {
     private static readonly JsonSerializerOptions SerializerOptions = AIJsonUtilities.DefaultOptions;
 
     private sealed record AgentSessionIdRequest(string AgentSessionId);
 
     private readonly HttpClient httpClient;
+    private readonly WebAgentDisplayHistoryClient displayHistory;
 
     public WebAgentPersistenceStore(HttpClient httpClient)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         this.httpClient = httpClient;
+        this.displayHistory = new(httpClient);
     }
+
+    public ValueTask<AgentDisplayHistorySnapshot> OpenDisplayHistoryAsync(
+        ReadMessagesRequest request,
+        CancellationToken cancellationToken = default)
+        => this.displayHistory.SendAsync<ReadMessagesRequest, AgentDisplayHistorySnapshot>(
+            "/agent/persistence/display/open", request, cancellationToken);
+
+    public ValueTask<AgentDisplayHistoryPage> ReadDisplayHistoryAsync(
+        ReadAgentDisplayHistoryRequest request,
+        CancellationToken cancellationToken = default)
+        => this.displayHistory.SendAsync<ReadAgentDisplayHistoryRequest, AgentDisplayHistoryPage>(
+            "/agent/persistence/display/page", request, cancellationToken);
+
+    public ValueTask<AIContent> ReadDisplayToolPayloadAsync(
+        ReadAgentDisplayToolPayloadRequest request,
+        CancellationToken cancellationToken = default)
+        => this.displayHistory.SendAsync<ReadAgentDisplayToolPayloadRequest, AIContent>(
+            "/agent/persistence/display/tool", request, cancellationToken);
+
+    public async ValueTask ReleaseDisplayHistoryAsync(
+        AgentDisplayHistorySnapshot snapshot,
+        CancellationToken cancellationToken = default)
+        => _ = await this.displayHistory.SendAsync<AgentDisplayHistorySnapshot, bool>(
+            "/agent/persistence/display/release", snapshot, cancellationToken).ConfigureAwait(false);
 
     public async ValueTask StoreAsync(StoreRequestAgent request, CancellationToken cancellationToken = default)
     {
@@ -35,6 +61,16 @@ public sealed class WebAgentPersistenceStore : IAgentPersistenceStore
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
     }
+
+    public ValueTask<AgentDisplayHistoryCommit> StoreDisplayHistoryAsync(
+        StoreRequestAgent request, CancellationToken cancellationToken = default)
+        => this.displayHistory.SendAsync<StoreAgentRequest, AgentDisplayHistoryCommit>(
+            "/agent/persistence/store",
+            new() { Agent = ToDto(request.Agent), NewMessages = request.NewMessages, IncludeDisplayCommit = true },
+            cancellationToken);
+
+    public ValueTask<bool> SupportsDisplayHistoryWritesAsync(CancellationToken cancellationToken = default)
+        => this.displayHistory.SupportsWritesAsync(cancellationToken);
 
     public async ValueTask<PersistedAgent?> RestoreAsync(
         RestoreRequest request,
@@ -131,6 +167,7 @@ public sealed class WebAgentPersistenceStore : IAgentPersistenceStore
             : JsonDocument.Parse(agent.AgentDefinitionJson.ToJson()).RootElement,
         CopilotSdkSessionId = agent.CopilotSdkSessionId,
         LastUpdatedUtc = agent.LastUpdatedUtc,
+        SubAgentLifecycleState = agent.SubAgentLifecycleState,
     };
 
     private static PersistedAgent FromDto(PersistedAgentDto dto) => new()
@@ -144,5 +181,6 @@ public sealed class WebAgentPersistenceStore : IAgentPersistenceStore
             : BsonDocument.Parse(dto.AgentDefinitionJson.Value.GetRawText()),
         CopilotSdkSessionId = dto.CopilotSdkSessionId,
         LastUpdatedUtc = dto.LastUpdatedUtc,
+        SubAgentLifecycleState = dto.SubAgentLifecycleState,
     };
 }

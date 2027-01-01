@@ -32,8 +32,48 @@ namespace Phantom.Workspaces.Llm;
 /// otherwise a dedicated exclusive scheduler that serializes foreground work so the
 /// running-item collections are never mutated concurrently off the UI thread.
 /// </summary>
-public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAgent, ISubAgentTable
+public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRunningItemsSnapshotProvider, IAgentChatSubagentsSnapshotProvider, ISubAgentChatRegistry, IRunningSubAgent, ISubAgentTable
 {
+    public bool TrySealIdleForViewerClose()
+        => this.TryCommitIdleViewerRelease(seal: true, () => { });
+
+    internal bool TryCommitIdleViewerRelease(bool seal, Action commit)
+    {
+        var locked = new List<AgentChat>();
+        try
+        {
+            Capture(this);
+            if (locked.Any(chat => chat.queueManager.HasDequeuedWork || AgentChatActivity.HasPendingWork(chat)))
+                return false;
+            if (seal)
+                foreach (var chat in locked)
+                    chat.queueManager.TrySealIdle(() => false);
+            commit();
+            return true;
+        }
+        finally
+        {
+            for (var index = locked.Count - 1; index >= 0; index--)
+                Monitor.Exit(locked[index].queueManager.SyncRoot);
+        }
+
+        void Capture(AgentChat chat)
+        {
+            if (locked.Contains(chat))
+                return;
+            Monitor.Enter(chat.queueManager.SyncRoot);
+            locked.Add(chat);
+            AgentChat[] children;
+            lock (chat.subAgentsLock)
+                children = chat.subAgentMap.Values.Select(value => value.Chat)
+                    .Concat(chat.subAgentTableMap.Values.Select(value => value.AgentChat).OfType<AgentChat>())
+                    .Distinct().ToArray();
+            foreach (var child in children)
+                Capture(child);
+        }
+    }
+    internal static TimeSpan DisposeDrainTimeout { get; } = TimeSpan.FromSeconds(2);
+
     internal const string SecondaryProviderCleanupExceptionDataKey =
         "Phantom.Workspaces.Llm.SecondaryProviderCleanupException";
 
@@ -43,7 +83,9 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
     private readonly object sessionLock = new();
     private readonly InternalCreateAgentChatRequest request;
+    private readonly IAgentPersistenceStore persistenceStore;
     private readonly TimeProvider timeProvider;
+    private readonly TimeProvider disposalTimeProvider;
     private readonly ILogger logger;
     private AgentChatSession? session;
     private AgentDefinition? agentDefinition;
@@ -94,13 +136,70 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     private readonly List<ToolStateNode> toolRoots = [];
     private readonly SemaphoreSlim toolMutationLock = new(1, 1);
     private readonly CancellationTokenSource cts = new();
+    private Task? creationTask;
+    private Task creationDriver = Task.CompletedTask;
+    private readonly object initializationCheckpointGate = new();
+    private readonly List<InitializationCheckpoint> initializationCheckpoints = [];
+    private readonly System.Diagnostics.Stopwatch initializationClock = new();
+    private string initializationStage = "client-setup";
+    private TimeSpan initializationStageStarted;
+    internal sealed record InitializationCheckpoint(string Stage, TimeSpan Started, TimeSpan Duration,
+        int HistoryCount, bool Completed, string? FailureType, string? FailureStack, bool CancellationRequested);
+    internal InitializationCheckpoint[] InitializationCheckpoints
+    {
+        get { lock (this.initializationCheckpointGate) return this.initializationCheckpoints.ToArray(); }
+    }
+    private void AdvanceInitializationStage(string stage)
+    {
+        InitializationCheckpoint? completed = null;
+        lock (this.initializationCheckpointGate)
+        {
+            if (this.initializationClock.IsRunning)
+                completed = this.RecordInitializationCheckpoint(null);
+            else
+                this.initializationClock.Start();
+            this.initializationStage = stage;
+            this.initializationStageStarted = this.initializationClock.Elapsed;
+        }
+        if (completed is not null)
+            this.LogInitializationCheckpoint(completed);
+        this.LogInitializationStage(stage, "started", TimeSpan.Zero);
+    }
+    private InitializationCheckpoint RecordInitializationCheckpoint(Exception? failure)
+    {
+        var checkpoint = new InitializationCheckpoint(this.initializationStage, this.initializationStageStarted,
+            this.initializationClock.Elapsed - this.initializationStageStarted, this.History.Count,
+            failure is null, failure?.GetType().FullName, failure?.StackTrace,
+            failure is OperationCanceledException cancellation && cancellation.CancellationToken.IsCancellationRequested);
+        this.initializationCheckpoints.Add(checkpoint);
+        return checkpoint;
+    }
+    private void LogInitializationCheckpoint(InitializationCheckpoint checkpoint)
+        => this.LogInitializationStage(checkpoint.Stage,
+            checkpoint.Completed ? "completed" : checkpoint.CancellationRequested ? "cancelled" : "failed",
+            checkpoint.Duration);
+    private void LogInitializationStage(string stage, string outcome, TimeSpan duration)
+    {
+        try
+        {
+            this.logger.LogInformation("Agent initialization stage {Stage}; outcome {Outcome}; elapsedMs {ElapsedMs}",
+                stage, outcome, duration.TotalMilliseconds);
+        }
+        catch (Exception) { } // A diagnostic sink cannot prevent creation or failed-construction cleanup.
+    }
     private readonly SlashCommandRegistry outerSlashCommands = new();
     private readonly ReplaceableSlashCommandHandlerRegistry replaceableCommands = new();
     private Task processTask = Task.CompletedTask;
+    private readonly object notePublicationGate = new();
+    private Task notePublicationTail = Task.CompletedTask;
+    private readonly List<Exception> notePublicationFailures = [];
     // #1430: tracks background MCP/toolset initialization started (but no longer awaited) by
     // InitializeAsync, so consumers can observe completion/failure without gating view rendering
     // on it. Assigned once during initialization; Task.CompletedTask when the agent has no tools.
     private Task initialization = Task.CompletedTask;
+    private readonly TaskCompletionSource requiredToolsReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task requiredToolInitialization = Task.CompletedTask;
+    private readonly Dictionary<string, Task> mcpInitializationTasks = new(StringComparer.Ordinal);
     private string agentSessionId = Guid.NewGuid().ToString("n");
     private AgentInformation information;
     private Usage usage;
@@ -109,21 +208,30 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     private bool processingStarted;
     private readonly object processingStateLock = new();
     private CancellationTokenSource? activeRunCancellation;
+    private TaskCompletionSource? activeTurnCompletion;
     private int disposeStarted;
+    private int disposalCompleted;
+    internal bool IsTerminal => Volatile.Read(ref this.disposalCompleted) != 0;
 
     // Sub-agent registry
     private readonly Dictionary<string, (AgentChat Chat, SubAgentChatClient Client)> subAgentMap =
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> parentToolCallIdToAgentId = new(StringComparer.Ordinal);
     private readonly object subAgentsLock = new();
+    private readonly object subAgentItemsLock = new();
     private readonly ObservableCollection<IRunningSubAgent> subAgentItems = [];
     private readonly Dictionary<string, SubAgent> subAgentTableMap = new(StringComparer.Ordinal);
     private SubAgentChatClient? subAgentChatClientSource;
+    private CopilotSdkChatClient? copilotSdkClient;
     private string agentId = string.Empty;
     private AgentChat? parentAgent;
     private bool acceptsUserInput = true;
     private DateTime lastUpdatedAt;
     private AgentChatCompletionState? completionStateOverride;
+    private long lifecycleProjectionVersion;
+    private string? subAgentLifecycleState;
+    private readonly object lifecyclePersistenceGate = new();
+    private Task lifecyclePersistence = Task.CompletedTask;
 
     // Steering messages injected mid-run (via ToolResultSteeringMiddleware or CopilotSdkChatClient)
     // are injected into the active PartialResponseConflator so they appear at the tool-result
@@ -152,11 +260,30 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     // paths (issue #913).
     internal TaskScheduler ForegroundSchedulerForTesting => this.foregroundScheduler;
 
+    public ILoggerFactory? SessionLoggerFactory => this.request.AgentServices?.LoggerFactory;
+
+    // Creation-failure tests inspect these exact owner tasks instead of relying on the
+    // process-global UnobservedTaskException event and finalizer timing.
+    internal Task CreationDriverForTesting => this.creationDriver;
+    internal Task ResourceCleanupCompletion => this.disposalFinished.Task;
+    internal Task ProcessTaskForTesting => this.processTask;
+
     internal AgentChat(InternalCreateAgentChatRequest request)
     {
        VerifyOnForegroundContext(request.ForegroundScheduler);
+       if (request.ConfiguredStore is IAgentDisplayHistoryPrefixStore prefixStore)
+           this.PresentationSource = new(prefixStore, this.History);
+       this.persistenceStore = request.ConfiguredStore;
+       AgentChatDisplayHistorySource? displaySource = null;
+       if (request.ConfiguredStore is IAgentDisplayHistoryStore and IAgentDisplayHistoryWriter)
+       {
+           var displayPublisher = AgentDisplayHistoryPublisher.For(request.ConfiguredStore);
+           this.persistenceStore = displayPublisher;
+           this.displayHistorySource = displaySource = new(displayPublisher, this.displaySession.Task);
+       }
        this.request = request;
        this.timeProvider = request.TimeProvider;
+        this.disposalTimeProvider = request.DisposalTimeProvider;
         this.logger = request.AgentServices?.LoggerFactory?.CreateLogger<AgentChat>()
             ?? (ILogger)NullLogger<AgentChat>.Instance;
         this.lastUpdatedAt = this.timeProvider.GetUtcNow().UtcDateTime;
@@ -164,7 +291,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             ?? (SynchronizationContext.Current is not null
                 ? TaskScheduler.FromCurrentSynchronizationContext()
                 : this.foregroundSchedulerPair.ExclusiveScheduler);
-        this.queueManager = new AgentInputQueueManager();
+        this.queueManager = new AgentInputQueueManager(request.RuntimeQueueCheckpoint);
         this.chatQueueManager = new AgentChatQueueManager(this.queueManager);
         this.commonInputQueues = new LocalAgentInputQueuesAdapter(
             this.queueManager,
@@ -172,6 +299,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             this.foregroundScheduler);
         this.runningItemOperations = new AgentRunningItems(this.runningItems);
         this.ownedResources = request.OwnedResources?.ToList() ?? [];
+        if (displaySource is not null) this.ownedResources.Insert(0, displaySource);
+        if (this.PresentationSource is { } presentationSource) this.ownedResources.Insert(0, presentationSource);
         this.PendingApprovalItems = new ReadOnlyObservableCollection<AgentChatPendingApprovalItem>(this.pendingApprovalItems);
         this.SubAgents = new ReadOnlyObservableCollection<IRunningSubAgent>(this.subAgentItems);
         this.Modals = new ReadOnlyObservableCollection<AgentChatModal>(this.modals);
@@ -208,18 +337,125 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     // The onConstructed hook runs on the construction (foreground) context after the chat is
     // constructed but before InitializeAsync, so callers (tests) can observe running-item
     // mutations that occur during initialization (issue #1068).
-    internal static async Task<AgentChat> CreateAsync(
+    internal static Task<AgentChat> CreateAsync(
         InternalCreateAgentChatRequest request,
         Action<AgentChat>? onConstructed)
     {
-       var chat = new AgentChat(request);
-       onConstructed?.Invoke(chat);
-       await chat.InitializeAsync();
-       return chat;
+        AgentChat chat;
+        try
+        {
+            chat = new AgentChat(request);
+        }
+        catch (Exception exception)
+        {
+            var failedConstruction = new TaskCompletionSource<AgentChat>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            if (exception is OperationCanceledException cancellation)
+            {
+                failedConstruction.TrySetCanceled(cancellation.CancellationToken);
+            }
+            else
+            {
+                failedConstruction.TrySetException(exception);
+            }
+            return failedConstruction.Task;
+        }
+
+        var creation = new TaskCompletionSource<AgentChat>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        chat.creationTask = creation.Task;
+        chat.creationDriver = CompleteCreationAsync(chat, creation, onConstructed);
+        return creation.Task;
+    }
+
+    private static async Task CompleteCreationAsync(
+        AgentChat chat,
+        TaskCompletionSource<AgentChat> creation,
+        Action<AgentChat>? onConstructed)
+    {
+        Exception failure;
+        try
+        {
+            chat.AdvanceInitializationStage("client-setup");
+            onConstructed?.Invoke(chat);
+            AgentChatAcquisitionProgress.OnConstructed(chat, chat.request.AgentSessionId);
+            await chat.InitializeAsync();
+            chat.AdvanceInitializationStage("ready");
+            creation.TrySetResult(chat);
+            return;
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+            InitializationCheckpoint checkpoint;
+            lock (chat.initializationCheckpointGate)
+                checkpoint = chat.RecordInitializationCheckpoint(exception);
+            chat.LogInitializationCheckpoint(checkpoint);
+        }
+
+        chat.displaySession.TrySetResult((null, failure));
+        var cancellationToken = failure is OperationCanceledException cancellation
+            ? chat.ResolveCreationCancellationToken(cancellation)
+            : default;
+        chat.historyPopulated.TrySetCanceled(cancellationToken);
+
+        Exception? cleanupFailure = null;
+        // A competing disposer awaits creation, so only the winning owner can await cleanup here.
+        if (Interlocked.Exchange(ref chat.disposeStarted, 1) == 0)
+        {
+            try
+            {
+                await chat.CompleteDisposalAsync(awaitCreation: false, markTerminal: false);
+            }
+            catch (Exception exception)
+            {
+                cleanupFailure = exception;
+            }
+        }
+
+        if (cleanupFailure is not null)
+        {
+            if (failure is OperationCanceledException originalCancellation &&
+                originalCancellation.CancellationToken != cancellationToken)
+            {
+                failure = new OperationCanceledException(
+                    originalCancellation.Message,
+                    originalCancellation,
+                    cancellationToken);
+            }
+            creation.TrySetException(new AggregateException(failure, cleanupFailure));
+        }
+        else if (failure is OperationCanceledException)
+        {
+            creation.TrySetCanceled(cancellationToken);
+        }
+        else
+        {
+            creation.TrySetException(failure);
+        }
+    }
+
+    private CancellationToken ResolveCreationCancellationToken(
+        OperationCanceledException cancellation)
+    {
+        if (this.request.CancellationToken.IsCancellationRequested)
+        {
+            return this.request.CancellationToken;
+        }
+        if (this.cts.IsCancellationRequested)
+        {
+            return this.cts.Token;
+        }
+        return cancellation.CancellationToken;
     }
 
     private async Task InitializeAsync()
     {
+       using var initializationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+           this.request.CancellationToken,
+           this.cts.Token);
+       var initializationToken = initializationCancellation.Token;
+
        PersistedAgent? restoredAgent = null;
        if (!string.IsNullOrWhiteSpace(this.request.AgentSessionId))
        {
@@ -228,7 +464,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                {
                    AgentSessionId = this.request.AgentSessionId,
                },
-               this.request.CancellationToken);
+               initializationToken);
        }
 
        var restoredAgentDefinitionJson = restoredAgent.HasValue ? restoredAgent.Value.AgentDefinitionJson : null;
@@ -243,6 +479,11 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
        if (restoredAgent is { LastUpdatedUtc: { } persistedUpdatedUtc })
        {
            this.lastUpdatedAt = persistedUpdatedUtc;
+       }
+       if (restoredAgent?.SubAgentLifecycleState is { } restoredLifecycle)
+       {
+           this.subAgentLifecycleState = restoredLifecycle == "running" ? "unknown" : restoredLifecycle;
+           this.completionStateOverride = CopilotSubAgentLifecycleStore.ToCompletionState(this.subAgentLifecycleState);
        }
 
        var resolvedAgentDefinition = this.request.AgentDefinition
@@ -276,17 +517,21 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
            ? new ChatClientResult(this.request.ClientOverride, this.request.DisplayNameOverride ?? string.Empty)
            : this.request.ChatClientFactoryOverride is not null
                ? new ChatClientResult(
-                   await this.request.ChatClientFactoryOverride(this.request.CancellationToken).ConfigureAwait(false),
+                   await this.request.ChatClientFactoryOverride(initializationToken).ConfigureAwait(false),
                    this.request.DisplayNameOverride ?? string.Empty)
                : await AgentFactory.CreateChatClientAsync(
                    resolvedAgentDefinition,
                    servicesWithRegistry,
                    queueManager: this.queueManager,
                    subAgentChatRegistry: this,
-                   cancellationToken: this.request.CancellationToken).ConfigureAwait(false);
+                   cancellationToken: initializationToken).ConfigureAwait(false);
        this.replaceableCommands.Current = innerRegistry;
        var resolvedClient = clientInfo.ChatClient;
         this.modelClient = resolvedClient.GetService(typeof(IModelSlashCommandClient)) as IModelSlashCommandClient;
+        if (this.request.RuntimeQueueCheckpoint?.ModelId is { } restoredModel && this.modelClient is not null)
+            await this.modelClient.SetModelIdAsync(restoredModel, initializationToken).ConfigureAwait(false);
+        if (resolvedClient.GetService(typeof(CopilotSdkChatClient)) is CopilotSdkChatClient configurableClient)
+            configurableClient.EnterModelMutation = this.EnterModelMutation;
         this.acceptsUserInput = resolvedClient is not IHostedAgentChatClient;
        if (resolvedClient is SubAgentChatClient sac)
        {
@@ -310,7 +555,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                resolvedClient);
        if (this.request.AgentServices?.LogChat == true)
        {
-           resolvedClient = resolvedClient.AsBuilder().UseLogging(this.request.AgentServices.LoggerFactory).Build();
+           this.logger.LogDebug("Agent chat diagnostics enabled; message contents are not logged.");
        }
 
        this.client = resolvedClient;
@@ -333,6 +578,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
        if (resolvedClient.GetService(typeof(CopilotSdkChatClient)) is CopilotSdkChatClient copilotChatClient)
        {
+           this.copilotSdkClient = copilotChatClient;
            copilotChatClient.SteeringMessageForwarded += message => this.AppendSteeringMessagesToHistory([message]);
            // Fix #1109: RunningAgentChatFactory is mandatory for any AgentChat that hosts a Copilot
            // SDK client — the sub-agent router has no fallback path if it's missing. Fail fast so
@@ -351,9 +597,9 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
            this.RegisterOwnedResource(asyncDisposableClient);
        }
 
-       this.persistenceProvider = new IncrementalPersistenceChatHistoryProvider(resolvedAgentDefinition, this.request.ConfiguredStore);
+       this.persistenceProvider = new IncrementalPersistenceChatHistoryProvider(resolvedAgentDefinition, this.persistenceStore);
        this.chatHistoryProvider = new AgentFrameworkChatHistoryProvider(this.persistenceProvider);
-       var streamingMiddleware = new StreamingPersistenceMiddleware(resolvedClient, this.persistenceProvider, this.request.ConfiguredStore);
+       var streamingMiddleware = new StreamingPersistenceMiddleware(resolvedClient, this.persistenceProvider, this.persistenceStore);
        this.chatHistoryProvider.InvocationStarting += (_, args) => streamingMiddleware.SetCurrentSession(args.Session);
        this.client = streamingMiddleware;
        this.historyService = new AgentChatHistoryService(this.History, this.chatHistoryProvider, this.timeProvider);
@@ -367,16 +613,20 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
        };
 #pragma warning restore MAAI001
        AgentFactory.ConfigureChatOptions(resolvedAgentDefinition, this.chatOptions.ChatOptions);
+       if (this.request.RuntimeQueueCheckpoint is { } configurationCheckpoint)
+           this.UpdateParameterValues(configurationCheckpoint.ParameterValues);
        this.runtimeContextProviderRegistrations = await this.CreateRuntimeContextProviderRegistrationsAsync(
            resolvedAgentDefinition,
            this.request.AgentServices,
-           this.request.CancellationToken);
+           initializationToken);
        this.chatOptions.AIContextProviders = this.runtimeContextProviderRegistrations
            .Where(registration => registration.Provider is not null)
-           .Select(registration => new ToolFilteringAIContextProvider(
-               registration.Provider!,
-               this.IsToolEnabledForRuntime,
-               this.CreateProviderEnabledGate(registration)))
+           .Select(registration => registration.Tool is McpTool mcpTool
+               ? (AIContextProvider)new RuntimeToolSnapshotContextProvider(
+                   () => this.GetMcpRuntimeContext(mcpTool))
+               : new ToolFilteringAIContextProvider(
+                   registration.Provider!,
+                   this.IsToolEnabledForRuntime))
            .ToArray();
 
        this.chatClientAgent = new ChatClientAgent(streamingMiddleware, this.chatOptions);
@@ -393,8 +643,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
            ? await this.chatClientAgent.DeserializeSessionAsync(
                restoredAgentSessionJson.ToJsonElement()
                    ?? throw new InvalidOperationException("Stored agent session JSON could not be read."),
-               cancellationToken: this.request.CancellationToken)
-           : await this.chatClientAgent.CreateSessionAsync(this.request.CancellationToken);
+               cancellationToken: initializationToken)
+           : await this.chatClientAgent.CreateSessionAsync(initializationToken);
 
        if (!string.IsNullOrWhiteSpace(this.request.AgentSessionId))
        {
@@ -420,9 +670,29 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
        }
 
        var resolvedAgentSessionId = this.persistenceProvider.ExtractAgentSessionId(frameworkSession);
-       var persistedMessages = await this.request.ConfiguredStore.ReadMessagesAsync(
+       // A failed store-creation attempt has already consumed its cancellation. Only its
+       // newly allocated empty fallback's fence/restore belongs to the surviving chat lifetime.
+       var historyInitializationToken = this.request.HasFreshPersistenceFallback
+           ? this.cts.Token : initializationToken;
+       this.AdvanceInitializationStage("source-bootstrap");
+       if (this.PresentationSource is { } presentation)
+           await presentation.InitializeAsync(resolvedAgentSessionId, historyInitializationToken).ConfigureAwait(false);
+       this.displaySession.TrySetResult((resolvedAgentSessionId, null));
+       this.AdvanceInitializationStage("source-restore");
+       var restoreReceipts = this.PresentationSource is { } restoreSource
+           ? await restoreSource.ReadRestoreAsync(historyInitializationToken).ConfigureAwait(false) : null;
+       var persistedMessages = restoreReceipts is not null ? restoreReceipts.Select(row => row.Message).ToArray() :
+           await this.request.ConfiguredStore.ReadMessagesAsync(
            new ReadMessagesRequest { AgentSessionId = resolvedAgentSessionId },
-           this.request.CancellationToken);
+           initializationToken);
+       // Empty history has no preparation to cancel; preserve the factory's in-memory fallback
+       // when persistence-store creation consumed the caller's cancellation token.
+       this.AdvanceInitializationStage("history-preparation");
+       var restoredHistory = persistedMessages is { Length: > 0 }
+           ? await Task.Run(
+               () => PrepareInitialHistory(persistedMessages, initializationToken),
+               initializationToken).ConfigureAwait(false)
+           : [];
 
        // RunSessionInitAsync runs the running-item mutations, the initial persisted-history load
        // (History.Add fires CollectionChanged), and historyPopulated.TrySetResult(). These mutate
@@ -443,17 +713,44 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
        // drains via the thread pool -- so the dispatched task runs while this method is suspended
        // awaiting it (issues #1098 / #1084). The session-init running item is fully completed before
        // the processing loop starts, so it never races the loop.
+       this.AdvanceInitializationStage("foreground-admission");
        async Task RunSessionInitAsync()
        {
            var sessionInitItem = this.CreateRunningItem(new AgentChatHistoryItem
            {
                Role = AgentChatHistoryItem.DiagnosticChatRole,
                Contents = new AIContent[] { new TextContent("Loading session") },
+               IsTransient = true,
                Timestamp = this.timeProvider.GetUtcNow(),
            });
            try
            {
-               this.LoadInitialHistory(persistedMessages);
+               // Ingestion ranges exceed the bounded rendered viewport, avoiding formatting
+               // every intermediate tail while restoring. Presentation still applies backpressure.
+               const int restoreBatchSize = 4096;
+               for (var start = 0; start < restoredHistory.Length; start += restoreBatchSize)
+               {
+                   initializationToken.ThrowIfCancellationRequested();
+                   var count = Math.Min(restoreBatchSize, restoredHistory.Length - start);
+                   var batch = new AgentChatHistoryItem[count];
+                   Array.Copy(restoredHistory, start, batch, 0, count);
+                   this.lastUpdatedAt = this.timeProvider.GetUtcNow().UtcDateTime;
+                   this.History.AddRange(batch);
+                   if (start == 0) this.AdvanceInitializationStage("first-history-capacity");
+                   await this.History.WaitForProjectionCapacityAsync().WaitAsync(initializationToken);
+                   if (start == 0) this.AdvanceInitializationStage("history-backfill");
+               }
+               this.PresentationSource?.BeginRuntimePublication();
+               if (this.request.RuntimeQueueCheckpoint?.HasInterruptedWork == true)
+                   this.AddHistoryItem(new AgentChatHistoryItem
+                   {
+                       Role = AgentChatHistoryItem.DiagnosticChatRole,
+                       Timestamp = this.timeProvider.GetUtcNow(),
+                       Contents = [new TextContent(
+                           "The session restarted while work was in progress. That work was not replayed. "
+                           + "Tool side effects may already have occurred; verify their outcome before explicitly retrying.")],
+                       IsTransient = true,
+                   });
 
                // Signal that persisted history has been loaded into History. Consumers (e.g. the
                // chat output control) await this before taking the initial history snapshot so the
@@ -465,7 +762,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
                if (!string.IsNullOrWhiteSpace(this.request.AgentSessionId))
                {
-                   await this.RestoreSubAgentsAsync(this.request.CancellationToken);
+                   await this.RestoreSubAgentsAsync(initializationToken);
                }
 
                // The session-init step is transient progress only: clear the running item without
@@ -475,18 +772,36 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
            }
            catch (Exception ex)
            {
-               this.UpdateRunningItem(sessionInitItem, [new AgentChatHistoryItem
+               // Failed creation must release its owner before cancelled admission can drain.
+               // Do not publish another batch into the saturated, cancelled projection.
+               if (initializationToken.IsCancellationRequested)
+                   throw;
+               try
                {
-                   Role = AgentChatHistoryItem.DiagnosticChatRole,
-                   Contents = new AIContent[] { new ErrorContent($"Failed to load session: {ex}") },
-                   Timestamp = this.timeProvider.GetUtcNow(),
-               }]);
-               this.CompleteRunningItem(sessionInitItem, writeToHistory: true);
+                   await this.History.WaitForProjectionTurnAsync(initializationToken);
+                   this.UpdateRunningItem(sessionInitItem, [new AgentChatHistoryItem
+                   {
+                       Role = AgentChatHistoryItem.DiagnosticChatRole,
+                       Contents = new AIContent[] { new ErrorContent($"Failed to load session: {ex}") },
+                       IsTransient = true,
+                       Timestamp = this.timeProvider.GetUtcNow(),
+                   }]);
+                   await this.History.WaitForProjectionTurnAsync(initializationToken);
+                   this.CompleteRunningItem(sessionInitItem, writeToHistory: true);
+               }
+               catch (Exception diagnosticError) when (!ReferenceEquals(ex, diagnosticError))
+               {
+                   throw new AggregateException(
+                       "Session initialization failed and its diagnostic could not be published.",
+                       ex, diagnosticError);
+               }
                throw;
            }
        }
 
-       await this.RunOnForegroundAsync(RunSessionInitAsync);
+       await this.RunOnForegroundAsync(
+           RunSessionInitAsync,
+           restoredHistory.Length > 0 ? initializationToken : this.cts.Token);
 
        // Tool initialization mutates running items (one per toolset / MCP server) and must be
        // serialized with the processing loop on the foreground scheduler (issue #1068). Only
@@ -502,13 +817,16 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
        // InitializeMcpToolsAsync catches per-server and orchestration errors internally, so a single
        // failing server never faults this task.
        var hasToolWork = this.runtimeContextProviderRegistrations.Count > 0;
+       this.requiredToolInitialization = hasToolWork ? this.requiredToolsReady.Task : Task.CompletedTask;
        this.initialization = hasToolWork
            ? this.RunOnForegroundAsync(
-               () => this.InitializeMcpToolsAsync(this.request.CancellationToken))
+               () => this.InitializeMcpToolsAsync(this.cts.Token))
            : Task.CompletedTask;
+       if (!hasToolWork)
+           this.requiredToolsReady.TrySetResult();
 
-       // Start only after `initialization` references the real task. The processing loop awaits it
-       // before the first model request so an immediately queued message cannot race MCP discovery.
+       // Establish required-tool readiness before starting the process loop. Optional MCP discovery
+       // is observable through Initialization but never delays a model turn.
        this.StartProcessingLoop();
        if (this.modelClient is not null)
        {
@@ -520,12 +838,58 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     // StartProcessingLoop's Task.Factory.StartNew(..., foregroundScheduler) pattern so that
     // running-item mutations performed by the action are serialized with the processing loop and
     // never mutate the non-thread-safe running-item collections concurrently (issue #1068).
-    private Task RunOnForegroundAsync(Func<Task> action) =>
-        Task.Factory.StartNew(
+    internal Task RunOnForegroundAsync(Func<Task> action, bool runAfterCancellation = false) =>
+        this.RunOnForegroundAsync(
             action,
-            this.cts.Token,
+            runAfterCancellation ? CancellationToken.None : this.cts.Token);
+
+    private Task RunOnForegroundAsync(Func<Task> action, CancellationToken cancellationToken) =>
+        this.RunOnForegroundAsync(action, cancellationToken, cancellationToken);
+
+    private Task RunOnForegroundAsync(Func<Task> action, CancellationToken schedulingToken, CancellationToken admissionToken) =>
+        Task.Factory.StartNew(
+            async () =>
+            {
+                await this.History.WaitForProjectionTurnAsync(admissionToken);
+                await action();
+                await this.History.WaitForProjectionCapacityAsync().WaitAsync(admissionToken);
+            },
+            schedulingToken,
             TaskCreationOptions.DenyChildAttach,
             this.foregroundScheduler).Unwrap();
+
+    void IAgentChatRunningItemsSnapshotProvider.SubscribeAndCaptureRunningItems(
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler runningItemsChanged,
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler runningItemChanged,
+        Action<System.Collections.Immutable.ImmutableArray<AgentChatRunningItemSnapshot>> initialize)
+        => this.runningItemOperations.SubscribeAndCapture(
+            runningItemsChanged,
+            runningItemChanged,
+            initialize);
+
+    void IAgentChatRunningItemsSnapshotProvider.UnsubscribeRunningItems(
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler runningItemsChanged,
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler runningItemChanged,
+        IReadOnlyList<AgentChatRunningItem> subscribedItems)
+        => this.runningItemOperations.Unsubscribe(
+            runningItemsChanged,
+            runningItemChanged,
+            subscribedItems);
+
+    void IAgentChatSubagentsSnapshotProvider.SubscribeAndCaptureSubagents(
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler changed,
+        Action<IReadOnlyList<IRunningSubAgent>> initialize)
+    {
+        lock (this.subAgentItemsLock)
+        {
+            ((System.Collections.Specialized.INotifyCollectionChanged)this.SubAgents).CollectionChanged += changed;
+            initialize(this.subAgentItems.ToArray());
+        }
+    }
+
+    void IAgentChatSubagentsSnapshotProvider.UnsubscribeSubagents(
+        System.Collections.Specialized.NotifyCollectionChangedEventHandler changed)
+        => ((System.Collections.Specialized.INotifyCollectionChanged)this.SubAgents).CollectionChanged -= changed;
 
     /// <summary>
     /// Fired when the active streaming turn finishes.
@@ -579,6 +943,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     public ReadOnlyObservableCollection<AgentChatQueue> InputQueues => this.chatQueueManager.InputQueues;
 
     IAgentInputQueues IAgentChat.InputQueues => this.commonInputQueues;
+    internal IAgentInputQueues InputQueuesForRuntimeHandoff => this.commonInputQueues;
 
     /// <summary>The default input queue.</summary>
     public AgentChatQueue DefaultInputQueue => this.chatQueueManager.DefaultInputQueue;
@@ -591,6 +956,104 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
     /// <summary>Underlying queue manager, for advanced queue behaviors.</summary>
     public AgentInputQueueManager InputQueueManager => this.queueManager;
+
+    internal Task PublishRuntimeRestartDiagnosticAsync(string message)
+        => Task.Factory.StartNew(() => this.AddHistoryItem(new AgentChatHistoryItem
+        {
+            Role = AgentChatHistoryItem.DiagnosticChatRole,
+            Timestamp = this.timeProvider.GetUtcNow(),
+            Contents = [new TextContent(message)],
+            IsTransient = true,
+        }), CancellationToken.None, TaskCreationOptions.DenyChildAttach, this.foregroundScheduler);
+
+    internal InternalCreateAgentChatRequest CreateRuntimeReplacementRequest(
+        AgentServices services,
+        AgentRuntimeQueueCheckpoint checkpoint)
+        => this.request with
+        {
+            AgentDefinition = null,
+            AgentServices = services,
+            RuntimeQueueCheckpoint = checkpoint,
+            HasFreshPersistenceFallback = false,
+            ClientOverride = services.ChatClientOverride,
+            OwnedResources = null,
+            CancellationToken = CancellationToken.None,
+        };
+
+    internal AgentServices? RuntimeServices => this.request.AgentServices;
+
+    private bool runtimeConfigurationFrozen;
+    private int modelMutationsInProgress;
+
+    private IDisposable EnterModelMutation()
+    {
+        lock (this.toolsLock)
+        {
+            if (this.runtimeConfigurationFrozen)
+                throw new InvalidOperationException("Runtime configuration is frozen during restart.");
+            this.modelMutationsInProgress++;
+        }
+        return new ModelMutation(this);
+    }
+
+    private sealed class ModelMutation(AgentChat owner) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (owner.toolsLock)
+                owner.modelMutationsInProgress--;
+        }
+    }
+
+    private readonly Dictionary<string, string> effectiveParameterValues = new(StringComparer.Ordinal);
+    private readonly HashSet<string> liveConfiguredToolRoots = new(StringComparer.Ordinal);
+
+    internal AgentRuntimeQueueCheckpoint BeginRuntimeHandoff()
+    {
+        lock (this.toolsLock)
+        {
+            if (this.modelMutationsInProgress != 0)
+                throw new InvalidOperationException("A model change is still in progress.");
+            var checkpoint = this.InputQueueManager.BeginRuntimeHandoff(this.InputQueuesForRuntimeHandoff);
+            this.runtimeConfigurationFrozen = true;
+            return checkpoint with
+            {
+                ModelId = this.modelClient?.ModelId,
+                ToolEnablement = this.toolIndex.ToDictionary(pair => pair.Key, pair => pair.Value.IsEnabled),
+                ParameterValues = new Dictionary<string, string>(this.effectiveParameterValues),
+            };
+        }
+    }
+
+    internal void RollbackRuntimeHandoff()
+    {
+        lock (this.toolsLock)
+        {
+            this.runtimeConfigurationFrozen = false;
+        }
+        this.InputQueueManager.ResumeAfterRuntimeHandoff();
+    }
+
+    internal async ValueTask PersistFinalRuntimeStateAsync(CancellationToken cancellationToken = default)
+    {
+        await this.WaitForProviderCleanupAsync(cancellationToken).WaitAsync(
+            DisposeDrainTimeout, this.disposalTimeProvider, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var persistence = this.persistenceProvider
+            ?? throw new InvalidOperationException("The runtime has no initialized persistence provider.");
+        await persistence.PersistFinalSessionAsync(
+            this.GetSession().Session, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal Task WaitForProviderCleanupAsync(CancellationToken cancellationToken = default)
+    {
+        Task[] providerCleanup;
+        lock (this.processingStateLock)
+            providerCleanup = this.providerCleanupTasks.ToArray();
+        return Task.WhenAll(providerCleanup).WaitAsync(cancellationToken);
+    }
+
+    private readonly List<Task> providerCleanupTasks = [];
 
     public AgentChatQueueManager QueueManager => this.chatQueueManager;
 
@@ -661,6 +1124,19 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
     public AgentInformation Information => this.information;
 
+    public string? DocumentWorkingDirectory => this.subAgentChatClientSource?.DocumentOrigin?.WorkingDirectory
+        ?? this.copilotSdkClient?.WorkingDirectoryOverride
+        ?? (this.chatOptions?.ChatOptions?.AdditionalProperties?.TryGetValue("working-directory", out var directory) == true
+            && directory is string text && !string.IsNullOrWhiteSpace(text)
+                ? text
+                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+
+    public bool IsLocalDocumentFileSystem => this.subAgentChatClientSource?.DocumentOrigin?.IsLocalFileSystem
+        ?? this.copilotSdkClient?.IsLocalDocumentFileSystem == true;
+    public string? DocumentOwnerProfileId
+        => this.subAgentChatClientSource?.DocumentOrigin?.OwnerProfileId
+            ?? (this.request.AgentServices?.CurrentSessionContext as CurrentSessionContext)?.UserComputerProfile?.EntityId.ToString();
+
     public Usage Usage => this.usage;
 
     public long? TotalInputTokenCount { get; private set; }
@@ -715,18 +1191,25 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             string? reenabledServerId = null;
             lock (this.toolsLock)
             {
+                if (this.runtimeConfigurationFrozen)
+                    throw new InvalidOperationException("Runtime configuration is frozen during restart.");
                 if (!this.toolIndex.TryGetValue(toolId, out var node))
                 {
                     throw new ArgumentException($"Unknown tool id '{toolId}'.", nameof(toolId));
                 }
 
                 changed = SetNodeEnabled(node, enabled);
+                var configuredRoot = node;
+                while (configuredRoot.Parent is not null)
+                    configuredRoot = configuredRoot.Parent;
+                this.liveConfiguredToolRoots.Add(configuredRoot.Id);
                 if (node.Parent is not null)
                 {
                     RecomputeAncestorEnabled(node.Parent);
                 }
 
-                if (enabled && node.Parent is null && string.Equals(node.Kind, "mcp", StringComparison.Ordinal))
+                if (enabled && node.Parent is null && string.Equals(node.Kind, "mcp", StringComparison.Ordinal)
+                    && node.Status?.StartsWith("Failed", StringComparison.Ordinal) == true)
                 {
                     reenabledServerId = node.Id;
                 }
@@ -737,9 +1220,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 return;
             }
 
-            // Re-enabling an MCP server clears its provider's terminal-failure latch so exactly one
-            // fresh connection attempt is made on the next turn (issue #1447). A healthy provider is
-            // left untouched by ResetInitialization.
+            // Retry only failed servers; a pending or healthy server keeps its current generation.
             if (reenabledServerId is not null)
             {
                 this.ResetMcpServerProvider(reenabledServerId);
@@ -763,16 +1244,19 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     public void UpdateParameterValues(IReadOnlyDictionary<string, string> parameterValues)
     {
         ArgumentNullException.ThrowIfNull(parameterValues);
-        var chatOptions = this.chatOptions?.ChatOptions;
-        if (chatOptions is null)
+        lock (this.toolsLock)
         {
-            return;
-        }
-
-        chatOptions.AdditionalProperties ??= [];
-        foreach (var (key, value) in parameterValues)
-        {
-            chatOptions.AdditionalProperties[key] = value;
+            if (this.runtimeConfigurationFrozen)
+                throw new InvalidOperationException("Runtime configuration is frozen during restart.");
+            var chatOptions = this.chatOptions?.ChatOptions;
+            if (chatOptions is null)
+                return;
+            chatOptions.AdditionalProperties ??= [];
+            foreach (var (key, value) in parameterValues)
+            {
+                chatOptions.AdditionalProperties[key] = value;
+                this.effectiveParameterValues[key] = value;
+            }
         }
     }
 
@@ -792,7 +1276,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(messages);
-        await this.initialization.WaitAsync(cancellationToken);
+        await this.requiredToolInitialization.WaitAsync(cancellationToken);
         var session = this.GetSession();
         var runOptions = this.CreateRunOptions();
         await foreach (var update in session
@@ -894,19 +1378,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             return;
         }
 
-        _ = Task.Factory.StartNew(
-            () =>
-            {
-                this.AddHistoryItem(new AgentChatHistoryItem
-                {
-                    Role = AgentChatHistoryItem.DiagnosticChatRole,
-                    Contents = [new TextContent(text)],
-                    Timestamp = this.timeProvider.GetUtcNow(),
-                });
-            },
-            CancellationToken.None,
-            TaskCreationOptions.DenyChildAttach,
-            this.foregroundScheduler);
+        this.EnqueueOwnedNote(text, AgentChatHistoryItem.DiagnosticChatRole);
     }
 
     public void EnqueueHelpNote(string text)
@@ -916,19 +1388,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             return;
         }
 
-        _ = Task.Factory.StartNew(
-            () =>
-            {
-                this.AddHistoryItem(new AgentChatHistoryItem
-                {
-                    Role = AgentChatHistoryItem.HelpChatRole,
-                    Contents = [new TextContent(text)],
-                    Timestamp = this.timeProvider.GetUtcNow(),
-                });
-            },
-            CancellationToken.None,
-            TaskCreationOptions.DenyChildAttach,
-            this.foregroundScheduler);
+        this.EnqueueOwnedNote(text, AgentChatHistoryItem.HelpChatRole);
     }
 
     /// <summary>
@@ -944,19 +1404,55 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             return;
         }
 
-        _ = Task.Factory.StartNew(
-            () =>
+        this.EnqueueOwnedNote(text, AgentChatHistoryItem.DiagnosticChatRole);
+    }
+
+    private void EnqueueOwnedNote(string text, ChatRole role)
+    {
+        lock (this.notePublicationGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposeStarted) != 0, this);
+            this.notePublicationTail = this.PublishNoteAsync(this.notePublicationTail, text, role);
+        }
+    }
+
+    private async Task PublishNoteAsync(Task previous, string text, ChatRole role)
+    {
+        await previous.ConfigureAwait(false);
+        previous = Task.CompletedTask;
+        try
+        {
+            await this.RunOnForegroundAsync(() =>
             {
                 this.AddHistoryItem(new AgentChatHistoryItem
                 {
-                    Role = AgentChatHistoryItem.DiagnosticChatRole,
+                    Role = role,
                     Contents = [new TextContent(text)],
                     Timestamp = this.timeProvider.GetUtcNow(),
+                    IsTransient = true,
                 });
-            },
-            CancellationToken.None,
-            TaskCreationOptions.DenyChildAttach,
-            this.foregroundScheduler);
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (
+            this.cts.IsCancellationRequested && error.CancellationToken == this.cts.Token)
+        {
+        }
+        catch (Exception error)
+        {
+            lock (this.notePublicationGate) this.notePublicationFailures.Add(error);
+        }
+    }
+
+    internal async Task WaitForNotePublicationsAsync()
+    {
+        Task pending;
+        lock (this.notePublicationGate) pending = this.notePublicationTail;
+        await pending.ConfigureAwait(false);
+        Exception[] failures;
+        lock (this.notePublicationGate) failures = this.notePublicationFailures.ToArray();
+        if (failures.Length == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        if (failures.Length > 1) throw new AggregateException(failures);
     }
 
     /// <summary>
@@ -1120,15 +1616,24 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         bool writeToHistory = true)
     {
         ArgumentNullException.ThrowIfNull(item);
+        using var batch = AgentChatProjectionBatch.Begin();
+        if (!this.runningItems.Contains(item)) return;
 
         if (writeToHistory)
         {
-            // Snapshot before iterating: the foreground scheduler may concurrently modify
-            // item.Items via SyncItems, so enumeration without a snapshot can throw
-            // "Collection was modified; enumeration operation may not execute."
-            foreach (var historyItem in item.Items.ToArray())
+            var terminalTransfer = !this.History.HasIncrementalPromotion(item);
+            var snapshot = this.runningItemOperations.CapturePromotionSnapshot(item);
+            for (var index = 0; index < snapshot.Items.Length; index++)
             {
-                this.AddHistoryItem(historyItem);
+                var historyItem = snapshot.Items[index];
+                var promotion = snapshot.Promotions[index];
+                if (this.History.HasPromotion(item, promotion.Tokens.Message) ||
+                    item.AssistantRunId is not null &&
+                    this.History.ContainsReference(historyItem))
+                {
+                    continue;
+                }
+                this.AddHistoryItem(historyItem, promotion, terminalTransfer);
                 this.TurnCompleted?.Invoke(this, historyItem);
             }
         }
@@ -1163,6 +1668,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             {
                 Role = AgentChatHistoryItem.DiagnosticChatRole,
                 Contents = new AIContent[] { new TextContent(status) },
+                IsTransient = true,
                 Timestamp = this.timeProvider.GetUtcNow(),
             };
 
@@ -1209,26 +1715,47 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     /// all pending conflator dispatches have executed.
     /// </summary>
     public void PromoteItemsToHistory(AgentChatRunningItem runningItem, AgentChatHistoryItem[] items)
+        => this.PromoteItemsToHistory(runningItem, items, 0);
+
+    /// <summary>Promotes an explicitly addressed stable range without inferring message identity.</summary>
+    public void PromoteItemsToHistory(AgentChatRunningItem runningItem, AgentChatHistoryItem[] items,
+        int sourceStartIndex)
     {
         ArgumentNullException.ThrowIfNull(runningItem);
         ArgumentNullException.ThrowIfNull(items);
+        using var batch = AgentChatProjectionBatch.Begin();
 
         if (!this.runningItems.Contains(runningItem))
         {
             return;
         }
 
-        foreach (var historyItem in items)
+        if (runningItem.Items.Count == 0 && sourceStartIndex == 0)
         {
-            this.AddHistoryItem(historyItem);
+            foreach (var historyItem in items)
+            {
+                this.AddHistoryItem(historyItem);
+                this.TurnCompleted?.Invoke(this, historyItem);
+            }
+            return;
+        }
+        var promotions = this.runningItemOperations.CapturePromotions(runningItem, sourceStartIndex, items.Length);
+        for (var index = 0; index < items.Length; index++)
+        {
+            var historyItem = items[index];
+            var promotion = promotions[index];
+            if (this.History.HasPromotion(runningItem, promotion.Tokens.Message)) continue;
+            this.AddHistoryItem(historyItem, promotion);
             this.TurnCompleted?.Invoke(this, historyItem);
         }
     }
 
-    private void AddHistoryItem(AgentChatHistoryItem item)
+    private void AddHistoryItem(AgentChatHistoryItem item, AgentChatHistoryPromotion? promotion = null,
+        bool terminalTransfer = false)
     {
         this.lastUpdatedAt = this.timeProvider.GetUtcNow().UtcDateTime;
-        this.History.Add(item);
+        if (promotion is null) this.History.Add(item);
+        else this.History.AddPromoted([item], [promotion], terminalTransfer);
     }
 
     private void AppendUserMessagesToHistory(IReadOnlyList<ChatMessage> requestMessages)
@@ -1314,11 +1841,28 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
     public object? GetService(Type serviceType)
     {
+        if (serviceType == typeof(IAgentExecutionActivitySource))
+        {
+            var owner = this;
+            while (owner.parentAgent is not null) owner = owner.parentAgent;
+            if (owner.copilotSdkClient is { } sdk)
+                return this.subAgentChatClientSource is { } child
+                    ? sdk.ExecutionActivity.ForAgent(child.AgentId) : sdk.ExecutionActivity;
+        }
+        if (serviceType == typeof(IAgentChatPresentationSource))
+            return this.PresentationSource;
+        if (serviceType == typeof(IAgentDisplayHistorySource))
+            return this.displayHistorySource;
         if (serviceType == typeof(ISubAgentTable))
             return this;
         return this.chatClientAgent?.GetService(serviceType)
             ?? this.request.AgentServices?.GetService(serviceType);
     }
+
+    private readonly TaskCompletionSource<(string? SessionId, Exception? Failure)> displaySession =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly IAgentDisplayHistorySource? displayHistorySource;
+    internal AgentChatPresentationSource? PresentationSource { get; }
 
     /// <inheritdoc/>
     public ISubAgentChat? TryGet(string agentId)
@@ -1373,7 +1917,21 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             }
         }
 
-        var chatClient = new SubAgentChatClient(agentId, subAgentDefinition.Name ?? agentId, subAgentDefinition.Description ?? string.Empty, this.timeProvider);
+        // SDK children execute in the spawning runtime, not a separately resolved chat client.
+        // Capture that runtime's context before the child's autonomous stream can begin.
+        var chatClient = new SubAgentChatClient(agentId, subAgentDefinition.Name ?? agentId,
+            subAgentDefinition.Description ?? string.Empty, this.timeProvider,
+            new AgentDocumentOrigin(this.DocumentWorkingDirectory, this.IsLocalDocumentFileSystem,
+                this.DocumentOwnerProfileId, Environment.MachineName));
+        var parentLoggerFactory = this.request.AgentServices?.LoggerFactory;
+        var childServices = parentLoggerFactory is null
+            ? null
+            : new AgentServices
+            {
+                LoggerFactory = parentLoggerFactory is ISessionScopedLoggerFactory scopedFactory
+                    ? scopedFactory.CreateChildSessionFactory()
+                    : parentLoggerFactory,
+            };
 
         // Fix for issue #913: without ForegroundScheduler the child chat falls back to its own
         // ConcurrentExclusiveSchedulerPair, so every "foreground" mutation (UpdateRunningItem,
@@ -1387,6 +1945,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             () => AgentChat.CreateAsync(new InternalCreateAgentChatRequest
             {
                 AgentDefinition = subAgentDefinition,
+                AgentServices = childServices,
                 ConfiguredStore = this.request.ConfiguredStore,
                 ClientOverride = chatClient,
                 DisplayNameOverride = subAgentDefinition.Name ?? agentId,
@@ -1394,12 +1953,14 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 ForegroundScheduler = this.foregroundScheduler,
                 CancellationToken = cancellationToken,
                 TimeProvider = this.timeProvider,
+                DisposalTimeProvider = this.disposalTimeProvider,
             }),
             cancellationToken,
             TaskCreationOptions.DenyChildAttach,
             this.foregroundScheduler).Unwrap();
         childChat.agentId = agentId;
         childChat.parentAgent = this;
+        childChat.PublishInformation();
 
         AgentChat? toDispose = null;
         ISubAgentChat result;
@@ -1425,7 +1986,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         }
 
         await Task.Factory.StartNew(
-            () => this.subAgentItems.Add(childChat),
+            () => { lock (this.subAgentItemsLock) this.subAgentItems.Add(childChat); },
             CancellationToken.None,
             TaskCreationOptions.DenyChildAttach,
             this.foregroundScheduler);
@@ -1433,7 +1994,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         var parentSessionId = this.agentSessionId;
         var childSessionId = childChat.AgentSessionId;
 
-        await this.request.ConfiguredStore.StoreAsync(
+        await this.persistenceStore.StoreAsync(
             new StoreRequestAgent
             {
                 Agent = new PersistedAgent
@@ -1460,32 +2021,47 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         if (string.IsNullOrEmpty(agentChat.agentId))
         {
             agentChat.agentId = agentChat.AgentSessionId;
+            agentChat.PublishInformation();
         }
 
         var sessionId = new AgentSessionId(agentChat.AgentSessionId);
         var factory = this.request.AgentServices?.RunningAgentChatFactory as IRunningAgentChatFactory;
         var subAgent = new SubAgent(sessionId, agentChat, factory);
 
-        lock (this.subAgentsLock)
+        lock (this.queueManager.SyncRoot)
         {
-            if (this.subAgentTableMap.ContainsKey(agentChat.AgentSessionId))
+            this.queueManager.ThrowIfViewerClosed();
+            lock (this.subAgentsLock)
             {
-                throw new InvalidOperationException(
-                    $"A sub-agent with session ID '{agentChat.AgentSessionId}' is already registered.");
-            }
+                if (this.subAgentTableMap.ContainsKey(agentChat.AgentSessionId))
+                {
+                    throw new InvalidOperationException(
+                        $"A sub-agent with session ID '{agentChat.AgentSessionId}' is already registered.");
+                }
 
-            this.subAgentTableMap[agentChat.AgentSessionId] = subAgent;
+                this.subAgentTableMap[agentChat.AgentSessionId] = subAgent;
+            }
         }
 
-        _ = Task.Factory.StartNew(
-            () => this.subAgentItems.Add(subAgent),
+        var publication = Task.Factory.StartNew(
+            () => { lock (this.subAgentItemsLock) this.subAgentItems.Add(subAgent); },
             CancellationToken.None,
             TaskCreationOptions.DenyChildAttach,
             this.foregroundScheduler);
+        _ = this.ObserveSubAgentPublicationAsync(publication);
 
         await this.request.ConfiguredStore.AddSubAgentLinkAsync(this.agentSessionId, agentChat.AgentSessionId);
 
         return subAgent;
+    }
+
+    private async Task ObserveSubAgentPublicationAsync(Task publication)
+    {
+        try { await publication.ConfigureAwait(false); }
+        catch (Exception error)
+        {
+            this.logger.LogError(error, "Registered child collection publication failed.");
+        }
     }
 
     public void SetAgentSessionId(string agentSessionId)
@@ -1509,6 +2085,37 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     internal void SetCompletionState(AgentChatCompletionState state)
         => this.SetCompletionState(state, preserveLastUpdatedAt: false);
 
+    internal void ApplySubAgentLifecycleState(ApplySubAgentStateRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var version = Interlocked.Increment(ref this.lifecycleProjectionVersion);
+        var state = CopilotSubAgentLifecycleStore.ToCompletionState(request.State);
+        _ = Task.Factory.StartNew(
+            () =>
+            {
+                if (version == Volatile.Read(ref this.lifecycleProjectionVersion))
+                    this.SetCompletionState(state, preserveLastUpdatedAt: false, request.State);
+            },
+            CancellationToken.None,
+            TaskCreationOptions.DenyChildAttach,
+            this.foregroundScheduler);
+    }
+
+    internal void RequestHostedFollowUp()
+    {
+        if (this.acceptsUserInput) return;
+        var version = Volatile.Read(ref this.lifecycleProjectionVersion);
+        _ = Task.Factory.StartNew(async () =>
+        {
+            Task? previous;
+            lock (this.processingStateLock) previous = this.activeTurnCompletion?.Task;
+            if (previous is not null) await previous.ConfigureAwait(false);
+            if (version == Volatile.Read(ref this.lifecycleProjectionVersion))
+                this.ApplySubAgentLifecycleState(new(this.AgentSessionId, CopilotSubAgentLifecycleLayer.Session, "running"));
+            this.StartProcessingLoop();
+        }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, this.foregroundScheduler).Unwrap();
+    }
+
     /// <summary>
     /// Sets the sub-agent completion-state override.
     /// </summary>
@@ -1522,8 +2129,17 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     /// </param>
     internal void SetCompletionState(
         AgentChatCompletionState state,
-        bool preserveLastUpdatedAt)
+        bool preserveLastUpdatedAt,
+        string? lifecycleState = null)
     {
+        var normalized = lifecycleState ?? (this.subAgentLifecycleState is { } existing
+            && CopilotSubAgentLifecycleStore.ToCompletionState(existing) == state ? existing
+            : state == AgentChatCompletionState.Running ? "running"
+            : state == AgentChatCompletionState.Failed ? "failed"
+            : state == AgentChatCompletionState.Unknown ? "unknown" : "completed");
+        if (!preserveLastUpdatedAt && this.subAgentLifecycleState != normalized)
+            this.QueueLifecyclePersistence(this.agentSessionId, normalized);
+        this.subAgentLifecycleState = normalized;
         // #1128: Idempotent — bail if the override is already at the requested state so
         // repeated calls (e.g. from restore + a stray terminal event) don't re-fire the
         // completion notification and cause duplicate UI updates.
@@ -1551,6 +2167,32 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             this.foregroundScheduler);
     }
 
+    private void QueueLifecyclePersistence(string childSessionId, string state)
+    {
+        lock (this.lifecyclePersistenceGate)
+        {
+            var previous = this.lifecyclePersistence;
+            this.lifecyclePersistence = PersistAsync();
+            async Task PersistAsync()
+            {
+                await previous.ConfigureAwait(false);
+                await this.persistenceStore.StoreAsync(new()
+                {
+                    Agent = new()
+                    {
+                        AgentSessionId = childSessionId, SubAgentLifecycleState = state,
+                        LastUpdatedUtc = this.timeProvider.GetUtcNow().UtcDateTime,
+                    },
+                }).ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal Task WaitForLifecyclePersistenceAsync()
+    {
+        lock (this.lifecyclePersistenceGate) return this.lifecyclePersistence;
+    }
+
     private async Task RestoreSubAgentsAsync(CancellationToken cancellationToken)
     {
         var childIds = await this.request.ConfiguredStore.ReadSubAgentChildIdsAsync(
@@ -1571,122 +2213,159 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 "for chats created through the factory; construct this chat through IAgentChatFactory " +
                 "or supply an explicit RunningAgentChatFactory in AgentServices.");
 
-        foreach (var childId in childIds)
-        {
-            var stub = new SubAgent(childId, factory);
-            lock (this.subAgentsLock)
-            {
-                this.subAgentTableMap[childId.Value] = stub;
-            }
-            // #1459: The observable-collection Add runs on the foreground scheduler, so it is
-            // fire-and-forget from the restore path's perspective. Track it under a lock (mirroring
-            // restoredSubAgentTerminalTasks) so callers can await restore completion deterministically;
-            // otherwise the Add can still be pending when a caller reads SubAgents.Count, observing 0.
-            var addTask = Task.Factory.StartNew(
-                () => this.subAgentItems.Add(stub),
-                CancellationToken.None,
-                TaskCreationOptions.DenyChildAttach,
-                this.foregroundScheduler);
-            lock (this.restoredSubAgentAddTasksLock)
-            {
-                this.restoredSubAgentAddTasks.Add(addTask);
-            }
+        var stubs = childIds.Select(childId => new SubAgent(childId, factory)).ToArray();
 
-            // #1128: A reloaded sub-agent's SDK run is no longer executing, so no terminal
-            // Complete/Fail event will ever arrive to move it out of the default Running
-            // state; the UI would otherwise show a perpetual pulsating brain / running
-            // marker. Materialise the child eagerly, hold the lease for the lifetime of the
-            // parent chat (so subsequent lease acquisitions — e.g. AgentViewModel's
-            // AddSubAgentSlotLazy — see the same AgentChat with the terminal override
-            // already applied), and force it Succeeded via SetCompletionState (which now
-            // raises CompletionStateChanged on the child's foreground scheduler).
-            var terminalTask = this.MarkRestoredSubAgentTerminalAsync(stub, cancellationToken);
-            lock (this.restoredSubAgentTerminalTasksLock)
+        cancellationToken.ThrowIfCancellationRequested();
+        foreach (var stub in stubs)
+        {
+            var persisted = await this.request.ConfiguredStore.RestoreAsync(
+                new RestoreRequest { AgentSessionId = stub.SessionId.Value }, cancellationToken);
+            var state = persisted?.SubAgentLifecycleState;
+            if (state is null) stub.SetRestoredCompletionState(AgentChatCompletionState.Succeeded);
+            else stub.SetRestoredLifecycleState(state == "running" ? "unknown" : state);
+            stub.LifecycleObservedAt = persisted?.LastUpdatedUtc is { } updated
+                ? new DateTimeOffset(DateTime.SpecifyKind(updated, DateTimeKind.Utc)) : null;
+            stub.PersistLifecycleState = value => this.QueueLifecyclePersistence(stub.SessionId.Value, value);
+        }
+
+        lock (this.subAgentsLock)
+        {
+            foreach (var stub in stubs)
             {
-                this.restoredSubAgentTerminalTasks.Add(terminalTask);
+                this.subAgentTableMap[stub.SessionId.Value] = stub;
             }
         }
+
+        // RestoreSubAgentsAsync is invoked by RunSessionInitAsync on the foreground scheduler.
+        // Publish the complete prepared snapshot here rather than queuing detached Add operations:
+        // once AgentChat.CreateAsync completes, SubAgents is authoritative and no stale callback can
+        // mutate it after cancellation, disposal, or replacement.
+        foreach (var stub in stubs)
+        {
+            lock (this.subAgentItemsLock) this.subAgentItems.Add(stub);
+            this.copilotSdkClient?.RegisterRestoredSubAgent(stub);
+        }
     }
-
-    private readonly List<Task> restoredSubAgentTerminalTasks = new();
-    private readonly object restoredSubAgentTerminalTasksLock = new();
-
-    private readonly List<Task> restoredSubAgentAddTasks = new();
-    private readonly object restoredSubAgentAddTasksLock = new();
 
     /// <summary>
-    /// Test-only: awaits completion of every fire-and-forget task queued by
-    /// <see cref="RestoreSubAgentsAsync"/> — both the "mark restored sub-agent terminal"
-    /// tasks (#1128) and the foreground-scheduler <c>subAgentItems.Add</c> tasks (#1459).
-    /// Enables deterministic verification of the restore transition (including that
-    /// <see cref="SubAgents"/> is fully populated) without polling.
+    /// Completes when initialization has atomically published the restored session and child-chat
+    /// state, or preserves the initialization failure/cancellation. Consumers that receive an
+    /// instance through the construction hook can use this as the lifecycle handshake. This is the
+    /// same task returned by <see cref="CreateAsync(InternalCreateAgentChatRequest, Action{AgentChat}?)"/>
+    /// rather than a separately faultable readiness signal.
     /// </summary>
-    internal Task WaitForRestoredSubAgentsMarkedTerminalAsync()
-    {
-        Task[] terminalTasks;
-        lock (this.restoredSubAgentTerminalTasksLock)
-        {
-            terminalTasks = this.restoredSubAgentTerminalTasks.ToArray();
-        }
+    internal Task RestoreCompleted => this.creationTask ?? Task.CompletedTask;
 
-        Task[] addTasks;
-        lock (this.restoredSubAgentAddTasksLock)
-        {
-            addTasks = this.restoredSubAgentAddTasks.ToArray();
-        }
-
-        return Task.WhenAll(terminalTasks.Concat(addTasks));
-    }
-
-    private Task MarkRestoredSubAgentTerminalAsync(
-        SubAgent stub,
+    private static AgentChatHistoryItem[] PrepareInitialHistory(
+        IReadOnlyList<ChatMessage> initialMessages,
         CancellationToken cancellationToken)
     {
-        // #1186: Previously this method acquired a full lease on the child stub
-        // (SubAgent.AcquireLeaseAsync -> AgentChatFactory.GetAsync -> full
-        // AgentChat.CreateAsync -> AgentChat.InitializeAsync -> AgentFactory.CreateChatClientAsync)
-        // just to flip the terminal completion state. For hosted Copilot sub-agents whose
-        // persisted AgentDefinition was empty (Model == null), CreateChatClientAsync's
-        // null-model guard threw "Agent definition does not specify a model.", faulting
-        // the whole restore path and hanging the startup splash indefinitely.
-        //
-        // Restored sub-agents are receive-only stubs whose SDK run is long gone, so we do
-        // not need a real IChatClient or a validated model to represent their terminal
-        // state. Record the override on the stub itself; SubAgent.AcquireLeaseAsync applies
-        // it lazily when (and only when) a caller — e.g. AgentViewModel's
-        // AddSubAgentSlotLazy — actually needs the child materialised. In the meantime,
-        // IRunningSubAgent.CompletionState surfaces the restored state directly, so the
-        // pulsating-brain / running marker never appears for a reloaded terminal child.
-        _ = cancellationToken; // no I/O; nothing to cancel
-        stub.SetRestoredCompletionState(AgentChatCompletionState.Succeeded);
-        return Task.CompletedTask;
-    }
-
-    private void LoadInitialHistory(IReadOnlyList<ChatMessage>? initialMessages)
-    {
-        if (initialMessages is null || initialMessages.Count == 0)
+        var history = new AgentChatHistoryItem[initialMessages.Count];
+        for (var index = 0; index < initialMessages.Count; index++)
         {
-            return;
-        }
-
-        foreach (var message in initialMessages)
-        {
-            this.AddHistoryItem(new AgentChatHistoryItem
+            cancellationToken.ThrowIfCancellationRequested();
+            var message = initialMessages[index];
+            history[index] = new AgentChatHistoryItem
             {
                 Role = message.Role,
                 Contents = message.Contents.ToArray(),
                 Timestamp = message.CreatedAt,
-            });
+                AssistantRunId = message.AdditionalProperties?.TryGetValue(
+                    StreamingPersistenceMiddleware.AssistantRunIdProperty, out var runId) == true
+                    ? runId?.ToString() : null,
+                DocumentOrigin = AgentDocumentOrigin.Read(message),
+            };
         }
+        return history;
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref this.disposeStarted, 1) != 0)
+        await this.DisposeAsyncCore(markTerminal: true, propagateExistingFailure: false).ConfigureAwait(false);
+    }
+
+    public async Task TerminateAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        try
         {
+            await this.cts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref this.disposeStarted) != 0)
+        {
+        }
+        AgentChat[] children;
+        lock (this.subAgentsLock)
+            children = this.subAgentMap.Values.Select(value => value.Chat)
+                .Concat(this.subAgentTableMap.Values.Select(value => value.AgentChat).OfType<AgentChat>())
+                .Where(child => !ReferenceEquals(child, this)).Distinct().ToArray();
+        Exception? descendantFailure = null;
+        try
+        {
+            await Task.WhenAll(children.Select(child => child.TerminateAsync(ct))).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            descendantFailure = error;
+        }
+
+        Exception? cleanupFailure = null;
+        try
+        {
+            await this.DisposeAsyncCore(markTerminal: descendantFailure is null).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            cleanupFailure = error;
+        }
+
+        if (descendantFailure is null)
+        {
+            if (cleanupFailure is not null)
+                ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
             return;
         }
 
+        if (cleanupFailure is not null)
+            throw new AggregateException(descendantFailure, cleanupFailure);
+        ExceptionDispatchInfo.Capture(descendantFailure).Throw();
+    }
+
+    private async ValueTask DisposeAsyncCore(bool markTerminal, bool propagateExistingFailure = true)
+    {
+        if (Interlocked.Exchange(ref this.disposeStarted, 1) != 0)
+        {
+            await this.disposalFinished.Task.ConfigureAwait(propagateExistingFailure
+                ? ConfigureAwaitOptions.None
+                : ConfigureAwaitOptions.SuppressThrowing);
+            return;
+        }
+
+        await this.CompleteDisposalAsync(awaitCreation: true, markTerminal).ConfigureAwait(false);
+    }
+
+    private async Task CompleteDisposalAsync(bool awaitCreation, bool markTerminal)
+    {
+        try
+        {
+            await this.DisposeCoreAsync(awaitCreation).ConfigureAwait(false);
+            if (markTerminal)
+                Volatile.Write(ref this.disposalCompleted, 1);
+            this.disposalFinished.TrySetResult();
+        }
+        catch (Exception error)
+        {
+            this.disposalFinished.TrySetException(error);
+            await this.disposalFinished.Task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw;
+        }
+    }
+
+    private readonly TaskCompletionSource disposalFinished =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private async Task DisposeCoreAsync(bool awaitCreation)
+    {
         var failures = new List<Exception>();
         this.commonInputQueues.Dispose();
 
@@ -1695,9 +2374,39 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             this.modelClient.ModelChanged -= this.OnModelChanged;
         }
 
+        // Let an in-flight turn consume its terminal update before cancelling the stream token.
+        // The bound preserves prompt disposal when a provider never reports completion.
+        Task? activeTurn;
+        lock (this.processingStateLock)
+        {
+            activeTurn = this.activeTurnCompletion?.Task;
+        }
+
+        if (!this.cts.IsCancellationRequested && activeTurn is { IsCompleted: false })
+        {
+            try
+            {
+                await activeTurn.WaitAsync(DisposeDrainTimeout, this.disposalTimeProvider);
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+
         try
         {
             await this.cts.CancelAsync();
+        }
+        catch (Exception error)
+        {
+            failures.Add(error);
+        }
+        try
+        {
+            if (awaitCreation && this.creationTask is { } creation)
+            {
+                await creation.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
         }
         catch (Exception error)
         {
@@ -1715,6 +2424,13 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             failures.Add(error);
         }
 
+        await this.initialization.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Task[] pendingServers;
+        lock (this.toolsLock)
+            pendingServers = this.mcpInitializationTasks.Values.ToArray();
+        await Task.WhenAll(pendingServers).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        try { await this.WaitForNotePublicationsAsync().ConfigureAwait(false); }
+        catch (Exception error) { failures.Add(error); }
         this.cts.Dispose();
         List<IAsyncDisposable> resourcesToDispose;
         lock (this.ownedResourcesLock)
@@ -1754,6 +2470,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             }
         }
 
+        try { await this.WaitForLifecyclePersistenceAsync().ConfigureAwait(false); }
+        catch (Exception error) { failures.Add(error); }
         if (failures.Count != 0)
         {
             throw new AggregateException("Agent chat resource cleanup failed.", failures);
@@ -1779,57 +2497,67 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         }
     }
 
-    // Conflates streaming partial-response updates. Every update is appended to the accumulating
-    // list so the accumulator is always complete, but at most one coalesce runs at a time. When a
-    // coalesce finishes, the next one reads the latest accumulated state, so intermediate frames are
-    // skipped while the final frame is always processed. Coalescing the accumulated updates into chat
-    // messages is inherently O(n) per update (O(n^2) over a run), so the list is built on a background
-    // task; the running-item population then runs as a separate task on the captured foreground
-    // scheduler (the UI thread in production), so the UI-bound collections are only mutated there.
-    // To minimise downstream collection churn, CoalesceAsync re-uses the cached AgentChatHistoryItem
-    // reference from the previous frame whenever an item's content is structurally unchanged.  This
-    // lets SyncItems' reference-equality guard suppress Replace notifications (and the HTML re-render
-    // work they would trigger) for every item that did not actually change in this streaming tick.
+    internal long StreamingAcceptedUpdates { get; private set; }
+    internal StreamingPersistenceMiddleware? StreamingPersistence => this.client as StreamingPersistenceMiddleware;
+    internal Func<Task>? BeforeStreamingBatchCaptureAsync { get; set; }
+    internal Func<Task>? AfterStreamingUpdateAcceptedAsync { get; set; }
+    internal long StreamingContentVisits { get; private set; }
+    private long streamingCapturedInputBytes;
+    internal long StreamingCapturedInputBytes => Volatile.Read(ref this.streamingCapturedInputBytes);
+    private long streamingFullViewMaterializations;
+    internal long StreamingFullViewMaterializations => Volatile.Read(ref this.streamingFullViewMaterializations);
+
+    // The single consumer advances only newly accepted, owned updates. Immutable append views
+    // retain old message contents without copying the growing call prefix on each provider tick.
     private sealed class PartialResponseConflator
     {
         private readonly AgentChat owner;
         private readonly AgentChatRunningItem runningItem;
+        private readonly string assistantRunId;
         private readonly TaskScheduler foregroundScheduler;
-        private readonly List<AgentResponseUpdate> updates = new();
-        private readonly List<(int AfterUpdateCount, AgentChatHistoryItem Item)> interstitials = new();
+        private readonly Queue<(AgentResponseUpdate? Update, AgentChatHistoryItem? Interstitial, bool DiagnosticFallback)> updates = new();
+        private readonly AgentResponseUpdateCoalescer.Accumulator accumulator;
         private readonly object gate = new();
         private long version;
         private long processedVersion;
         private bool workerRunning;
         private Task worker = Task.CompletedTask;
-        private AgentChatHistoryItem[] cachedItems = [];
+        private AgentChatHistoryItem? placeholder;
+        private MessageOccurrence placeholderOccurrence;
+        private long revision;
+        private bool lastIsToolResult;
         private int promotedCount;
+        private bool hasDiagnostic;
 
-        public PartialResponseConflator(AgentChat owner, AgentChatRunningItem runningItem)
+        private readonly AgentDocumentOrigin documentOrigin;
+
+        public PartialResponseConflator(AgentChat owner, AgentChatRunningItem runningItem, string assistantRunId)
         {
             this.owner = owner;
             this.runningItem = runningItem;
+            this.assistantRunId = assistantRunId;
             this.foregroundScheduler = owner.foregroundScheduler;
+            runningItem.AssistantRunId = this.assistantRunId;
+            this.documentOrigin = new AgentDocumentOrigin(owner.DocumentWorkingDirectory, owner.IsLocalDocumentFileSystem,
+                owner.DocumentOwnerProfileId, Environment.MachineName);
+            this.accumulator = new(owner.timeProvider, item => item.AssistantRunId is null && item.Role != ChatRole.User
+                ? item with { AssistantRunId = this.assistantRunId, DocumentOrigin = this.documentOrigin }
+                : item, () => Interlocked.Increment(ref owner.streamingFullViewMaterializations));
+            if (runningItem.Items.Count == 1 && runningItem.Items[0].Role == ChatRole.Assistant &&
+                runningItem.Items[0].Contents.Count == 0)
+            {
+                this.placeholder = runningItem.Items[0];
+                this.placeholderOccurrence = runningItem.OwnedItems.OccurrenceAt(0);
+                this.accumulator.ReserveNextMessage(this.placeholderOccurrence);
+            }
+            (owner.client as StreamingPersistenceMiddleware)?.SetAssistantRunId(this.assistantRunId, this.documentOrigin);
         }
 
         public void Notify(AgentResponseUpdate update)
         {
-            bool startWorker = false;
-            lock (this.gate)
-            {
-                this.updates.Add(update);
-                this.version++;
-                if (!this.workerRunning)
-                {
-                    this.workerRunning = true;
-                    startWorker = true;
-                }
-            }
-
-            if (startWorker)
-            {
-                this.worker = this.RunWorkerAsync();
-            }
+            var captured = AgentChatPayloadCapture.Capture(update);
+            Interlocked.Add(ref this.owner.streamingCapturedInputBytes, captured.Bytes);
+            this.Enqueue(captured.Value, null, diagnosticFallback: false);
         }
 
         /// <summary>
@@ -1839,22 +2567,25 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         /// where it was sent to the agent.
         /// </summary>
         internal void InjectInterstitialAfterCurrentUpdates(AgentChatHistoryItem item)
+            => this.Enqueue(null, AgentChatPayloadCapture.CaptureMessage(item).Value, diagnosticFallback: false);
+
+        internal void InjectTerminalDiagnostic(AgentChatHistoryItem item)
+            => this.Enqueue(null, AgentChatPayloadCapture.CaptureMessage(item with
+            {
+                AssistantRunId = this.assistantRunId, DocumentOrigin = this.documentOrigin,
+            }).Value, diagnosticFallback: true);
+
+        private void Enqueue(AgentResponseUpdate? update, AgentChatHistoryItem? interstitial, bool diagnosticFallback)
         {
-            bool startWorker = false;
             lock (this.gate)
             {
-                this.interstitials.Add((this.updates.Count, item));
+                this.updates.Enqueue((update, interstitial, diagnosticFallback));
                 this.version++;
                 if (!this.workerRunning)
                 {
                     this.workerRunning = true;
-                    startWorker = true;
+                    this.worker = Task.Run(this.RunWorkerAsync);
                 }
-            }
-
-            if (startWorker)
-            {
-                this.worker = this.RunWorkerAsync();
             }
         }
 
@@ -1870,34 +2601,45 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             }
 
             await workerTask;
+            await this.owner.History.WaitForProjectionCapacityAsync().WaitAsync(this.owner.cts.Token);
 
             // After the worker finishes all queued versions, the last active item (if any) is now
             // stable. Promote remaining items and clear the running item.
-            var finalItems = this.cachedItems;
+            var finalItems = this.placeholder is null || this.accumulator.Items.Count == 0
+                ? this.accumulator.Items.ToArray()
+                : [.. this.accumulator.Items, this.placeholder];
             if (this.promotedCount < finalItems.Length)
             {
                 var toPromote = finalItems[this.promotedCount..];
-                await Task.Factory.StartNew(
-                    () => this.owner.PromoteItemsToHistory(this.runningItem, toPromote),
-                    CancellationToken.None,
-                    TaskCreationOptions.DenyChildAttach,
-                    this.foregroundScheduler);
+                await this.owner.RunOnForegroundAsync(
+                    () =>
+                    {
+                        using var batch = AgentChatProjectionBatch.Begin();
+                        this.owner.PromoteItemsToHistory(this.runningItem, toPromote, this.promotedCount);
+                        this.owner.UpdateRunningItem(this.runningItem, []);
+                        return Task.CompletedTask;
+                    },
+                    CancellationToken.None, this.owner.cts.Token);
                 this.promotedCount = finalItems.Length;
+                await this.owner.History.WaitForProjectionCapacityAsync().WaitAsync(this.owner.cts.Token);
             }
 
-            await Task.Factory.StartNew(
-                () => this.owner.UpdateRunningItem(this.runningItem, []),
-                CancellationToken.None,
-                TaskCreationOptions.DenyChildAttach,
-                this.foregroundScheduler);
+            await this.owner.RunOnForegroundAsync(
+                () =>
+                {
+                    this.owner.UpdateRunningItem(this.runningItem, []);
+                    return Task.CompletedTask;
+                }, CancellationToken.None, this.owner.cts.Token);
+            await this.owner.History.WaitForProjectionCapacityAsync().WaitAsync(this.owner.cts.Token);
         }
 
         private async Task RunWorkerAsync()
         {
             while (true)
             {
-                AgentResponseUpdate[] snapshot;
-                (int AfterUpdateCount, AgentChatHistoryItem Item)[] interstitialSnapshot;
+                if (this.owner.BeforeStreamingBatchCaptureAsync is { } beforeCapture)
+                    await beforeCapture().ConfigureAwait(false);
+                (AgentResponseUpdate? Update, AgentChatHistoryItem? Interstitial, bool DiagnosticFallback)[] pending;
                 long targetVersion;
                 lock (this.gate)
                 {
@@ -1908,128 +2650,84 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                     }
 
                     targetVersion = this.version;
-                    snapshot = this.updates.ToArray();
-                    interstitialSnapshot = [..this.interstitials];
+                    pending = this.updates.ToArray();
+                    this.updates.Clear();
                 }
 
-                // Capture the current cached items before the background task so that the
-                // background work does not race with a foreground assignment to cachedItems.
-                var previousItems = this.cachedItems;
-
-                // Build the chat history items on a background task (does not touch the foreground).
-                var chatHistoryItems = await Task.Run(() => CoalesceAsync(snapshot, previousItems, interstitialSnapshot, this.owner.timeProvider));
-
-                // Store the newly-coalesced result so the next cycle can reuse stable references.
-                this.cachedItems = chatHistoryItems;
-
-                // Items 0..stableCount-1 are stable (the last item is still receiving tokens).
-                // Promote any not yet promoted to History.
-                var stableCount = chatHistoryItems.Length > 1 ? chatHistoryItems.Length - 1 : 0;
-                if (stableCount > this.promotedCount)
+                var changes = await Task.Run(() =>
                 {
-                    var toPromote = chatHistoryItems[this.promotedCount..stableCount];
-                    await Task.Factory.StartNew(
-                        () => this.owner.PromoteItemsToHistory(this.runningItem, toPromote),
-                        CancellationToken.None,
-                        TaskCreationOptions.DenyChildAttach,
-                        this.foregroundScheduler);
-                    this.promotedCount = stableCount;
-                }
+                    var changed = new List<RunningMessageDelta>();
+                    foreach (var (update, interstitial, diagnosticFallback) in pending)
+                    {
+                        if (diagnosticFallback && this.hasDiagnostic) continue;
+                        if (diagnosticFallback) this.lastIsToolResult = false;
+                        if (update is not null)
+                            this.lastIsToolResult = update.Contents.OfType<ToolResultContent>().Any();
+                        var delta = interstitial is not null
+                            ? this.accumulator.AppendItem(interstitial)
+                            : this.accumulator.Append(update!);
+                        if (delta is not null)
+                        {
+                            this.hasDiagnostic |= delta.Item?.Role == AgentChatHistoryItem.DiagnosticChatRole;
+                            if (delta.Kind == RunningMessageChangeKind.Append && this.placeholder is not null)
+                            {
+                                delta = delta with { Kind = RunningMessageChangeKind.Replace };
+                                this.placeholder = null;
+                            }
+                            changed.Add(delta);
+                        }
+                    }
+                    if (this.lastIsToolResult && this.placeholder is null)
+                    {
+                        this.placeholderOccurrence = this.accumulator.ReserveNextMessage();
+                        this.placeholder = new AgentChatHistoryItem
+                        {
+                            Role = ChatRole.Assistant,
+                            AssistantRunId = this.assistantRunId,
+                            DocumentOrigin = this.documentOrigin,
+                            Timestamp = this.owner.timeProvider.GetUtcNow(),
+                        };
+                        changed.Add(new(this.placeholderOccurrence, RunningMessageChangeKind.Append,
+                            this.accumulator.Items.Count, -1, this.placeholder, []));
+                    }
+                    else if (!this.lastIsToolResult && this.placeholder is not null)
+                    {
+                        changed.Add(new(this.placeholderOccurrence, RunningMessageChangeKind.Remove,
+                            this.accumulator.Items.Count, -1, null, []));
+                        this.placeholder = null;
+                        this.accumulator.RetireReservedMessage();
+                    }
+                    return changed;
+                });
+                this.owner.StreamingAcceptedUpdates += pending.Count(item => item.Update is not null);
+                this.owner.StreamingContentVisits += pending.Sum(item => item.Update?.Contents.Count ?? 0);
 
-                // Populate the running item with only the active tail on the foreground scheduler
-                // so the UI-bound collection is only ever mutated there.
-                await Task.Factory.StartNew(
-                    () => this.owner.UpdateRunningItem(this.runningItem, chatHistoryItems[this.promotedCount..]),
-                    CancellationToken.None,
-                    TaskCreationOptions.DenyChildAttach,
-                    this.foregroundScheduler);
+                // A role/author/message or steering boundary seals a segment. A tool result alone
+                // does not seal a same-message segment which a subsequent provider delta can extend.
+                var stableCount = this.accumulator.StableCount;
+                var toPromote = stableCount > this.promotedCount
+                    ? this.accumulator.Items.Skip(this.promotedCount).Take(stableCount - this.promotedCount).ToArray() : [];
+                var envelope = new RunningDeltaEnvelope(this.revision, ++this.revision, changes);
+
+                // Keep the full assistant run visible in the running region even when its stable
+                // prefix is already in History. The HTML projection suppresses that prefix in
+                // History until the run ends, so tool groups never split across DOM containers.
+                await this.owner.History.WaitForProjectionCapacityAsync().WaitAsync(this.owner.cts.Token);
+                await this.owner.RunOnForegroundAsync(
+                    () =>
+                    {
+                        using var batch = AgentChatProjectionBatch.Begin();
+                        this.owner.runningItemOperations.ApplyDeltas(this.runningItem, envelope);
+                        this.owner.PromoteItemsToHistory(this.runningItem, toPromote, this.promotedCount);
+                        return Task.CompletedTask;
+                    },
+                    CancellationToken.None, this.owner.cts.Token);
+                this.promotedCount = Math.Max(this.promotedCount, stableCount);
+                await this.owner.History.WaitForProjectionCapacityAsync().WaitAsync(this.owner.cts.Token);
 
                 lock (this.gate)
                 {
                     this.processedVersion = targetVersion;
-                }
-            }
-        }
-
-        private static async Task<AgentChatHistoryItem[]> CoalesceAsync(
-            AgentResponseUpdate[] snapshot,
-            AgentChatHistoryItem[] previous,
-            (int AfterUpdateCount, AgentChatHistoryItem Item)[] interstitials,
-            TimeProvider timeProvider)
-        {
-            AgentChatHistoryItem[] newItems;
-
-            if (interstitials.Length == 0)
-            {
-                // Fast path: no interstitials, single pass.
-                newItems = await CoalesceSegmentAsync(snapshot, timeProvider);
-            }
-            else
-            {
-                // Interstitials mark "inject this item after the first N streaming updates."
-                // Split the snapshot at each boundary, coalesce each segment independently,
-                // then interleave the injected items so they appear at the right position.
-                var result = new List<AgentChatHistoryItem>();
-                int segStart = 0;
-
-                foreach (var (afterCount, item) in interstitials.OrderBy(static x => x.AfterUpdateCount))
-                {
-                    int segEnd = Math.Min(afterCount, snapshot.Length);
-                    if (segEnd > segStart)
-                    {
-                        result.AddRange(await CoalesceSegmentAsync(snapshot[segStart..segEnd], timeProvider));
-                    }
-
-                    result.Add(item);
-                    segStart = segEnd;
-                }
-
-                // Tail: remaining updates after the last interstitial.
-                if (segStart < snapshot.Length)
-                {
-                    result.AddRange(await CoalesceSegmentAsync(snapshot[segStart..], timeProvider));
-                }
-
-                newItems = result.ToArray();
-            }
-
-            // Add a blank assistant placeholder if the full snapshot ends with a tool result,
-            // indicating the agent is still waiting to respond to the tool output.
-            var lastIsToolResult = snapshot.Length > 0
-                && snapshot[^1].Contents.OfType<ToolResultContent>().Any();
-            if (lastIsToolResult)
-            {
-                newItems = [..newItems, new AgentChatHistoryItem { Role = ChatRole.Assistant, Timestamp = timeProvider.GetUtcNow() }];
-            }
-
-            // Re-use the cached reference for each item whose content is structurally unchanged.
-            // This lets AgentRunningItems.SyncItems' ReferenceEquals guard suppress unnecessary
-            // Replace notifications (and their downstream HTML re-render work) for stable items.
-            ReuseUnchangedItemReferences(previous, newItems);
-            return newItems;
-        }
-
-        // Converts a slice of streaming updates into AgentChatHistoryItems. An empty slice
-        // returns an empty array; no assistant placeholder is added here (that is handled by the
-        // caller on the full snapshot).
-        private static Task<AgentChatHistoryItem[]> CoalesceSegmentAsync(AgentResponseUpdate[] updates, TimeProvider timeProvider)
-            => Task.FromResult(AgentResponseUpdateCoalescer.Coalesce(updates, timeProvider));
-
-        /// <summary>
-        /// For each position where the new item is structurally identical to the cached previous
-        /// item, replaces the new instance with the cached one so callers can use reference
-        /// equality to detect unchanged items cheaply.
-        /// </summary>
-        private static void ReuseUnchangedItemReferences(
-            AgentChatHistoryItem[] previous,
-            AgentChatHistoryItem[] current)
-        {
-            var reuseCount = Math.Min(previous.Length, current.Length);
-            for (var i = 0; i < reuseCount; i++)
-            {
-                if (AreStructurallyEqual(previous[i], current[i]))
-                {
-                    current[i] = previous[i];
                 }
             }
         }
@@ -2070,9 +2768,10 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             {
                 (TextContent ta, TextContent tb) => ta.Text == tb.Text,
                 (TextReasoningContent ra, TextReasoningContent rb) => ra.Text == rb.Text,
-                (FunctionCallContent ca, FunctionCallContent cb) =>
-                    ca.CallId == cb.CallId && ca.Name == cb.Name,
-                (FunctionResultContent ra, FunctionResultContent rb) => ra.CallId == rb.CallId,
+                // Coalescing retains the original tool contents for stable updates. IDs/names
+                // are not payload versions: a new tool content must reach the renderer.
+                (FunctionCallContent, FunctionCallContent) => ReferenceEquals(a, b),
+                (FunctionResultContent, FunctionResultContent) => ReferenceEquals(a, b),
                 (ErrorContent ea, ErrorContent eb) => ea.Message == eb.Message,
                 _ => false,
             };
@@ -2083,8 +2782,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         CancellationToken cancellationToken)
     {
         // Keep input queueing responsive while MCP authentication/discovery runs in the background,
-        // but never dispatch a model turn until its complete tool set is available.
-        await this.initialization.WaitAsync(cancellationToken);
+        // but wait for required custom toolsets before dispatching a model turn.
+        await this.requiredToolInitialization.WaitAsync(cancellationToken);
         var currentSession = this.GetSession();
         using var queueStateSignal = new SemaphoreSlim(0);
         void OnQueueStateChanged(object? sender, AgentInputQueueManager.QueueStateChangedEventArgs e)
@@ -2097,7 +2796,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         try
         {
             this.isBusy = true;
-            while (!cancellationToken.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested
+                   && Volatile.Read(ref this.disposeStarted) == 0)
             {
                 chatMessagesToSubmit.Clear();
                 turnCompletions.Clear();
@@ -2120,6 +2820,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
                     if (chatMessagesToSubmit.Count == 0)
                     {
+                        this.queueManager.CompleteDequeuedWork();
                         await queueStateSignal.WaitAsync(cancellationToken);
                     }
                 }
@@ -2131,9 +2832,12 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 // synchronously notifies observers; an interrupt from that notification must not be
                 // lost before the provider read starts.
                 var runCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var activeTurnCompletion =
+                    new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 lock (this.processingStateLock)
                 {
                     this.activeRunCancellation = runCancellation;
+                    this.activeTurnCompletion = activeTurnCompletion;
                 }
 
                 AgentChatRunningItem? currentPartialTextResponseItem = null;
@@ -2143,17 +2847,20 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 PartialResponseConflator? partialResponses = null;
                 try
                 {
+                    var assistantRunId = Guid.NewGuid().ToString("n");
                     currentPartialTextResponseItem = this.CreateRunningItem([
                         new AgentChatHistoryItem
                         {
                             Role = ChatRole.Assistant,
                             Timestamp = this.timeProvider.GetUtcNow(),
+                            AssistantRunId = assistantRunId,
                         }]);
 
                     partialResponses = new PartialResponseConflator(
                         this,
                         currentPartialTextResponseItem
-                            ?? throw new InvalidOperationException("Running item was unexpectedly null while starting a run."));
+                            ?? throw new InvalidOperationException("Running item was unexpectedly null while starting a run."),
+                        assistantRunId);
 
                     lock (this.steeringLock)
                     {
@@ -2192,6 +2899,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
                         this.AccumulateUsage(providerEnumerator.Current);
                         partialResponses.Notify(providerEnumerator.Current);
+                        if (this.AfterStreamingUpdateAcceptedAsync is { } accepted)
+                            await accepted().ConfigureAwait(false);
                     }
 
                     // Flush the final accumulated frame (intermediate frames may have been skipped).
@@ -2220,6 +2929,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                             {
                                 Role = AgentChatHistoryItem.DiagnosticChatRole,
                                 Contents = [new TextContent("Interrupted by user.")],
+                                IsTransient = true,
                                 Timestamp = this.timeProvider.GetUtcNow(),
                             },
                         ])
@@ -2231,6 +2941,15 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 {
                     var runningItem = currentPartialTextResponseItem
                         ?? throw new InvalidOperationException("Running item was unexpectedly null while handling a provider error.");
+
+                    // Preserve every legitimately streamed update before appending the terminal
+                    // provider diagnostic. Without this drain, a transport close/timeout can win
+                    // the race with the conflator and discard the final partial response (#1594).
+                    if (partialResponses is not null)
+                    {
+                        await DrainQuietlyAsync(partialResponses);
+                    }
+
                     var errorItems = runningItem.Items
                         // Snapshot before iterating: same concurrent-modification risk as in
                         // the interrupt path above.
@@ -2240,6 +2959,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                             {
                                 Role = AgentChatHistoryItem.DiagnosticChatRole,
                                 Contents = [new ErrorContent($"Provider error: {ex}")],
+                                IsTransient = true,
                                 Timestamp = this.timeProvider.GetUtcNow(),
                             },
                         ])
@@ -2249,42 +2969,62 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 }
                 finally
                 {
-                    lock (this.processingStateLock)
+                    try
                     {
-                        if (ReferenceEquals(this.activeRunCancellation, runCancellation))
+                        lock (this.processingStateLock)
                         {
-                            this.activeRunCancellation = null;
+                            if (ReferenceEquals(this.activeRunCancellation, runCancellation))
+                            {
+                                this.activeRunCancellation = null;
+                            }
+                        }
+
+                        // Clean up the provider enumerator and run CTS in the background so a provider stuck
+                        // on a canceled read cannot block the agent. The in-flight read is observed before
+                        // disposing to honor the async-enumerator contract.
+                        var providerCleanup = CleanUpRunAsync(
+                            providerEnumerator,
+                            abandonedMoveNext,
+                            runCancellation);
+                        lock (this.processingStateLock)
+                        {
+                            this.providerCleanupTasks.RemoveAll(task => task.IsCompletedSuccessfully);
+                            this.providerCleanupTasks.Add(providerCleanup);
+                        }
+
+                        lock (this.steeringLock)
+                        {
+                            this.activeConflator = null;
+                        }
+
+                        foreach (var turnCompletion in turnCompletions)
+                        {
+                            // Claim the terminal ordering before publishing RunningItems removal. The
+                            // settlement is completed below only after history has been projected.
+                            turnCompletion.ClaimTerminal();
+                        }
+
+                        if (currentPartialTextResponseItem is not null)
+                        {
+                            this.CompleteRunningItem(currentPartialTextResponseItem);
+                        }
+
+                        foreach (var turnCompletion in turnCompletions)
+                        {
+                            turnCompletion.CompleteAfter(providerCleanup);
                         }
                     }
-
-                    // Clean up the provider enumerator and run CTS in the background so a provider stuck
-                    // on a canceled read cannot block the agent. The in-flight read is observed before
-                    // disposing to honor the async-enumerator contract.
-                    var providerCleanup = CleanUpRunAsync(
-                        providerEnumerator,
-                        abandonedMoveNext,
-                        runCancellation);
-
-                    lock (this.steeringLock)
+                    finally
                     {
-                        this.activeConflator = null;
-                    }
-
-                    foreach (var turnCompletion in turnCompletions)
-                    {
-                        // Claim the terminal ordering before publishing RunningItems removal. The
-                        // settlement is completed below only after history has been projected.
-                        turnCompletion.ClaimTerminal();
-                    }
-
-                    if (currentPartialTextResponseItem is not null)
-                    {
-                        this.CompleteRunningItem(currentPartialTextResponseItem);
-                    }
-
-                    foreach (var turnCompletion in turnCompletions)
-                    {
-                        turnCompletion.CompleteAfter(providerCleanup);
+                        this.queueManager.CompleteDequeuedWork();
+                        activeTurnCompletion.TrySetResult();
+                        lock (this.processingStateLock)
+                        {
+                            if (ReferenceEquals(this.activeTurnCompletion, activeTurnCompletion))
+                            {
+                                this.activeTurnCompletion = null;
+                            }
+                        }
                     }
                 }
             }
@@ -2307,21 +3047,33 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     private async Task RunHostedProcessLoopAsync(
         CancellationToken cancellationToken)
     {
+        var projectionVersion = Volatile.Read(ref this.lifecycleProjectionVersion);
+        var activeTurnCompletion =
+            new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (this.processingStateLock)
+        {
+            this.activeTurnCompletion = activeTurnCompletion;
+        }
+
         var currentSession = this.GetSession();
         AgentChatRunningItem? runningItem = null;
         PartialResponseConflator? partialResponses = null;
+        Exception? terminalFailure = null;
         try
         {
+            var assistantRunId = Guid.NewGuid().ToString("n");
             runningItem = this.CreateRunningItem([
                 new AgentChatHistoryItem
                 {
                     Role = ChatRole.Assistant,
                     Timestamp = this.timeProvider.GetUtcNow(),
+                    AssistantRunId = assistantRunId,
                 }]);
 
             partialResponses = new PartialResponseConflator(
                 this,
-                runningItem);
+                runningItem,
+                assistantRunId);
 
             lock (this.steeringLock)
             {
@@ -2340,6 +3092,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 {
                     this.AccumulateUsage(providerEnumerator.Current);
                     partialResponses.Notify(providerEnumerator.Current);
+                    if (this.AfterStreamingUpdateAcceptedAsync is { } accepted)
+                        await accepted().ConfigureAwait(false);
                 }
             }
             finally
@@ -2348,37 +3102,43 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             }
 
             await partialResponses.DrainAsync();
-            this.SetCompletionState(AgentChatCompletionState.Succeeded);
+            if (projectionVersion == Volatile.Read(ref this.lifecycleProjectionVersion))
+                this.SetCompletionState(AgentChatCompletionState.Succeeded);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
+        catch (OperationCanceledException)
+        {
+            if (projectionVersion == Volatile.Read(ref this.lifecycleProjectionVersion))
+                this.SetCompletionState(AgentChatCompletionState.Failed, preserveLastUpdatedAt: false, "cancelled");
+        }
         catch (Exception ex)
         {
-            if (runningItem is not null)
+            terminalFailure = ex;
+            if (partialResponses is not null)
             {
-                var errorItems = runningItem.Items
-                    .ToArray()
-                    .Concat([
-                        new AgentChatHistoryItem
-                        {
-                            Role = AgentChatHistoryItem.DiagnosticChatRole,
-                            Contents = [new ErrorContent($"Hosted sub-agent error: {ex.Message}")],
-                            Timestamp = this.timeProvider.GetUtcNow(),
-                        },
-                    ])
-                    .ToArray();
-
-                this.UpdateRunningItem(runningItem, errorItems);
+                partialResponses.InjectTerminalDiagnostic(new()
+                {
+                    Role = AgentChatHistoryItem.DiagnosticChatRole,
+                    Contents = [new ErrorContent($"Hosted sub-agent error: {ex.Message}")],
+                    IsTransient = true,
+                    Timestamp = this.timeProvider.GetUtcNow(),
+                });
             }
 
-            this.SetCompletionState(AgentChatCompletionState.Failed);
+            if (projectionVersion == Volatile.Read(ref this.lifecycleProjectionVersion))
+                this.SetCompletionState(AgentChatCompletionState.Failed);
         }
         finally
         {
+            List<Exception> cleanupFailures = [];
             if (partialResponses is not null)
             {
-                await DrainQuietlyAsync(partialResponses);
+                try { await partialResponses.DrainAsync(); }
+                catch (OperationCanceledException error) when (cancellationToken.IsCancellationRequested
+                    && error.CancellationToken == cancellationToken) { }
+                catch (Exception error) { cleanupFailures.Add(error); }
             }
 
             lock (this.steeringLock)
@@ -2391,14 +3151,28 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
             if (runningItem is not null)
             {
-                this.CompleteRunningItem(runningItem);
+                try { this.CompleteRunningItem(runningItem); }
+                catch (Exception error) { cleanupFailures.Add(error); }
             }
 
             lock (this.processingStateLock)
             {
                 this.isBusy = false;
                 this.processingStarted = false;
+                if (ReferenceEquals(this.activeTurnCompletion, activeTurnCompletion))
+                {
+                    this.activeTurnCompletion = null;
+                }
             }
+
+            if (cleanupFailures.Count != 0)
+            {
+                if (terminalFailure is not null) cleanupFailures.Insert(0, terminalFailure);
+                var failure = new AggregateException("Hosted tail publication or retirement failed.", cleanupFailures);
+                activeTurnCompletion.TrySetException(failure);
+                throw failure;
+            }
+            activeTurnCompletion.TrySetResult();
         }
     }
 
@@ -2815,39 +3589,29 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             return;
         }
 
-        await this.toolMutationLock.WaitAsync(cancellationToken);
         try
         {
-            // MCP tools and custom toolsets now share a single source of truth: the runtime
-            // context provider registrations built by CreateRuntimeContextProviderRegistrationsAsync
-            // (issue #1395). Dispatching from the same registration list guarantees the provider
-            // that feeds the UI tool tree / diagnostic is the SAME instance already wired into
-            // chatOptions.AIContextProviders, so MCP tools reach the model.
-            var toolTasks = this.runtimeContextProviderRegistrations.Select(registration => registration.Tool switch
-            {
-                McpTool mcpTool => this.InitializeMcpRuntimeToolAsync(
-                    mcpTool,
-                    registration.Provider,
-                    cancellationToken),
-                CustomTool customTool => this.InitializeCustomToolRuntimeAsync(
-                    customTool,
-                    registration.Provider,
-                    registration.ErrorMessage,
-                    cancellationToken),
-                UnresolvedToolResourceTool unresolvedTool => this.InitializeUnresolvedToolResourceAsync(
-                    unresolvedTool,
-                    registration.ErrorMessage),
-                _ => Task.FromResult(new ToolInitializationResult([], [])),
-            });
-            var results = await Task.WhenAll(toolTasks);
-            var roots = results.SelectMany(static result => result.Roots).ToList();
-
-            this.ReplaceToolNodes(roots);
-
-            // Per-step running items (one per toolset / MCP server) already emit their own
-            // "Loading …" -> tool-listing diagnostics into unpersisted history, so no lumped
-            // "Agent ready. Loaded tools: …" summary running item is emitted here (issue #1072).
-            this.ToolsChanged?.Invoke(this, EventArgs.Empty);
+            var optionalTasks = this.runtimeContextProviderRegistrations
+                .Where(registration => registration.Tool is McpTool)
+                .Select(this.StartMcpInitialization)
+                .ToArray();
+            var requiredTasks = this.runtimeContextProviderRegistrations
+                .Where(registration => registration.Tool is not McpTool)
+                .Select(async registration =>
+                {
+                    var result = registration.Tool switch
+                    {
+                        CustomTool customTool => await this.InitializeCustomToolRuntimeAsync(
+                            customTool, registration.Provider, registration.ErrorMessage, cancellationToken),
+                        UnresolvedToolResourceTool unresolvedTool => await this.InitializeUnresolvedToolResourceAsync(
+                            unresolvedTool, registration.ErrorMessage),
+                        _ => new ToolInitializationResult([], []),
+                    };
+                    await this.PublishToolRootsAsync(result.Roots, cancellationToken);
+                }).ToArray();
+            await Task.WhenAll(requiredTasks);
+            this.requiredToolsReady.TrySetResult();
+            await Task.WhenAll(optionalTasks);
         }
         catch (Exception ex)
         {
@@ -2857,13 +3621,96 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             {
                 Role = AgentChatHistoryItem.DiagnosticChatRole,
                 Contents = new AIContent[] { new ErrorContent($"Agent startup failed: {ex}") },
+                IsTransient = true,
                 Timestamp = this.timeProvider.GetUtcNow(),
             });
             this.CompleteRunningItem(startupRunningItem, true);
         }
         finally
         {
-            this.toolMutationLock.Release();
+            this.requiredToolsReady.TrySetResult();
+        }
+    }
+
+    private Task StartMcpInitialization(RuntimeContextProviderRegistration registration)
+    {
+        var tool = (McpTool)registration.Tool;
+        var name = string.IsNullOrWhiteSpace(tool.ServerName) ? tool.Name : tool.ServerName;
+        var serverId = BuildMcpServerToolId(name);
+        lock (this.toolsLock)
+        {
+            if (this.cts.IsCancellationRequested)
+                return Task.CompletedTask;
+            if (this.mcpInitializationTasks.TryGetValue(serverId, out var existing) && !existing.IsCompleted)
+                return existing;
+            var task = this.RunOnForegroundAsync(async () =>
+            {
+                this.completedCredentialServers.Remove(name ?? "(mcp server)");
+                var pending = new ToolStateNode(
+                    serverId, name ?? "(mcp server)", tool.Description ?? "", tool.Description ?? "",
+                    "mcp", null, null, true,
+                    tool.Connection is ApiKeyConnection or OAuthConnection
+                        ? $"Waiting for authorization for MCP server '{name}'."
+                        : $"Loading MCP server '{name}'.");
+                await this.PublishToolRootsAsync([pending], this.cts.Token);
+                var result = await this.InitializeMcpRuntimeToolAsync(tool, registration.Provider, this.cts.Token);
+                await this.PublishToolRootsAsync(result.Roots, this.cts.Token);
+            });
+            this.mcpInitializationTasks[serverId] = task;
+            return task;
+        }
+    }
+
+    private async Task PublishToolRootsAsync(
+        IReadOnlyList<ToolStateNode> roots,
+        CancellationToken cancellationToken)
+    {
+        await this.toolMutationLock.WaitAsync(cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (this.toolsLock)
+            {
+                foreach (var root in roots)
+                {
+                    var previous = this.toolRoots.FirstOrDefault(node => node.Id == root.Id);
+                    if (previous is not null)
+                    {
+                        // A user disabling a pending server wins over a late discovery completion.
+                        if (!previous.IsEnabled && previous.Status?.StartsWith("Failed", StringComparison.Ordinal) != true)
+                            SetNodeEnabled(root, false);
+                        this.toolRoots.Remove(previous);
+                    }
+                    if (!this.liveConfiguredToolRoots.Contains(root.Id))
+                        this.RestoreRestartToolEnablement(root);
+                    this.toolRoots.Add(root);
+                }
+                this.toolIndex.Clear();
+                foreach (var root in this.toolRoots)
+                    IndexToolNode(root, this.toolIndex);
+            }
+            this.ToolsChanged?.Invoke(this, EventArgs.Empty);
+        }
+        finally { this.toolMutationLock.Release(); }
+    }
+
+    private AIContext GetMcpRuntimeContext(McpTool tool)
+    {
+        var name = string.IsNullOrWhiteSpace(tool.ServerName) ? tool.Name : tool.ServerName;
+        var identifier = BuildMcpServerToolId(name);
+        lock (this.toolsLock)
+        {
+            this.toolIndex.TryGetValue(identifier, out var server);
+            var tools = server?.IsEnabled == true
+                ? server.Children.Where(node => node.IsEnabled && node.RuntimeTool is not null)
+                    .Select(node => node.RuntimeTool!).ToArray()
+                : [];
+            return new AIContext
+            {
+                Tools = tools,
+                Instructions = tools.Length > 0 ? null
+                    : $"MCP server '{name}' is unavailable: {server?.Status ?? "Loading tools."} Its tools are not callable.",
+            };
         }
     }
 
@@ -2905,11 +3752,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
 
         var customRegistrations = await Task.WhenAll(providerTasks);
 
-        // Construct the MCP provider ONCE here so the SAME instance both feeds the UI tool tree /
-        // diagnostic (InitializeMcpRuntimeToolAsync) AND is wired into chatOptions.AIContextProviders,
-        // exposing MCP tools to the model exactly like CustomTool toolsets (issue #1395). No network
-        // connection happens here — McpToolContextProvider.ProvideAIContextAsync connects lazily — so
-        // the registration/reference exists at construction time without blocking on the network.
+        // One provider owns each connection. Background discovery publishes its tools into the
+        // tree; model context reads that ready snapshot without awaiting optional authorization.
         // #1430: wire this chat's credential-status reporter into the services handed to each MCP
         // provider so that, during background connection, the transport factory can surface a
         // "gathering credentials"/"waiting for sign-in" running item without the Llm.Core.Mcp layer
@@ -2917,6 +3761,8 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         var hostReporter = services?.McpCredentialStatusReporter;
         var mcpServices = resolvedServices with
         {
+            PresentMcpOAuthRecovery = (cancel, restart) =>
+                AgentChatAcquisitionProgress.PresentMcpOAuthRecoveryAsync(this, cancel, restart),
             McpCredentialStatusReporter = (server, status) =>
             {
                 hostReporter?.Invoke(server, status);
@@ -3008,6 +3854,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         {
             Role = AgentChatHistoryItem.DiagnosticChatRole,
             Contents = new AIContent[] { new ErrorContent(errorText) },
+            IsTransient = true,
             Timestamp = this.timeProvider.GetUtcNow(),
         });
         this.CompleteRunningItem(runningItem, true);
@@ -3032,6 +3879,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         {
             Role = AgentChatHistoryItem.DiagnosticChatRole,
             Contents = new AIContent[] { new TextContent($"Loading toolset {displayName}") },
+            IsTransient = true,
             Timestamp = this.timeProvider.GetUtcNow(),
         });
 
@@ -3055,6 +3903,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 {
                     Role = AgentChatHistoryItem.DiagnosticChatRole,
                     Contents = new AIContent[] { new ErrorContent(errorText) },
+                    IsTransient = true,
                     Timestamp = this.timeProvider.GetUtcNow(),
                 }]);
                 return new ToolInitializationResult([failedNode], []);
@@ -3109,6 +3958,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             {
                 Role = AgentChatHistoryItem.DiagnosticChatRole,
                 Contents = new AIContent[] { new TextContent(McpClientToolListing.BuildOpenedToolsMessage("toolset", displayName, runtimeTools)) },
+                IsTransient = true,
                 Timestamp = this.timeProvider.GetUtcNow(),
             }]);
             return new ToolInitializationResult([root], runtimeTools.ToList());
@@ -3123,6 +3973,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             {
                 Role = AgentChatHistoryItem.DiagnosticChatRole,
                 Contents = new AIContent[] { new ErrorContent(failureMessage) },
+                IsTransient = true,
                 Timestamp = this.timeProvider.GetUtcNow(),
             }]);
 
@@ -3155,6 +4006,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         {
             Role = AgentChatHistoryItem.DiagnosticChatRole,
             Contents = new AIContent[] { new TextContent($"Loading mcp server {displayName}") },
+            IsTransient = true,
             Timestamp = this.timeProvider.GetUtcNow(),
         });
 
@@ -3215,13 +4067,16 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             {
                 Role = AgentChatHistoryItem.DiagnosticChatRole,
                 Contents = new AIContent[] { new TextContent(McpClientToolListing.BuildOpenedToolsMessage("MCP server", displayName, mcpTools)) },
+                IsTransient = true,
                 Timestamp = this.timeProvider.GetUtcNow(),
             }]);
             return new ToolInitializationResult([serverNode], mcpTools.Cast<AITool>().ToList());
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Failed to open MCP server {ServerName}.", displayName);
+            this.logger.LogError(
+                "Failed to open MCP server; category {ErrorCategory}.",
+                ex is OperationCanceledException ? "cancelled" : "open-failed");
 
             var shortReason = ShortReason(ex);
             var errorMessage = BuildMcpFailureDiagnostic(displayName, ex);
@@ -3229,6 +4084,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
             {
                 Role = AgentChatHistoryItem.DiagnosticChatRole,
                 Contents = new AIContent[] { new ErrorContent(errorMessage) },
+                IsTransient = true,
                 Timestamp = this.timeProvider.GetUtcNow(),
             }]);
 
@@ -3390,21 +4246,6 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     private static string BuildMcpChildToolId(string? serverName, string toolName)
         => $"{BuildMcpServerToolId(serverName)}:{toolName}";
 
-    private void ReplaceToolNodes(IReadOnlyList<ToolStateNode> roots)
-    {
-        lock (this.toolsLock)
-        {
-            this.toolRoots.Clear();
-            this.toolIndex.Clear();
-
-            foreach (var root in roots)
-            {
-                this.toolRoots.Add(root);
-                IndexToolNode(root, this.toolIndex);
-            }
-        }
-    }
-
     private static void IndexToolNode(ToolStateNode node, IDictionary<string, ToolStateNode> index)
     {
         index[node.Id] = node;
@@ -3442,37 +4283,9 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
     }
 
     /// <summary>
-    /// Builds the optional server-level enabled gate consulted by
-    /// <see cref="ToolFilteringAIContextProvider"/> before it invokes the wrapped provider. For an
-    /// MCP registration this reports the owning server <c>ToolStateNode.IsEnabled</c> so a disabled or
-    /// failure-latched server is never connected/invoked on subsequent turns (issue #1447). Non-MCP
-    /// registrations return <c>null</c> (no server-level gate; only the per-tool name filter applies).
-    /// </summary>
-    private Func<bool>? CreateProviderEnabledGate(RuntimeContextProviderRegistration registration)
-    {
-        if (registration.Tool is not McpTool mcpTool)
-        {
-            return null;
-        }
-
-        var serverId = BuildMcpServerToolId(
-            string.IsNullOrWhiteSpace(mcpTool.ServerName) ? mcpTool.Name : mcpTool.ServerName);
-        return () =>
-        {
-            lock (this.toolsLock)
-            {
-                // Before the tool tree is first built the server node is absent; treat that as enabled
-                // so the single initial connection attempt proceeds. Once the node exists, honor its
-                // IsEnabled — false for a user-disabled server or one whose init failed (issue #1447).
-                return !this.toolIndex.TryGetValue(serverId, out var node) || node.IsEnabled;
-            }
-        };
-    }
-
-    /// <summary>
     /// Clears the terminal-failure latch on the <see cref="McpToolContextProvider"/> that owns the
     /// server node with <paramref name="serverId"/>, so that re-enabling a failed MCP server makes
-    /// exactly one fresh connection attempt on the next turn (issue #1447).
+    /// exactly one fresh connection attempt and publishes its discovered tools.
     /// </summary>
     private void ResetMcpServerProvider(string serverId)
     {
@@ -3486,6 +4299,7 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
                 if (string.Equals(candidateId, serverId, StringComparison.Ordinal))
                 {
                     mcpProvider.ResetInitialization();
+                    _ = this.StartMcpInitialization(registration);
                     return;
                 }
             }
@@ -3527,6 +4341,14 @@ public sealed class AgentChat : IAgentChat, ISubAgentChatRegistry, IRunningSubAg
         {
             RecomputeAncestorEnabled(node.Parent);
         }
+    }
+
+    private void RestoreRestartToolEnablement(ToolStateNode node)
+    {
+        if (this.request.RuntimeQueueCheckpoint?.ToolEnablement.TryGetValue(node.Id, out var enabled) == true)
+            SetNodeEnabled(node, enabled);
+        foreach (var child in node.Children)
+            this.RestoreRestartToolEnablement(child);
     }
 
     private static AgentChatToolItem CreateToolSnapshot(ToolStateNode node)

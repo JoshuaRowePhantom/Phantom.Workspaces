@@ -20,22 +20,13 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
 
     public VsCodeTunnelDiscoveryToolTests()
     {
-        this.testRoot = Path.Combine(Path.GetTempPath(), "pw-vscode-tunnel-" + Guid.NewGuid().ToString("N"));
+        this.testRoot = MainTestStorage.Path("pw-vscode-tunnel");
         Directory.CreateDirectory(this.testRoot);
     }
 
     public void Dispose()
     {
-        try
-        {
-            if (Directory.Exists(this.testRoot))
-            {
-                Directory.Delete(this.testRoot, recursive: true);
-            }
-        }
-        catch (IOException)
-        {
-        }
+        MainTestStorage.RequestCleanup(this.testRoot);
     }
 
     private sealed class FakeExecutionContextProvider : ICurrentExecutionContextProvider
@@ -58,10 +49,12 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
         }
 
         public FakeStatusResolver(VsCodeTunnelStatus? status)
-            : this((_, _) => Task.FromResult(new VsCodeTunnelResolution(
-                status,
-                new VsCodeCliResult(0, string.Empty, string.Empty),
-                CliLaunchError: null)))
+            : this((_, _) => Task.FromResult(new VsCodeTunnelResolution
+            {
+                Status = status,
+                Outcome = status is null ? VsCodeTunnelOutcome.NotRunning : status.IsConnected
+                    ? VsCodeTunnelOutcome.Ready : VsCodeTunnelOutcome.RunningDisconnected,
+            }))
         {
         }
 
@@ -213,10 +206,10 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
     [Fact]
     public async Task Discovery_CliMissing_ReturnsFailureWithoutThrowing()
     {
-        var resolver = new FakeStatusResolver(new VsCodeTunnelResolution(
-            Status: null,
-            CliResult: null,
-            CliLaunchError: "The system cannot find the file specified"));
+        var resolver = new FakeStatusResolver(new VsCodeTunnelResolution
+        {
+            Outcome = VsCodeTunnelOutcome.CommandFailed,
+        });
         var dataAccessLayer = new InMemoryDataAccessLayer();
         var tool = new VsCodeTunnelDiscoveryTool(
             new FakeExecutionContextProvider(),
@@ -226,7 +219,7 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
 
         Assert.False(result.IsSuccess);
         Assert.NotNull(result.ErrorMessage);
-        Assert.Contains("VS Code CLI", result.ErrorMessage);
+        Assert.Contains("CommandFailed", result.ErrorMessage);
         var entity = await GetEntityByNameAsync(dataAccessLayer, ExpectedEntityName);
         Assert.Null(entity);
     }
@@ -284,10 +277,11 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
         var executeTask = tool.ExecuteAsync(this.Context(dataAccessLayer));
         Assert.False(executeTask.IsCompleted);
 
-        tcs.SetResult(new VsCodeTunnelResolution(
-            new VsCodeTunnelStatus("late", "https://vscode.dev/tunnel/late", true),
-            new VsCodeCliResult(0, string.Empty, string.Empty),
-            CliLaunchError: null));
+        tcs.SetResult(new VsCodeTunnelResolution
+        {
+            Status = new VsCodeTunnelStatus("late", "https://vscode.dev/tunnel/late", true),
+            Outcome = VsCodeTunnelOutcome.Ready,
+        });
         var result = await executeTask;
         Assert.True(result.IsSuccess);
     }
@@ -351,12 +345,12 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
     // ---- #1206: logging + reporting ---------------------------------------------------------
 
     [Fact]
-    public async Task VsCodeTunnelDiscoveryTool_TunnelStatusNonZeroExit_FailureResultContainsCliOutput()
+    public async Task VsCodeTunnelDiscoveryTool_TunnelStatusNonZeroExit_FailureResultContainsOnlySafeOutcome()
     {
-        var resolver = new FakeStatusResolver(new VsCodeTunnelResolution(
-            Status: null,
-            CliResult: new VsCodeCliResult(2, "some stdout marker", "some stderr marker"),
-            CliLaunchError: null));
+        var resolver = new FakeStatusResolver(new VsCodeTunnelResolution
+        {
+            Outcome = VsCodeTunnelOutcome.CommandFailed,
+        });
         var dataAccessLayer = new InMemoryDataAccessLayer();
         var tool = new VsCodeTunnelDiscoveryTool(
             new FakeExecutionContextProvider(),
@@ -366,9 +360,7 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
 
         Assert.False(result.IsSuccess);
         Assert.NotNull(result.ErrorMessage);
-        Assert.Contains("some stdout marker", result.ErrorMessage);
-        Assert.Contains("some stderr marker", result.ErrorMessage);
-        Assert.Contains("exit 2", result.ErrorMessage);
+        Assert.Equal("VS Code tunnel discovery: CommandFailed.", result.ErrorMessage);
     }
 
     [Fact]
@@ -418,9 +410,7 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
 
         Assert.True(result.IsSuccess);
         Assert.NotNull(result.ResultContent);
-        Assert.Contains("cli-reported-name", result.ResultContent);
-        Assert.Contains("https://vscode.dev/tunnel/cli-reported-name", result.ResultContent);
-        Assert.Contains("True", result.ResultContent);
+        Assert.Equal("VS Code tunnel discovery: Ready.", result.ResultContent);
     }
 
     [Fact]
@@ -442,7 +432,7 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
         Assert.Contains(
             logger.Entries,
             e => e.Level == LogLevel.Information
-                && e.Message.Contains("cli-reported-name")
+                && e.Message.Contains("Ready")
                 && e.Message == result.ResultContent);
     }
 
@@ -473,13 +463,14 @@ public sealed class VsCodeTunnelDiscoveryToolTests : IDisposable
     public async Task VsCodeTunnelDiscoveryTool_TunnelDiscovered_ResultContentExcludesRawCliOutput()
     {
         var logger = new TestLogger<VsCodeTunnelDiscoveryTool>();
-        var resolver = new FakeStatusResolver(new VsCodeTunnelResolution(
-            Status: new VsCodeTunnelStatus(
+        var resolver = new FakeStatusResolver(new VsCodeTunnelResolution
+        {
+            Outcome = VsCodeTunnelOutcome.Ready,
+            Status = new VsCodeTunnelStatus(
                 TunnelName: "cli-reported-name",
                 TunnelUrl: "https://vscode.dev/tunnel/cli-reported-name",
                 IsConnected: true),
-            CliResult: new VsCodeCliResult(0, "RAW-STDOUT-MARKER", "RAW-STDERR-MARKER"),
-            CliLaunchError: null));
+        });
         var dataAccessLayer = new InMemoryDataAccessLayer();
         var tool = new VsCodeTunnelDiscoveryTool(
             new FakeExecutionContextProvider(),

@@ -3,6 +3,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Phantom.Workspaces.Configuration;
 using Phantom.Workspaces.Services;
+using Phantom.Workspaces.Tests;
 using Phantom.Workspaces.ViewModels;
 using Xunit;
 
@@ -16,7 +17,7 @@ namespace Phantom.Workspaces.WebViewTests;
 /// </summary>
 [Collection(MainWindowWebViewTestCollection.Name)]
 [Trait("Category", "WebView")]
-public sealed class MainWindowKeyInterceptionTests
+public sealed class MainWindowKeyInterceptionTests : MainGuiTest
 {
     private readonly MainWindowWebViewFixture fixture;
 
@@ -27,7 +28,7 @@ public sealed class MainWindowKeyInterceptionTests
         => this.fixture.InvokeAsync(async () =>
         {
             // Verifies that Ctrl+K alone (missing Shift) does not trigger DuplicateBrowserTabCommand.
-            await using var viewModel = new MainWindowViewModel(
+            await using var viewModel = this.fixture.CreateViewModel(
                 new UnknownRepositorySource(),
                 new WorkspacesConfiguration { SkipStartupWorkspace = true });
             await viewModel.InitializeAsync();
@@ -67,7 +68,7 @@ public sealed class MainWindowKeyInterceptionTests
         {
             // Verifies that Ctrl+Shift+K fires DuplicateBrowserTabCommand and marks the event as
             // handled so that child controls such as WebView2 do not receive the keystroke.
-            await using var viewModel = new MainWindowViewModel(
+            await using var viewModel = this.fixture.CreateViewModel(
                 new UnknownRepositorySource(),
                 new WorkspacesConfiguration { SkipStartupWorkspace = true });
             await viewModel.InitializeAsync();
@@ -119,7 +120,7 @@ public sealed class MainWindowKeyInterceptionTests
     public Task OnPreviewKeyDown_LoneCtrl_DoesNotOpenNavigationStackPopup()
         => this.fixture.InvokeAsync(async () =>
         {
-            await using var viewModel = new MainWindowViewModel(
+            await using var viewModel = this.fixture.CreateViewModel(
                 new UnknownRepositorySource(),
                 new WorkspacesConfiguration { SkipStartupWorkspace = true });
             await viewModel.InitializeAsync();
@@ -152,7 +153,7 @@ public sealed class MainWindowKeyInterceptionTests
     public Task OnPreviewKeyDown_CtrlC_DoesNotOpenNavigationStackPopupOrHandleC()
         => this.fixture.InvokeAsync(async () =>
         {
-            await using var viewModel = new MainWindowViewModel(
+            await using var viewModel = this.fixture.CreateViewModel(
                 new UnknownRepositorySource(),
                 new WorkspacesConfiguration { SkipStartupWorkspace = true });
             await viewModel.InitializeAsync();
@@ -199,7 +200,7 @@ public sealed class MainWindowKeyInterceptionTests
     public Task OnPreviewKeyDown_CtrlTab_OpensNavigationStackPopup()
         => this.fixture.InvokeAsync(async () =>
         {
-            await using var viewModel = new MainWindowViewModel(
+            await using var viewModel = this.fixture.CreateViewModel(
                 new UnknownRepositorySource(),
                 new WorkspacesConfiguration { SkipStartupWorkspace = true });
             await viewModel.InitializeAsync();
@@ -237,7 +238,7 @@ public sealed class MainWindowKeyInterceptionTests
     public Task NavStackPopup_CtrlDownArrow_OpensPopupAndCommitsOnCtrlRelease()
         => this.fixture.InvokeAsync(async () =>
         {
-            await using var viewModel = new MainWindowViewModel(
+            await using var viewModel = this.fixture.CreateViewModel(
                 new UnknownRepositorySource(),
                 new WorkspacesConfiguration { SkipStartupWorkspace = true });
             await viewModel.InitializeAsync();

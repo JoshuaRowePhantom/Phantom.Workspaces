@@ -1,152 +1,176 @@
-using System;
-using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
-using System.Threading;
-using System.Threading.Tasks;
+using Phantom.Workspaces.Llm.Interfaces.Access;
+using Phantom.Workspaces.Llm.Interfaces.Access.Execution;
 
 namespace Phantom.Workspaces.Services.DevTunnel;
 
-/// <summary>
-/// A <see cref="DelegatingHandler"/> that authenticates dev-tunnel client requests to the
-/// <c>*.devtunnels.ms</c> relay (issue #1456). It centralizes the previously hand-rolled, duplicated
-/// header-setting and one-shot 401 retry that lived inside <c>WebClientDataAccessLayer</c> and
-/// <c>WebClientAgentPersistenceStore</c>.
-/// </summary>
-/// <remarks>
-/// <para>
-/// Per request it asks the <see cref="IDevTunnelConnectTokenProvider"/> for the current Connect token
-/// and attaches <c>X-Tunnel-Authorization: tunnel {token}</c> to that request only — never mutating
-/// <see cref="HttpClient.DefaultRequestHeaders"/>. Anonymous access (a <see langword="null"/> token)
-/// sends no header.
-/// </para>
-/// <para>
-/// On a relay <c>401 Unauthorized</c> it invalidates the cached token, asks the provider to re-mint, and
-/// retries the request exactly <b>once</b> with a buffered clone. Concurrent 401s that share the same
-/// stale token coalesce into a <b>single</b> refresh episode (a lock-guarded shared <see cref="Task"/>
-/// keyed on the stale token), so the provider re-mints — and prompts interactively — at most once per
-/// episode. Only auth failures drive refresh: a network error propagates and a non-401 response (e.g.
-/// 5xx) is returned verbatim without re-authenticating.
-/// </para>
-/// <para>
-/// This handler owns <b>auth</b> (401). Endpoint <b>drops</b> (transport failures) are handled one layer
-/// out by <c>ReconnectingWebDataAccessLayer</c> / <c>ReconnectingWebAgentPersistenceStore</c>, which
-/// re-resolve the tunnel and rebuild the authenticated client.
-/// </para>
-/// </remarks>
 public sealed class DevTunnelAuthenticationHandler : DelegatingHandler
 {
     private const string TunnelAuthorizationHeader = "X-Tunnel-Authorization";
+    private readonly IAccessBroker broker;
+    private readonly DevTunnelConnectCredentialAccessRequest credentialRequest;
+    private readonly Func<AccessPresentationScope> presentationScope;
 
-    private readonly IDevTunnelConnectTokenProvider tokenProvider;
-    private readonly object refreshGate = new();
-    private Task<string?>? refreshEpisode;
-    private string? refreshEpisodeStaleToken;
-    private bool refreshEpisodeActive;
-
-    public DevTunnelAuthenticationHandler(IDevTunnelConnectTokenProvider tokenProvider)
+    public DevTunnelAuthenticationHandler(
+        IAccessBroker broker,
+        DevTunnelConnectCredentialAccessRequest credentialRequest,
+        HttpMessageHandler innerHandler,
+        Func<AccessPresentationScope> presentationScope) : base(innerHandler)
     {
-        ArgumentNullException.ThrowIfNull(tokenProvider);
-        this.tokenProvider = tokenProvider;
-    }
-
-    public DevTunnelAuthenticationHandler(IDevTunnelConnectTokenProvider tokenProvider, HttpMessageHandler innerHandler)
-        : base(innerHandler)
-    {
-        ArgumentNullException.ThrowIfNull(tokenProvider);
-        this.tokenProvider = tokenProvider;
+        this.broker = broker;
+        this.credentialRequest = credentialRequest;
+        this.presentationScope = presentationScope ?? throw new ArgumentNullException(nameof(presentationScope));
     }
 
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
-        var token = await this.tokenProvider.GetConnectTokenAsync(cancellationToken).ConfigureAwait(false);
-        ApplyTunnelAuthorization(request, token);
-
-        // Buffer the content so the request can be replayed if the relay rejects the current token.
+        if (this.credentialRequest.Tunnel.Endpoint is { } endpoint)
+        {
+            DevTunnelClientAuthorization.ValidateEndpoint(request.RequestUri, endpoint);
+        }
         if (request.Content is not null)
         {
-            await request.Content.LoadIntoBufferAsync().ConfigureAwait(false);
+            await request.Content.LoadIntoBufferAsync(cancellationToken).ConfigureAwait(false);
         }
-
-        var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        if (response.StatusCode != HttpStatusCode.Unauthorized)
+        await using var credential = await DevTunnelCredentialAccessException.RequireAsync(
+            await this.broker.AcquireAsync(this.CurrentRequest(), cancellationToken).ConfigureAwait(false),
+            cancellationToken).ConfigureAwait(false);
+        using var outgoing = await CloneRequestAsync(request, cancellationToken).ConfigureAwait(false);
+        var response = await this.SendWithCredentialAsync(outgoing, credential, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.Unauthorized || credential.ConnectToken is null)
         {
-            // Non-auth failures (5xx / other) are returned verbatim; only 401 drives re-authentication.
             return response;
         }
-
         response.Dispose();
-
-        // Single-flight: concurrent 401s carrying the same stale token share one re-mint episode.
-        var freshToken = await this.RefreshCoalescedAsync(token, cancellationToken).ConfigureAwait(false);
-
-        var retry = await CloneRequestAsync(request).ConfigureAwait(false);
-        ApplyTunnelAuthorization(retry, freshToken);
-        return await base.SendAsync(retry, cancellationToken).ConfigureAwait(false);
-    }
-
-    private Task<string?> RefreshCoalescedAsync(string? staleToken, CancellationToken cancellationToken)
-    {
-        lock (this.refreshGate)
+        if (await credential.InvalidateRejectedGenerationAsync(cancellationToken).ConfigureAwait(false) !=
+            CredentialGenerationInvalidationOutcome.Invalidated)
         {
-            // Reuse an episode started from the same stale token — whether it is still in flight or has
-            // already completed — so late-arriving 401s never trigger a second re-mint for that token.
-            if (this.refreshEpisodeActive
-                && this.refreshEpisode is not null
-                && string.Equals(this.refreshEpisodeStaleToken, staleToken, StringComparison.Ordinal))
+            throw new DevTunnelCredentialAccessException(AccessErrorCode.InvalidGeneration);
+        }
+
+        // A missing Connect generation causes the broker to wait for a new explicit Perform.
+        await using var renewed = await DevTunnelCredentialAccessException.RequireAsync(
+            await this.broker.AcquireAsync(this.CurrentRequest(), cancellationToken).ConfigureAwait(false),
+            cancellationToken).ConfigureAwait(false);
+        using var retry = await CloneRequestAsync(request, cancellationToken).ConfigureAwait(false);
+        var replayResponse = await this.SendWithCredentialAsync(retry, renewed, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (replayResponse.StatusCode == HttpStatusCode.Unauthorized)
             {
-                return this.refreshEpisode;
+                await renewed.InvalidateRejectedGenerationAsync(cancellationToken).ConfigureAwait(false);
             }
-
-            this.refreshEpisodeActive = true;
-            this.refreshEpisodeStaleToken = staleToken;
-            this.refreshEpisode = this.tokenProvider.RefreshConnectTokenAsync(cancellationToken).AsTask();
-            return this.refreshEpisode;
+            return replayResponse;
         }
-    }
-
-    private static void ApplyTunnelAuthorization(HttpRequestMessage request, string? token)
-    {
-        request.Headers.Remove(TunnelAuthorizationHeader);
-        if (!string.IsNullOrWhiteSpace(token))
+        catch
         {
-            request.Headers.TryAddWithoutValidation(TunnelAuthorizationHeader, $"tunnel {token}");
+            replayResponse.Dispose();
+            throw;
         }
     }
 
-    private static async Task<HttpRequestMessage> CloneRequestAsync(HttpRequestMessage request)
+    private DevTunnelConnectCredentialAccessRequest CurrentRequest() =>
+        this.credentialRequest with { PresentationScope = this.presentationScope() };
+
+    private async Task<HttpResponseMessage> SendWithCredentialAsync(
+        HttpRequestMessage request,
+        DevTunnelConnectCredentialAccessResult credential,
+        CancellationToken cancellationToken)
+    {
+        DevTunnelClientAuthorization.ValidateEndpoint(request.RequestUri, credential);
+        request.Headers.Authorization = null;
+        request.Headers.Remove(TunnelAuthorizationHeader);
+        if (credential.ConnectToken is null)
+        {
+            var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            SanitizeResponseRequest(response, request);
+            return response;
+        }
+        return await DevTunnelCredentialAccessException.RequireUseAsync(await credential.ConnectToken.UseAsync(
+            async (material, token) =>
+            {
+                request.Headers.TryAddWithoutValidation(TunnelAuthorizationHeader, $"tunnel {material}");
+                try
+                {
+                    var response = await base.SendAsync(request, token).ConfigureAwait(false);
+                    SanitizeResponseRequest(response, request);
+                    return response;
+                }
+                finally
+                {
+                    request.Headers.Remove(TunnelAuthorizationHeader);
+                }
+            }, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static void SanitizeResponseRequest(HttpResponseMessage response, HttpRequestMessage request)
+    {
+        // A transport may return a caller-owned request or an authenticated copy.
+        try
+        {
+            response.RequestMessage = CloneRequestMetadata(response.RequestMessage ?? request);
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+    }
+
+    internal static async Task<HttpRequestMessage> CloneRequestAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        var clone = CloneRequestMetadata(request);
+        try
+        {
+            if (request.Content is not null)
+            {
+                clone.Content = new ByteArrayContent(await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
+                foreach (var header in request.Content.Headers)
+                {
+                    clone.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
+            }
+            return clone;
+        }
+        catch
+        {
+            clone.Dispose();
+            throw;
+        }
+    }
+
+    private static HttpRequestMessage CloneRequestMetadata(HttpRequestMessage request)
     {
         var clone = new HttpRequestMessage(request.Method, request.RequestUri)
         {
             Version = request.Version,
             VersionPolicy = request.VersionPolicy,
         };
-
-        if (request.Content is not null)
+        try
         {
-            await request.Content.LoadIntoBufferAsync().ConfigureAwait(false);
-            var bytes = await request.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-            var content = new ByteArrayContent(bytes);
-            foreach (var header in request.Content.Headers)
+            foreach (var header in request.Headers)
             {
-                content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                if (!header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) &&
+                    !header.Key.Equals(TunnelAuthorizationHeader, StringComparison.OrdinalIgnoreCase))
+                {
+                    clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
             }
-
-            clone.Content = content;
+            foreach (var option in request.Options)
+            {
+                ((IDictionary<string, object?>)clone.Options)[option.Key] = option.Value;
+            }
+            return clone;
         }
-
-        foreach (var header in request.Headers)
+        catch
         {
-            clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            clone.Dispose();
+            throw;
         }
-
-        foreach (KeyValuePair<string, object?> option in request.Options)
-        {
-            ((IDictionary<string, object?>)clone.Options)[option.Key] = option.Value;
-        }
-
-        return clone;
     }
 }

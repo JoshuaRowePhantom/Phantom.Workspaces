@@ -1,9 +1,11 @@
 using AgentSchema;
 using System.Collections.Specialized;
+using Avalonia.Threading;
 using Phantom.Workspaces.Agent.Gui;
 using Phantom.Workspaces.Agent.Gui.ViewModels;
 using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Remote;
 
 namespace Phantom.Workspaces.Agent.Gui.Tests;
 
@@ -40,6 +42,85 @@ public sealed class AgentViewModelSubAgentBrowserTests
     }
 
     // ── §10 Browser card ──────────────────────────────────────────────────────
+
+    [Fact]
+    public void SubAgentBrowserViewModel_TerminalToRunningWithHideCompletedTrue_ReappearsWithoutCollectionChange()
+    {
+        var child = new StubSubAgentItem("child", "Child", AgentChatCompletionState.Succeeded, DateTime.UtcNow);
+        var source = new System.Collections.ObjectModel.ObservableCollection<IRunningSubAgent> { child };
+        using var browser = new SubAgentBrowserViewModel(
+            new System.Collections.ObjectModel.ReadOnlyObservableCollection<IRunningSubAgent>(source));
+        browser.HideCompleted = true;
+        Assert.Empty(browser.VisibleItems);
+
+        child.ChangeState(AgentChatCompletionState.Running);
+        Assert.Same(child, Assert.Single(browser.VisibleItems));
+
+        child.ChangeState(AgentChatCompletionState.Failed);
+        Assert.Empty(browser.VisibleItems);
+    }
+
+    [Fact]
+    public void SubAgentBrowserViewModel_RemoveResetAndDispose_UnsubscribesCompletionHandlers()
+    {
+        var child = new StubSubAgentItem("child", "Child", AgentChatCompletionState.Running, DateTime.UtcNow);
+        var replacement = new StubSubAgentItem("new", "New", AgentChatCompletionState.Running, DateTime.UtcNow);
+        var source = new System.Collections.ObjectModel.ObservableCollection<IRunningSubAgent> { child };
+        var browser = new SubAgentBrowserViewModel(
+            new System.Collections.ObjectModel.ReadOnlyObservableCollection<IRunningSubAgent>(source));
+        Assert.Equal(1, child.SubscriberCount);
+        source[0] = replacement;
+        Assert.Equal(0, child.SubscriberCount);
+        Assert.Equal(1, replacement.SubscriberCount);
+        source.Clear();
+        Assert.Equal(0, replacement.SubscriberCount);
+        source.Add(child);
+        source.Remove(child);
+        Assert.Equal(0, child.SubscriberCount);
+        source.Add(replacement);
+        browser.Dispose();
+        Assert.Equal(0, replacement.SubscriberCount);
+    }
+
+    [Fact]
+    public void SubAgentBrowserViewModel_HideCompletedFalse_StateFlipKeepsAllItemsVisible()
+    {
+        var earlier = DateTime.UnixEpoch;
+        var child = new StubSubAgentItem("child", "Child", AgentChatCompletionState.Succeeded, earlier);
+        var other = new StubSubAgentItem("other", "Other", AgentChatCompletionState.Running, earlier.AddMinutes(1));
+        var source = new System.Collections.ObjectModel.ObservableCollection<IRunningSubAgent> { child, other };
+        using var browser = new SubAgentBrowserViewModel(
+            new System.Collections.ObjectModel.ReadOnlyObservableCollection<IRunningSubAgent>(source));
+        var before = browser.VisibleItems;
+        Assert.Equal(["other", "child"], before.Select(item => item.AgentId));
+        child.LastUpdatedAt = earlier.AddMinutes(2);
+        child.ChangeState(AgentChatCompletionState.Running);
+        Assert.Equal(["child", "other"], browser.VisibleItems.Select(item => item.AgentId));
+        Assert.NotSame(before, browser.VisibleItems);
+    }
+
+    [AvaloniaFact]
+    public async Task SubAgentBrowserViewModel_CompletionRaisedOffThread_RefreshesOnUiScheduler()
+    {
+        var child = new StubSubAgentItem("child", "Child", AgentChatCompletionState.Succeeded, DateTime.UtcNow);
+        var source = new System.Collections.ObjectModel.ObservableCollection<IRunningSubAgent> { child };
+        using var browser = new SubAgentBrowserViewModel(
+            new System.Collections.ObjectModel.ReadOnlyObservableCollection<IRunningSubAgent>(source));
+        browser.HideCompleted = true;
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        browser.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(browser.VisibleItems) && browser.VisibleItems.Count == 1)
+            {
+                Assert.True(Dispatcher.UIThread.CheckAccess());
+                completed.TrySetResult();
+            }
+        };
+
+        await Task.Run(() => child.ChangeState(AgentChatCompletionState.Running));
+        await completed.Task;
+        Assert.Same(child, Assert.Single(browser.VisibleItems));
+    }
 
     [Fact]
     public void BrowserCard_SortedReverseChronologically_ByLastUpdatedAt()
@@ -445,95 +526,97 @@ public sealed class AgentViewModelSubAgentBrowserTests
 
     // ── §14 Restored sub-agents ───────────────────────────────────────────
 
-    [Fact]
+    [AvaloniaFact]
     public async Task SubAgentsGroup_AppearsInEditorTree_WhenRestoredSubAgentsExist()
     {
         // Arrange: create a parent and a completed sub-agent.
         var chat = await CreateChatAsync();
         var subAgentChat = await CreateChatAsync();
-        var scheduler = new CapturingTaskScheduler();
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
         
         using var loggerFactory = new ObservableLoggerFactory();
         await using var viewModel = new AgentViewModel(chat, "parent", "", loggerFactory, scheduler);
 
-        // Act: Add a lazy sub-agent via reflection, then drain all scheduled tasks.
-        AddSubAgentViaReflection(chat, subAgentChat, scheduler);
-        // Drain multiple times to ensure all continuations run
-        for (int i = 0; i < 10; i++)
-            scheduler.Drain();
+        await AddSubAgentViaReflectionAsync(chat, subAgentChat, scheduler);
+        await AwaitRestoredChildrenAsync(viewModel, subAgentChat);
 
         // Assert: The sub-agents group node should appear.
         var root = Assert.Single(viewModel.EditorItems);
         Assert.Contains(root.Children, c => c.Id == "chat-sub-agents");
     }
 
-    [Fact]
+    [AvaloniaFact]
     public async Task SubAgentSlot_CreatedForRestoredSubAgent_AfterLeaseAcquired()
     {
         // Arrange: create a parent and a fake lazy sub-agent.
         var chat = await CreateChatAsync();
         var subAgentChat = await CreateChatAsync();
-        var scheduler = new CapturingTaskScheduler();
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
         
         using var loggerFactory = new ObservableLoggerFactory();
         await using var viewModel = new AgentViewModel(chat, "parent", "", loggerFactory, scheduler);
 
-        // Act: Add a lazy sub-agent via reflection, then drain all scheduled tasks.
-        AddSubAgentViaReflection(chat, subAgentChat, scheduler);
-        // Drain multiple times to ensure all continuations run
-        for (int i = 0; i < 10; i++)
-            scheduler.Drain();
+        await AddSubAgentViaReflectionAsync(chat, subAgentChat, scheduler);
+        await AwaitRestoredChildrenAsync(viewModel, subAgentChat);
 
         // Assert: The slot should be created.
         var slot = Assert.Single(viewModel.SubAgentsContainer.Slots);
         Assert.Equal(subAgentChat.AgentId, slot.AgentId);
     }
 
-    [Fact]
+    [AvaloniaFact]
     public async Task SubAgentSlot_NotCreatedImmediately_ForRestoredSubAgent_BeforeLeaseAcquired()
     {
         // Arrange: create a parent and a fake lazy sub-agent.
         var chat = await CreateChatAsync();
         var subAgentChat = await CreateChatAsync();
-        var scheduler = new CapturingTaskScheduler();
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
         
         using var loggerFactory = new ObservableLoggerFactory();
         await using var viewModel = new AgentViewModel(chat, "parent", "", loggerFactory, scheduler);
 
-        // Act: Add a lazy sub-agent via reflection, but DON'T drain the scheduler yet.
-        AddSubAgentViaReflection(chat, subAgentChat, scheduler);
-
-        // Assert: No slot should exist yet (before draining).
-        Assert.Empty(viewModel.SubAgentsContainer.Slots);
-        
-        // Drain all scheduled tasks to allow disposal to complete without hanging.
-        for (int i = 0; i < 10; i++)
-            scheduler.Drain();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await AddSubAgentViaReflectionAsync(chat, subAgentChat, scheduler, release.Task);
+        try
+        {
+            await viewModel.ChildCollectionPublication;
+            Assert.Empty(viewModel.SubAgentsContainer.Slots);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        await AwaitRestoredChildrenAsync(viewModel, subAgentChat);
     }
 
-    [Fact]
+    [AvaloniaFact]
     public async Task SubAgentsGroup_Count_IncludesRestoredSubAgents()
     {
         // Arrange: create a parent and two fake lazy sub-agents.
         var chat = await CreateChatAsync();
         var subAgentChat1 = await CreateChatAsync();
         var subAgentChat2 = await CreateChatAsync();
-        var scheduler = new CapturingTaskScheduler();
+        var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
         
         using var loggerFactory = new ObservableLoggerFactory();
         await using var viewModel = new AgentViewModel(chat, "parent", "", loggerFactory, scheduler);
 
-        // Act: Add the fake lazy sub-agents via reflection, then drain all scheduled tasks.
-        AddSubAgentViaReflection(chat, subAgentChat1, scheduler);
-        AddSubAgentViaReflection(chat, subAgentChat2, scheduler);
-        // Drain multiple times to ensure all continuations run
-        for (int i = 0; i < 10; i++)
-            scheduler.Drain();
+        await AddSubAgentViaReflectionAsync(chat, subAgentChat1, scheduler);
+        await AddSubAgentViaReflectionAsync(chat, subAgentChat2, scheduler);
+        await AwaitRestoredChildrenAsync(viewModel, subAgentChat1, subAgentChat2);
 
         // Assert: The count should reflect restored sub-agents.
         var root = Assert.Single(viewModel.EditorItems);
         var subAgentsNode = root.Children.Single(c => c.Id == "chat-sub-agents");
         Assert.Equal("Sub-agents (2)", subAgentsNode.Name);
+    }
+
+    private static async Task AwaitRestoredChildrenAsync(
+        AgentViewModel view, params AgentChat[] children)
+    {
+        await view.ChildCollectionPublication;
+        foreach (var child in children)
+            await view.WaitForLocalChildAsync(child.AgentSessionId);
     }
 
     // ── §796 Input queue disabled for sub-agents ──────────────────────────────
@@ -629,6 +712,252 @@ public sealed class AgentViewModelSubAgentBrowserTests
 
     // Helpers ───────────────────────────────────────────────────────────────
 
+    [AvaloniaFact]
+    public async Task AgentViewModel_RemoteChildSelection_OpensChildTranscript()
+    {
+        var parent = await CreateChatAsync();
+        var child = await CreateChatAsync();
+        var requested = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<IAgentChat>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var logger = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = parent, DisplayName = "Parent", Description = "",
+            LoggerFactory = logger, ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            RemoteChildResolver = (_, id, _) => { requested.TrySetResult(id); return release.Task; },
+        });
+        AddRemoteChild(parent, "child-alias", child.AgentSessionId);
+        await view.ChildCollectionPublication;
+        view.SubAgentsContainer.Browser.OpenChildCommand.Execute("child-alias");
+        Assert.True(requested.Task.IsCompleted, $"Selected node: {view.SelectedEditorItem?.Id}");
+        Assert.Equal("child-alias", await requested.Task);
+        Assert.Equal("sub-agent-child-alias", view.SelectedEditorItem?.Id);
+        release.SetResult(child);
+        await view.WaitForRemoteChildAsync("child-alias");
+        var slot = Assert.Single(view.SubAgentsContainer.Slots);
+        Assert.Same(slot.SubAgentViewModel.ConversationDetail, view.SelectedEditorItem?.DetailContent);
+        Assert.Same(child.History, slot.SubAgentViewModel.History);
+        view.NavigateToAgent(child.AgentSessionId);
+        Assert.Same(slot.SubAgentViewModel.ConversationDetail, view.SelectedEditorItem?.DetailContent);
+    }
+
+    [AvaloniaFact]
+    public async Task NavigateToAgent_RemoteCompletedChildWithHideCompletedTrue_OpensChildTranscript()
+    {
+        var parent = await CreateChatAsync();
+        var child = await CreateChatAsync();
+        using var logger = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = parent, DisplayName = "Parent", Description = "",
+            LoggerFactory = logger, ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            RemoteChildResolver = (_, _, _) => Task.FromResult<IAgentChat>(child),
+        });
+        AddRemoteChild(parent, "done", child.AgentSessionId, AgentChatCompletionState.Succeeded);
+        await view.ChildCollectionPublication;
+        view.NavigateToAgent(child.AgentSessionId);
+        await view.WaitForRemoteChildAsync("done");
+        Assert.Equal("sub-agent-done", view.SelectedEditorItem?.Id);
+        Assert.Same(child.History, Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel.History);
+    }
+
+    [AvaloniaFact]
+    public async Task AgentViewModel_RestoredIdleRemoteChild_OpensTranscript()
+    {
+        var parent = await CreateChatAsync();
+        var child = await CreateChatAsync();
+        AddRemoteChild(parent, "restored-idle", child.AgentSessionId, AgentChatCompletionState.Unknown);
+        using var logger = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = parent, DisplayName = "Parent", Description = "",
+            LoggerFactory = logger, ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            RemoteChildResolver = (_, _, _) => Task.FromResult<IAgentChat>(child),
+        });
+        view.NavigateToAgent("restored-idle");
+        await view.WaitForRemoteChildAsync("restored-idle");
+        Assert.Same(child.History, Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel.History);
+        Assert.Equal("sub-agent-restored-idle", view.SelectedEditorItem?.Id);
+    }
+
+    [AvaloniaFact]
+    public async Task AgentViewModel_RemoteChildAttachFailure_ShowsRetryableChildDetail()
+    {
+        var parent = await CreateChatAsync();
+        var child = await CreateChatAsync();
+        var attempts = 0;
+        using var logger = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = parent, DisplayName = "Parent", Description = "",
+            LoggerFactory = logger, ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            RemoteChildResolver = (_, _, _) => ++attempts == 1
+                ? Task.FromException<IAgentChat>(new InvalidOperationException("unavailable"))
+                : Task.FromResult<IAgentChat>(child),
+        });
+        AddRemoteChild(parent, "child", child.AgentSessionId);
+        await view.ChildCollectionPublication;
+        view.NavigateToAgent("child");
+        await view.WaitForRemoteChildAsync("child");
+        Assert.Equal("sub-agent-child", view.SelectedEditorItem?.Id);
+        Assert.IsType<AgentChatPlaceholderDetailViewModel>(view.SelectedEditorItem?.DetailContent);
+        view.NavigateToAgent("child");
+        await view.WaitForRemoteChildAsync("child");
+        Assert.Equal(2, attempts);
+        Assert.Same(child.History, Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel.History);
+    }
+
+    [AvaloniaFact]
+    public async Task AgentViewModel_RemoteNestedChild_UsesIndependentTranscriptAndNavigation()
+    {
+        var parent = await CreateChatAsync();
+        var child = await CreateChatAsync();
+        var nested = await CreateChatAsync();
+        AddRemoteChild(child, "nested-alias", nested.AgentSessionId);
+        using var logger = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = parent, DisplayName = "Parent", Description = "",
+            LoggerFactory = logger, ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            RemoteChildResolver = (chat, _, _) => Task.FromResult<IAgentChat>(
+                ReferenceEquals(chat, parent) ? child : nested),
+        });
+        AddRemoteChild(parent, "child-alias", child.AgentSessionId);
+        await view.ChildCollectionPublication;
+        view.NavigateToAgent("child-alias");
+        await view.WaitForRemoteChildAsync("child-alias");
+        view.NavigateToAgent(nested.AgentSessionId);
+        var childView = Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel;
+        await childView.WaitForRemoteChildAsync("nested-alias");
+        Assert.Equal("sub-agent-nested-alias", view.SelectedEditorItem?.Id);
+        Assert.Same(nested.History,
+            Assert.Single(childView.SubAgentsContainer.Slots).SubAgentViewModel.History);
+        Assert.Same(Assert.Single(childView.SubAgentsContainer.Slots).SubAgentViewModel.ConversationDetail,
+            view.SelectedEditorItem!.DetailContent);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NavigateToAgent_UnloadedRemoteNestedChild_OpensDirectLink(bool useSessionId)
+    {
+        var parent = await CreateChatAsync();
+        var child = await CreateChatAsync();
+        var nested = await CreateChatAsync();
+        AddRemoteChild(child, "nested-alias", nested.AgentSessionId);
+        AddRemoteChild(parent, "child-alias", child.AgentSessionId,
+            nested: [new RemoteChildItem("nested-alias", nested.AgentSessionId, AgentChatCompletionState.Succeeded)]);
+        var requests = new List<string>();
+        using var logger = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = parent, DisplayName = "Parent", Description = "",
+            LoggerFactory = logger, ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            RemoteChildResolver = (chat, id, _) =>
+            {
+                requests.Add(id);
+                return Task.FromResult<IAgentChat>(ReferenceEquals(chat, parent) ? child : nested);
+            },
+        });
+
+        view.NavigateToAgent(useSessionId ? nested.AgentSessionId : "nested-alias");
+        await view.WaitForRemoteNavigationAsync();
+
+        Assert.Equal(["child-alias", "nested-alias"], requests);
+        var childView = Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel;
+        var nestedView = Assert.Single(childView.SubAgentsContainer.Slots).SubAgentViewModel;
+        Assert.Equal("sub-agent-nested-alias", view.SelectedEditorItem?.Id);
+        Assert.Same(nested.History, nestedView.History);
+        Assert.Same(nestedView.ConversationDetail, view.SelectedEditorItem?.DetailContent);
+    }
+
+    [AvaloniaFact]
+    public async Task AgentViewModel_RemoteChildIdentityReplacement_ReattachesInsteadOfShowingStaleTranscript()
+    {
+        var parent = await CreateChatAsync();
+        var oldChild = await CreateChatAsync();
+        var newChild = await CreateChatAsync();
+        using var logger = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = parent, DisplayName = "Parent", Description = "",
+            LoggerFactory = logger, ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            RemoteChildResolver = (_, _, _) => Task.FromResult<IAgentChat>(
+                parent.SubAgents.Single() is IRemoteSubagentReference reference
+                    && reference.AgentSessionId == oldChild.AgentSessionId ? oldChild : newChild),
+        });
+        AddRemoteChild(parent, "alias", oldChild.AgentSessionId);
+        await view.ChildCollectionPublication;
+        view.NavigateToAgent("alias");
+        await view.WaitForRemoteChildAsync("alias");
+        Assert.Same(oldChild.History, Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel.History);
+        var field = typeof(AgentChat).GetField("subAgentItems",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var collection = (System.Collections.ObjectModel.ObservableCollection<IRunningSubAgent>)field!.GetValue(parent)!;
+        collection[0] = new RemoteChildItem("alias", newChild.AgentSessionId, AgentChatCompletionState.Running);
+        // The alias still refers to the old attachment until the replacement is published.
+        await view.ChildCollectionPublication;
+        await view.WaitForRemoteChildAsync("alias");
+        Assert.Same(newChild.History, Assert.Single(view.SubAgentsContainer.Slots).SubAgentViewModel.History);
+        Assert.Equal("sub-agent-alias", view.SelectedEditorItem?.Id);
+    }
+
+    [AvaloniaFact]
+    public async Task AgentViewModel_RemovedRemoteChild_CancelsPendingViewer()
+    {
+        var parent = await CreateChatAsync();
+        var pending = new TaskCompletionSource<IAgentChat>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken attachmentToken = default;
+        using var logger = new ObservableLoggerFactory();
+        await using var view = new AgentViewModel(new AgentViewModelOptions
+        {
+            AgentChat = parent, DisplayName = "Parent", Description = "",
+            LoggerFactory = logger, ForegroundScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+            RemoteChildResolver = (_, _, ct) =>
+            {
+                attachmentToken = ct;
+                ct.Register(() => pending.TrySetCanceled(ct));
+                return pending.Task;
+            },
+        });
+        AddRemoteChild(parent, "removed", "removed-session");
+        await view.ChildCollectionPublication;
+        view.NavigateToAgent("removed");
+        var attachment = view.WaitForRemoteChildAsync("removed");
+        var field = typeof(AgentChat).GetField("subAgentItems",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var collection = (System.Collections.ObjectModel.ObservableCollection<IRunningSubAgent>)field!.GetValue(parent)!;
+        collection.RemoveAt(0);
+        await view.ChildCollectionPublication;
+        await attachment;
+        Assert.True(attachmentToken.IsCancellationRequested);
+        Assert.Empty(view.SubAgentsContainer.Slots);
+        Assert.Equal("chat-sub-agents", view.SelectedEditorItem?.Id);
+    }
+
+    private static void AddRemoteChild(
+        AgentChat parent, string agentId, string sessionId,
+        AgentChatCompletionState state = AgentChatCompletionState.Running,
+        IReadOnlyList<IRunningSubAgent>? nested = null)
+    {
+        var field = typeof(AgentChat).GetField("subAgentItems",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var collection = (System.Collections.ObjectModel.ObservableCollection<IRunningSubAgent>)field!.GetValue(parent)!;
+        collection.Add(new RemoteChildItem(agentId, sessionId, state, nested));
+    }
+
+    private sealed record RemoteChildItem(
+        string AgentId, string AgentSessionId, AgentChatCompletionState CompletionState,
+        IReadOnlyList<IRunningSubAgent>? Children = null)
+        : IRemoteSubagentReference
+    {
+        public string DisplayName => AgentId;
+        public string Description => "";
+        public string Name => AgentId;
+        public DateTime LastUpdatedAt => DateTime.UtcNow;
+        public IReadOnlyList<IRunningSubAgent> SubAgents => Children ?? [];
+    }
+
     private static AgentDefinition CreateAgentDefinition()
         => AgentDefinitionLoader.LoadAgentFromJson(
             """
@@ -697,13 +1026,14 @@ public sealed class AgentViewModelSubAgentBrowserTests
     /// Adds a sub-agent to AgentChat.subAgentItems via reflection and scheduler.
     /// Creates a real SubAgent with a fake factory that returns a pre-completed lease.
     /// </summary>
-    private static void AddSubAgentViaReflection(AgentChat chat, AgentChat subAgentChat, TaskScheduler scheduler)
+    private static async Task AddSubAgentViaReflectionAsync(
+        AgentChat chat, AgentChat subAgentChat, TaskScheduler scheduler, Task? leaseGate = null)
     {
         var field = typeof(AgentChat).GetField("subAgentItems", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         var collection = (System.Collections.ObjectModel.ObservableCollection<IRunningSubAgent>)field!.GetValue(chat)!;
         
         // Create a fake factory that returns a completed lease immediately
-        var fakeFactory = new FakeRunningAgentChatFactory(subAgentChat, scheduler);
+        var fakeFactory = new FakeRunningAgentChatFactory(subAgentChat, scheduler, leaseGate);
         
         // Create a real SubAgent (lazy path) using reflection to access internal constructor
         var subAgentType = typeof(SubAgent);
@@ -729,7 +1059,7 @@ public sealed class AgentViewModelSubAgentBrowserTests
         var subAgent = (SubAgent)lazyConstructor.Invoke([sessionId, fakeFactory]);
         
         // Schedule the add on the foreground scheduler, just like RestoreSubAgentsAsync does
-        Task.Factory.StartNew(
+        await Task.Factory.StartNew(
             () => collection.Add(subAgent),
             CancellationToken.None,
             TaskCreationOptions.None,
@@ -743,36 +1073,30 @@ public sealed class AgentViewModelSubAgentBrowserTests
     {
         private readonly AgentChat _agentChat;
         private readonly TaskScheduler _scheduler;
+        private readonly Task? _leaseGate;
 
-        public FakeRunningAgentChatFactory(AgentChat agentChat, TaskScheduler scheduler)
+        public FakeRunningAgentChatFactory(AgentChat agentChat, TaskScheduler scheduler, Task? leaseGate)
         {
             _agentChat = agentChat;
             _scheduler = scheduler;
+            _leaseGate = leaseGate;
         }
 
         public System.Collections.ObjectModel.ObservableCollection<RunningAgentChat> RunningSessions { get; } = [];
 
-        public Task<RunningAgentChatLease> GetAsync(AgentSessionId sessionId, bool registerAsRunningAgent = true, CancellationToken ct = default)
+        public async Task<RunningAgentChatLease> GetAsync(AgentSessionId sessionId, bool registerAsRunningAgent = true, CancellationToken ct = default)
         {
-            var tcs = new TaskCompletionSource<RunningAgentChatLease>();
-            
-            // Schedule the lease creation on the foreground scheduler
-            Task.Factory.StartNew(
-                () =>
-                {
-                    var sessionIdStruct = new AgentSessionId(_agentChat.AgentSessionId);
-                    var lease = new RunningAgentChatLease(
-                        sessionIdStruct,
-                        _agentChat,
-                        () => ValueTask.CompletedTask,
-                        localAgentChat: _agentChat);
-                    tcs.SetResult(lease);
-                },
-                CancellationToken.None,
+            if (_leaseGate is not null)
+                await _leaseGate.WaitAsync(ct).ConfigureAwait(false);
+            return await Task.Factory.StartNew(
+                () => new RunningAgentChatLease(
+                    new AgentSessionId(_agentChat.AgentSessionId),
+                    _agentChat,
+                    () => ValueTask.CompletedTask,
+                    localAgentChat: _agentChat),
+                ct,
                 TaskCreationOptions.None,
-                _scheduler);
-            
-            return tcs.Task;
+                _scheduler).ConfigureAwait(false);
         }
 
         public Task<RunningAgentChatLease> CreateAsync(AgentDefinition definition, AgentSessionId sessionId, AgentServices? services = null, string? displayNameOverride = null, string? descriptionOverride = null, string? nameOverride = null, CancellationToken ct = default)
@@ -795,42 +1119,6 @@ public sealed class AgentViewModelSubAgentBrowserTests
     /// <summary>
     /// Queues tasks without executing them until <see cref="Drain"/> is called.
     /// </summary>
-    private sealed class CapturingTaskScheduler : TaskScheduler
-    {
-        private readonly List<Task> _queue = [];
-        // After Drain() is called, tasks are executed inline immediately when queued.
-        // This prevents a deadlock during AgentChat.DisposeAsync: when the CTS is
-        // cancelled, RunProcessLoopAsync's continuation is queued here; without
-        // auto-drain that continuation would never run and processTask would hang.
-        private volatile bool _autoDrain;
-
-        public bool HasPendingTasks => _queue.Count > 0;
-
-        public void Drain()
-        {
-            // Keep draining until no more tasks are queued
-            while (_queue.Count > 0)
-            {
-                var tasks = _queue.ToList();
-                _queue.Clear();
-                foreach (var task in tasks)
-                    TryExecuteTask(task);
-                // After executing, new tasks might have been queued, so loop again
-            }
-            _autoDrain = true;
-        }
-
-        protected override IEnumerable<Task>? GetScheduledTasks() => _queue;
-        protected override void QueueTask(Task task)
-        {
-            if (_autoDrain)
-                TryExecuteTask(task);
-            else
-                _queue.Add(task);
-        }
-        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
-    }
-
     private sealed class StubSubAgentItem(
         string agentId,
         string displayName,
@@ -840,8 +1128,20 @@ public sealed class AgentViewModelSubAgentBrowserTests
         public string AgentId { get; } = agentId;
         public string DisplayName { get; } = displayName;
         public string Description => string.Empty;
-        public AgentChatCompletionState CompletionState { get; } = completionState;
-        public DateTime LastUpdatedAt { get; } = lastUpdatedAt;
+        public AgentChatCompletionState CompletionState { get; private set; } = completionState;
+        public DateTime LastUpdatedAt { get; set; } = lastUpdatedAt;
         public IReadOnlyList<IRunningSubAgent> SubAgents => [];
+        private EventHandler? completionStateChanged;
+        public int SubscriberCount => this.completionStateChanged?.GetInvocationList().Length ?? 0;
+        public event EventHandler? CompletionStateChanged
+        {
+            add => this.completionStateChanged += value;
+            remove => this.completionStateChanged -= value;
+        }
+        public void ChangeState(AgentChatCompletionState state)
+        {
+            this.CompletionState = state;
+            this.completionStateChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 }

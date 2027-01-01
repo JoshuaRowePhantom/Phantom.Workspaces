@@ -46,7 +46,7 @@
                                         <DataTemplate DataType="vm:InputQueueEntryViewModel">
                                             <Border Classes="queue-item-card">
                                                 <Grid ColumnDefinitions="*,Auto"
-                                                      RowDefinitions="Auto,Auto"
+                                                      RowDefinitions="Auto,Auto,Auto"
                                                       ColumnSpacing="8"
                                                       RowSpacing="6">
                                                     <StackPanel IsVisible="{Binding IsEditing}"
@@ -73,6 +73,7 @@
                                                     </StackPanel>
 
                                                 <Button Command="{Binding EditCommand}"
+                                                        IsEnabled="{Binding CanEdit}"
                                                         Classes="queue-item-trigger"
                                                         IsVisible="{Binding IsNotEditing}"
                                                         Grid.Column="0"
@@ -132,11 +133,17 @@
                                                         </ItemsControl.ItemTemplate>
                                                     </ItemsControl>
 
+                                                    <TextBlock Grid.Row="2" Grid.ColumnSpan="2"
+                                                               Text="{Binding DeliveryStatus}"
+                                                               IsVisible="{Binding HasDeliveryStatus}"
+                                                               TextWrapping="Wrap"
+                                                               Classes="caption"/>
                                                     <StackPanel Grid.Column="1"
                                                                 Orientation="Horizontal"
                                                                 Spacing="6"
                                                                 VerticalAlignment="Center">
                                                         <Button Command="{Binding RemoveCommand}"
+                                                                IsEnabled="{Binding CanRemove}"
                                                                 Content="✕"
                                                                 Classes="queue-glyph-button queue-danger-button queue-danger-pill"
                                                                 VerticalAlignment="Center"/>

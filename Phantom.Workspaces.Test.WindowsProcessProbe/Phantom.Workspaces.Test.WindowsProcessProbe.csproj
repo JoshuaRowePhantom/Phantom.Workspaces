@@ -16,4 +16,5 @@
   <ItemGroup>
     <None Include="FixedProbe.cmd" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Import Project="..\scripts\TestHelperOutputProducer.targets" />
 </Project>
