@@ -556,10 +556,11 @@ internal sealed partial class DataAccessAgentSessionRuntimeHostFactory
             }
             if (replacementLease is null && recoveredOwnership is not null)
             {
+                // Keep the durable fence without ending observers while the owner is still cleaning up.
                 operation = operation with
                 {
-                    State = AgentSessionOwnerRestartState.Blocked,
-                    Message = "Replacement ownership cleanup has not been confirmed. Replacement is blocked.",
+                    State = AgentSessionOwnerRestartState.Committed,
+                    Message = "Replacement ownership cleanup is in progress.",
                 };
                 try
                 {
@@ -573,14 +574,28 @@ internal sealed partial class DataAccessAgentSessionRuntimeHostFactory
                 try
                 {
                     await this.WaitForRestartCleanupAsync(() => recoveredOwnership.DisposeAsync().AsTask()).ConfigureAwait(false);
+                    if (hosted is null)
+                        await state.ReleaseAsync(CancellationToken.None).ConfigureAwait(false);
                 }
                 catch
                 {
+                    operation = operation with
+                    {
+                        State = AgentSessionOwnerRestartState.Blocked,
+                        Message = "Replacement ownership cleanup has not been confirmed. Replacement is blocked.",
+                    };
+                    try
+                    {
+                        await state.SaveRestartAsync(operation, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                        return await this.QuarantineRestartAsync(
+                            state, operation, table, oldRuntime, replacement, replacementLease, recoveredOwnership).ConfigureAwait(false);
+                    }
                     this.PublishRestartState(table, oldRuntime?.Chat, request, operation.ToResult());
                     throw;
                 }
-                if (hosted is null)
-                    await state.ReleaseAsync(CancellationToken.None).ConfigureAwait(false);
             }
             if (replacementLease is not null
                 && (!this.hostedRuntimes.TryGetValue(expected.AgentSessionId, out var published)
