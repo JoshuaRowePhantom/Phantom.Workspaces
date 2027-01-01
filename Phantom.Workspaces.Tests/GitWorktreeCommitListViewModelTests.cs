@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using LibGit2Sharp;
 using Phantom.Workspaces.Testing;
@@ -208,6 +209,62 @@ public sealed class GitWorktreeCommitListViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task RefreshAsync_CancellationWaitsForGitWorkerToReleaseHead()
+    {
+        string targetBranchName;
+        using (var repo = this.InitRepo(out var sig))
+        {
+            MakeCommit(repo, sig, "readme.txt", "initial", "Initial commit");
+            targetBranchName = repo.Head.FriendlyName;
+        }
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var releaseWorker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var headOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var headClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var headPath = Path.Combine(this.repoDir, ".git", "HEAD");
+        GitWorktreeCommitListViewModel.GitWorkStartedForTests = () =>
+        {
+            try
+            {
+                // Model a Windows Git read that doesn't share delete and can't be interrupted.
+                using var head = File.OpenRead(headPath);
+                headOpened.SetResult();
+                releaseWorker.Task.GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                headOpened.TrySetException(ex);
+                throw;
+            }
+            finally
+            {
+                headClosed.SetResult();
+            }
+        };
+
+        var vm = new GitWorktreeCommitListViewModel();
+        var refresh = vm.RefreshAsync(this.repoDir, targetBranchName, TaskScheduler.Default, cts.Token);
+        bool completedWhileHeadWasOpen;
+        try
+        {
+            await headOpened.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken);
+            cts.Cancel();
+            completedWhileHeadWasOpen = refresh.IsCompleted;
+        }
+        finally
+        {
+            GitWorktreeCommitListViewModel.GitWorkStartedForTests = null;
+            releaseWorker.TrySetResult();
+            // Drain the test handle even if the test itself was canceled.
+            await headClosed.Task.WaitAsync(TimeSpan.FromSeconds(15), CancellationToken.None);
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refresh);
+        Assert.False(completedWhileHeadWasOpen, "Canceled refresh completed before its Git worker closed HEAD.");
+    }
+
+    [Fact]
     public async Task RefreshAsync_AppliesCollectionMutationsOnForegroundScheduler()
     {
         string targetBranchName;
@@ -239,5 +296,3 @@ public sealed class GitWorktreeCommitListViewModelTests : IDisposable
         Assert.All(observedThreadIds, id => Assert.Equal(pumpThreadId, id));
     }
 }
-
-
