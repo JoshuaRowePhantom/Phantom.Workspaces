@@ -561,7 +561,8 @@ try
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-MxcRuntimeZip.ps1') `
                 -ZipPath $zipPath `
                 -RuntimeIdentifier $runtimeIdentifier `
-                -ManagedOutputPath $dotnetArtifactsDirectory
+                -ManagedOutputPath $dotnetArtifactsDirectory `
+                -HostBinaryLocation (Join-Path $publishDirectory 'Phantom.Workspaces.exe')
         }
         finally
         {
