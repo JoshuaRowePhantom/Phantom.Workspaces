@@ -7,31 +7,127 @@ using MongoDB.Bson;
 using Phantom.Workspaces.Llm.Echo;
 using Phantom.Workspaces.Llm.Interfaces;
 using Phantom.Workspaces.Llm.Secrets;
-using System.Security;
+using Phantom.Workspaces.Llm.Tests;
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
 public class AgentFactoryTests
 {
     [Fact]
+    public async Task CreateAgentChatAsync_NoBroker_OptionalCredentialDoesNotPreventFirstAnswer()
+    {
+        var environment = new McpCredentialTestEnvironment();
+        var client = McpCredentialTestEnvironment.Client();
+        await using var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
+        {
+            AgentDefinition = McpCredentialTestEnvironment.Definition(),
+            AgentServices = environment.Services(client) with { AccessBroker = null },
+            PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
+        });
+        await McpCredentialTestEnvironment.AssertUsableUnavailableAsync(chat, client, environment, expectedRequests: 0);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("failed")]
+    [InlineData("denied")]
+    [InlineData("cancelled")]
+    [InlineData("reacquisition")]
+    [InlineData("authorization")]
+    public async Task CreateAgentChatAsync_RequiredCoreCredentialIsUnavailable_FailsClosed(string outcome)
+    {
+        var environment = new McpCredentialTestEnvironment
+        {
+            Acquire = (_, _) => Task.FromResult(McpCredentialTestEnvironment.Failure(outcome)),
+        };
+        var exception = await Record.ExceptionAsync(() => AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
+        {
+            AgentDefinition = McpCredentialTestEnvironment.Definition(required: true),
+            AgentServices = environment.Services(McpCredentialTestEnvironment.Client()),
+            PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
+        }));
+        Assert.True(exception is SecretMaterializationRefusedException or SecretMaterializationFailedException);
+        Assert.Equal("Required", Assert.Single(environment.Requests).Reference.Name);
+        Assert.Empty(environment.HttpRequests);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("failed")]
+    [InlineData("denied")]
+    [InlineData("cancelled")]
+    [InlineData("reacquisition")]
+    [InlineData("authorization")]
+    public async Task CreateAgentChatAsync_McpCredentialIsUnavailable_ChatStaysUsableAndServerIsUnavailable(string outcome)
+    {
+        var environment = new McpCredentialTestEnvironment
+        {
+            Acquire = (_, _) => Task.FromResult(McpCredentialTestEnvironment.Failure(outcome)),
+        };
+        var client = McpCredentialTestEnvironment.Client();
+        await using var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
+        {
+            AgentDefinition = McpCredentialTestEnvironment.Definition(),
+            AgentServices = environment.Services(client),
+            PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
+        });
+        await McpCredentialTestEnvironment.AssertUsableUnavailableAsync(chat, client, environment);
+    }
+    [Fact]
+    public async Task AgentFactory_CreateAgentChat_SessionDefinitionWithSecret_MaterializesWithoutManifest()
+    {
+        // #1401: a session launch passes a prebuilt AgentDefinition and NO manifest. The inverted
+        // gate must still materialize ${SECRET:...} — request the secret, rewrite to an opaque
+        // handle, and populate the resolver.
+        const string plaintext = "super-secret-token";
+        var provider = new Secrets.ManifestAccessTestBroker { Material = plaintext };
+        var definition = AgentDefinition.FromJson("""
+        {
+          "kind": "prompt",
+          "name": "session-agent",
+          "model": {
+            "id": "gpt-test",
+            "provider": "github-copilot",
+            "connection": { "kind": "key", "apiKey": "${SECRET:GitHubToken}" }
+          }
+        }
+        """) ?? throw new InvalidOperationException("Failed to load definition.");
+
+        await using var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
+        {
+            AgentDefinition = definition,
+            AgentSessionId = "session-1",
+            AgentServices = new AgentServices { AccessBroker = provider, ChatClientOverride = new DeterministicTestChatClient() },
+            PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
+        });
+
+        Assert.Single(provider.Requests);
+        var promptAgent = Assert.IsType<PromptAgent>(chat.AgentDefinition);
+        var connection = Assert.IsType<ApiKeyConnection>(promptAgent.Model!.Connection);
+        Assert.StartsWith("${SECRET:", connection.ApiKey, StringComparison.Ordinal);
+        Assert.NotEqual("${SECRET:GitHubToken}", connection.ApiKey);
+        Assert.DoesNotContain(plaintext, chat.AgentDefinition!.ToJson(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task CreateAgentChatAsync_SecretInManifest_CallsSecretProviderAndKeepsDefinitionTokenized()
     {
         const string plaintext = "super-secret-token";
-        var provider = new FakeSecretProvider();
-        provider.Secrets["GitHubToken"] = ToSecureString(plaintext);
+        var provider = new Secrets.ManifestAccessTestBroker { Material = plaintext };
         var manifest = LoadSecretManifest("${SECRET:GitHubToken}", provider: "github-copilot");
 
         await using var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
         {
             AgentManifest = manifest,
-            AgentServices = new AgentServices { SecretProvider = provider, ChatClientOverride = new DeterministicTestChatClient() },
+            AgentServices = new AgentServices { AccessBroker = provider, ChatClientOverride = new DeterministicTestChatClient() },
             PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
         });
 
-        Assert.Equal(1, provider.CallCount);
+        Assert.Single(provider.Requests);
         var promptAgent = Assert.IsType<PromptAgent>(chat.AgentDefinition);
         var connection = Assert.IsType<ApiKeyConnection>(promptAgent.Model!.Connection);
         Assert.StartsWith("${SECRET:", connection.ApiKey, StringComparison.Ordinal);
@@ -42,14 +138,14 @@ public class AgentFactoryTests
     [Fact]
     public async Task CreateAgentChatAsync_SecretProviderRefuses_ThrowsSecretMaterializationRefusedException()
     {
-        var provider = new FakeSecretProvider { ReturnNull = true };
+        var provider = new Secrets.ManifestAccessTestBroker { Deny = true };
         var manifest = LoadSecretManifest("${SECRET:GitHubToken}", provider: "github-copilot");
 
         var exception = await Assert.ThrowsAsync<SecretMaterializationRefusedException>(() =>
             AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
             {
                 AgentManifest = manifest,
-                AgentServices = new AgentServices { SecretProvider = provider },
+                AgentServices = new AgentServices { AccessBroker = provider },
                 PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
             }));
 
@@ -61,13 +157,9 @@ public class AgentFactoryTests
     {
         const string token = "${SECRET:handle}";
         const string plaintext = "byok-secret-token";
-        var secure = ToSecureString(plaintext, makeReadOnly: false);
-        var resolver = new SecretPlaceholderResolver();
-        resolver.Register(token, new SecretRetriever
-        {
-            SecretName = "ApiKey",
-            Secret = _ => Task.FromResult(secure),
-        });
+        await using var resolver = new SecretPlaceholderResolver();
+        var credential = Secrets.ManifestAccessTestBroker.CreateResult(plaintext);
+        resolver.Register(token, credential);
         var agent = AgentDefinitionLoader.LoadAgentFromJson($$"""
         {
           "kind": "prompt",
@@ -85,26 +177,126 @@ public class AgentFactoryTests
             new AgentServices { SecretPlaceholderResolver = resolver });
 
         var client = Assert.IsType<CopilotSdkChatClient>(result.ChatClient);
-        Assert.Equal(plaintext, client.ByokOptions!.ApiKey);
-        Assert.Throws<ObjectDisposedException>(() => secure.AppendChar('x'));
+        Assert.Equal(plaintext, await AgentAccessTestBroker.UseLeaseAsync(client.ByokOptions!.ApiKeyLease!));
+        await resolver.DisposeAsync();
+        Assert.IsType<Phantom.Workspaces.Llm.Interfaces.Access.SensitiveValueUseFailed<int>>(
+            await credential.Lease.UseAsync((_, _) => ValueTask.FromResult(1), CancellationToken.None));
     }
 
     [Fact]
-    public async Task CreateAgentChatAsync_NoSecretProvider_LeavesLegacySecretPlaceholderPathIntact()
+    public async Task CreateChatClientAsync_McpToolSecretPlaceholder_TransportReceivesResolvedSecretNotRawPlaceholder()
+    {
+        var environment = new McpCredentialTestEnvironment();
+        var (materializedDefinition, materializedServices) = await AgentFactory.MaterializeSecretsIfNeededAsync(
+            McpCredentialTestEnvironment.Definition(),
+            environment.Services(McpCredentialTestEnvironment.Client()),
+            manifest: null,
+            agentSessionId: null,
+            CancellationToken.None);
+        Assert.Empty(environment.Requests);
+        var tool = Assert.IsAssignableFrom<McpTool>(Assert.Single(AgentFactory.ExtractTools(materializedDefinition!)!));
+        var transport = await Mcp.McpTransportFactory.CreateMcpTransportAsync(
+            tool, materializedServices, NullLoggerFactory.Instance, CancellationToken.None);
+        await using var owner = (IAsyncDisposable)transport;
+        await using var client = await ModelContextProtocol.Client.McpClient.CreateAsync(
+            transport, cancellationToken: CancellationToken.None);
+        Assert.Single(await McpClientToolListing.ListToolsAsync(client, CancellationToken.None));
+        Assert.Single(environment.Requests);
+        Assert.True(environment.HttpRequests["optional.test"] > 0);
+        await client.DisposeAsync();
+        await owner.DisposeAsync();
+        Assert.IsType<Phantom.Workspaces.Llm.Interfaces.Access.SensitiveValueUseFailed<int>>(
+            await Assert.Single(environment.Results).Lease.UseAsync((_, _) => ValueTask.FromResult(1),
+                CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task CreateAgentChatAsync_NoAccessBroker_RejectsUnresolvedSecret()
     {
         var manifest = LoadSecretManifest("${SECRET:GitHubToken}", provider: "github-copilot", modelId: "test");
 
-        await using var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
+        await Assert.ThrowsAsync<SecretMaterializationRefusedException>(() => AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
         {
             AgentManifest = manifest,
             AgentServices = new AgentServices { ChatClientOverride = new DeterministicTestChatClient() },
             PersistenceStoreFactory = (_, _) => ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore()),
-        });
-
-        var promptAgent = Assert.IsType<PromptAgent>(chat.AgentDefinition);
-        var connection = Assert.IsType<ApiKeyConnection>(promptAgent.Model!.Connection);
-        Assert.Equal("${SECRET:GitHubToken}", connection.ApiKey);
+        }));
     }
+
+    [Fact]
+    public async Task AgentFactory_GitHubModelsConnection_SecretPlaceholder_ResolvesViaSecretResolver()
+    {
+        // #1398: a github-models connection whose apiKey is a ${SECRET:...} placeholder must resolve
+        // through the secret resolver on the async factory path. If the resolver were bypassed the
+        // placeholder would be treated as an environment-variable name and creation would throw.
+        const string token = "${SECRET:GitHubModelsKey}";
+        var resolver = new SecretPlaceholderResolver();
+        resolver.Register(token, Secrets.ManifestAccessTestBroker.CreateResult("resolved-models-key"));
+        var agent = AgentDefinitionLoader.LoadAgentFromJson($$"""
+        {
+          "kind": "prompt",
+          "name": "github-models-agent",
+          "model": {
+            "id": "gpt-4.1-mini",
+            "provider": "github-models",
+            "apiType": "OpenAI",
+            "connection": { "kind": "key", "endpoint": "https://models.github.ai/inference", "apiKey": "{{token}}" }
+          },
+          "tools": []
+        }
+        """);
+
+        var (client, displayName) = await AgentFactory.CreateChatClientAsync(
+            agent,
+            new AgentServices { SecretPlaceholderResolver = resolver });
+
+        Assert.NotNull(client);
+        Assert.Equal("GitHub Models (gpt-4.1-mini at https://models.github.ai/inference)", displayName);
+    }
+
+    [Fact]
+    public async Task AgentFactory_GitHubCopilotByokConnection_SecretPlaceholder_ResolvesViaSecretResolver()
+    {
+        // #1398: a BYOK (openai/azure-openai) connection with a ${SECRET:...} apiKey resolves via the
+        // secret resolver, so the resolved plaintext lands in the SDK's BYOK options.
+        const string token = "${SECRET:ByokKey}";
+        var resolver = new SecretPlaceholderResolver();
+        resolver.Register(token, Secrets.ManifestAccessTestBroker.CreateResult("resolved-byok-key"));
+        var agent = AgentDefinitionLoader.LoadAgentFromJson($$"""
+        {
+          "kind": "prompt",
+          "name": "byok-agent",
+          "model": {
+            "id": "gpt-test",
+            "provider": "openai",
+            "connection": { "kind": "key", "endpoint": "http://localhost:12345/", "apiKey": "{{token}}" }
+          }
+        }
+        """);
+
+        var result = await AgentFactory.CreateChatClientAsync(
+            agent,
+            new AgentServices { SecretPlaceholderResolver = resolver });
+
+        var client = Assert.IsType<CopilotSdkChatClient>(result.ChatClient);
+        Assert.Equal("resolved-byok-key", await AgentAccessTestBroker.UseLeaseAsync(client.ByokOptions!.ApiKeyLease!));
+    }
+
+    [Fact]
+    public void AgentFactory_ResolveApiKey_LegacyResolverTypesRemoved()
+    {
+        // #1398: the synchronous ResolveApiKey duplicate (and its IApiKeyResolver member) were
+        // removed so that all API-key resolution flows through the async resolver-first path.
+        var syncOnAgentFactory = typeof(AgentFactory)
+            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+            .Where(method => method.Name == "ResolveApiKey")
+            .ToArray();
+        Assert.Empty(syncOnAgentFactory);
+
+        Assert.Null(typeof(AgentFactory).Assembly.GetType("Phantom.Workspaces.Llm.IApiKeyResolver"));
+        Assert.Null(typeof(AgentFactory).Assembly.GetType("Phantom.Workspaces.Llm.EnvironmentApiKeyResolver"));
+    }
+
     [Fact]
     public void ConfigureChatOptions_SetsInstructionsAndAdditionalInstructions()
     {
@@ -384,7 +576,7 @@ public class AgentFactoryTests
     }
 
     [Fact]
-    public void CreateChatClient_GitHubProvider_ReturnsOpenAiChatClient()
+    public async Task CreateChatClient_GitHubProvider_ReturnsOpenAiChatClient()
     {
         var agent = AgentDefinitionLoader.LoadAgentFromJson(
             """
@@ -405,17 +597,16 @@ public class AgentFactoryTests
             }
             """);
 
-        var (client, displayName) = AgentFactory.CreateChatClient(
+        var (client, displayName) = await AgentFactory.CreateChatClientAsync(
             agent,
-            services: null,
-            apiKeyResolver: new FixedApiKeyResolver("test-token"));
+            new AgentServices { AccessBroker = new AgentAccessTestBroker() });
 
         Assert.NotNull(client);
         Assert.Equal("GitHub Models (gpt-4.1-mini at https://models.github.ai/inference)", displayName);
     }
 
     [Fact]
-    public void CreateChatClient_GitHubProvider_WithNoEndpoint_UsesDefaultEndpoint()
+    public async Task CreateChatClient_GitHubProvider_WithNoEndpoint_UsesDefaultEndpoint()
     {
         var agent = AgentDefinitionLoader.LoadAgentFromJson(
             """
@@ -435,45 +626,18 @@ public class AgentFactoryTests
             }
             """);
 
-        var (client, displayName) = AgentFactory.CreateChatClient(
+        var (client, displayName) = await AgentFactory.CreateChatClientAsync(
             agent,
-            services: null,
-            apiKeyResolver: new FixedApiKeyResolver("test-token"));
+            new AgentServices { AccessBroker = new AgentAccessTestBroker() });
 
         Assert.NotNull(client);
         Assert.Equal("GitHub Models (gpt-4.1-mini at https://models.github.ai/inference)", displayName);
     }
 
     [Fact]
-    public void CreateChatClient_GitHubProvider_WithMissingEnv_UsesGhAuthToken()
+    public async Task CreateChatClient_GitHubProvider_UsesTypedBrokerForEnvironmentAndCliSources()
     {
-        var originalToken = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
-        var originalPath = Environment.GetEnvironmentVariable("PATH");
-        var tempDir = Path.Combine(Path.GetTempPath(), $"gh-stub-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
-
-        var ghToken = "token-from-gh-cli";
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            File.WriteAllText(
-                Path.Combine(tempDir, "gh.cmd"),
-                $"@echo off{Environment.NewLine}echo {ghToken}{Environment.NewLine}exit /b 0{Environment.NewLine}");
-        }
-
-        else
-        {
-            var ghPath = Path.Combine(tempDir, "gh");
-            File.WriteAllText(
-                ghPath,
-                $"#!/usr/bin/env sh{Environment.NewLine}echo {ghToken}{Environment.NewLine}");
-            System.Diagnostics.Process.Start("chmod", $"+x \"{ghPath}\"")!.WaitForExit();
-        }
-
-        Environment.SetEnvironmentVariable("GITHUB_TOKEN", null);
-        Environment.SetEnvironmentVariable("PATH", $"{tempDir}{Path.PathSeparator}{originalPath}");
-
-        try
-        {
+        var broker = new AgentAccessTestBroker { Material = "token-from-github-broker" };
             var agent = AgentDefinitionLoader.LoadAgentFromJson(
                 """
                 {
@@ -492,21 +656,21 @@ public class AgentFactoryTests
                 }
                 """);
 
-            var (client, displayName) = AgentFactory.CreateChatClient(agent);
+            var (client, displayName) = await AgentFactory.CreateChatClientAsync(
+                agent,
+                new AgentServices { AccessBroker = broker });
 
             Assert.NotNull(client);
             Assert.Equal("GitHub Models (gpt-4.1-mini at https://models.github.ai/inference)", displayName);
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("GITHUB_TOKEN", originalToken);
-            Environment.SetEnvironmentVariable("PATH", originalPath);
-            Directory.Delete(tempDir, recursive: true);
-        }
+        var request = Assert.Single(broker.GitHubRequests);
+        Assert.Equal(Phantom.Workspaces.Llm.Interfaces.Access.GitHubCredentialPurpose.Model, request.Purpose);
+        Assert.Equal(
+            new[] { Phantom.Workspaces.Llm.Interfaces.Access.CredentialSourceKind.Environment, Phantom.Workspaces.Llm.Interfaces.Access.CredentialSourceKind.GitHubCli },
+            request.Sources.Select(source => source.Kind).ToArray());
     }
 
     [Fact]
-    public void CreateChatClient_GitHubCopilotProvider_ReturnsCopilotSdkClient()
+    public async Task CreateChatClient_GitHubCopilotProvider_ReturnsCopilotSdkClient()
     {
         var agent = AgentDefinitionLoader.LoadAgentFromJson(
             """
@@ -526,10 +690,9 @@ public class AgentFactoryTests
             }
             """);
 
-        var (client, displayName) = AgentFactory.CreateChatClient(
+        var (client, displayName) = await AgentFactory.CreateChatClientAsync(
             agent,
-            services: null,
-            apiKeyResolver: new FixedApiKeyResolver("test-token"));
+            new AgentServices { AccessBroker = new AgentAccessTestBroker() });
 
         Assert.NotNull(client);
         Assert.IsType<CopilotSdkChatClient>(client);
@@ -668,8 +831,7 @@ public class AgentFactoryTests
 
         var result = AgentFactory.CreateChatClient(
             agent,
-            services: null,
-            apiKeyResolver: new FixedApiKeyResolver("test-token"));
+            services: null);
 
         var client = Assert.IsType<CopilotSdkChatClient>(result.ChatClient);
         Assert.Null(client.BuiltinToolPolicyForTest);
@@ -733,7 +895,7 @@ public class AgentFactoryTests
                 Id = "gpt-5",
                 Provider = "github-copilot",
                 ApiType = "OpenAI",
-                Connection = new ApiKeyConnection { ApiKey = "${GITHUB_TOKEN}" },
+                Connection = new ApiKeyConnection(),
             },
             Tools =
             [
@@ -747,8 +909,7 @@ public class AgentFactoryTests
 
         var exception = Assert.Throws<InvalidOperationException>(() => AgentFactory.CreateChatClient(
             agent,
-            services: null,
-            apiKeyResolver: new FixedApiKeyResolver("test-token")));
+            services: null));
         Assert.Contains("client-mode: empty", exception.Message, StringComparison.Ordinal);
         Assert.Contains("available-tools", exception.Message, StringComparison.Ordinal);
     }
@@ -896,6 +1057,8 @@ public class AgentFactoryTests
         var hostContext = new CurrentSessionContext
         {
             AgentSessionId = "will-be-overwritten",
+            OwningProfileEntityId = "host-A",
+            OwnershipGeneration = 3,
             User = user,
             UserComputerProfile = profile,
             Computer = computer,
@@ -908,6 +1071,8 @@ public class AgentFactoryTests
         Assert.Same(user, resolved.User);
         Assert.Same(profile, resolved.UserComputerProfile);
         Assert.Same(computer, resolved.Computer);
+        Assert.Equal("host-A", resolved.OwningProfileEntityId);
+        Assert.Equal(3, resolved.OwnershipGeneration);
     }
 
     [Fact]
@@ -921,6 +1086,8 @@ public class AgentFactoryTests
         Assert.Null(resolved.User);
         Assert.Null(resolved.UserComputerProfile);
         Assert.Null(resolved.Computer);
+        Assert.Equal("unbound", resolved.OwningProfileEntityId);
+        Assert.Equal(0, resolved.OwnershipGeneration);
     }
 
     private static Data.EntitySnapshot MakeSnapshot(string[] entityTypes, string[] entityName)
@@ -1151,7 +1318,6 @@ public class AgentFactoryTests
     }
 
     [Fact]
-    [Trait("Category", "SlowDocker")]
     public async Task CreateAgentChat_UsesAgentDefinitionChatHistoryTool()
     {
         var mongoConfig = new MongoDbChatHistoryProviderDefinition
@@ -1162,7 +1328,7 @@ public class AgentFactoryTests
             ContainerName = "test-mongo",
             DataDirectory = "/tmp/mongo",
         };
-        
+
         var mongoConfigJson = System.Text.Json.JsonSerializer.Serialize(
             System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, object>>(mongoConfig.ToJson())
         );
@@ -1190,12 +1356,100 @@ public class AgentFactoryTests
 
         var agent = AgentDefinitionLoader.LoadAgentFromJson(agentJson);
 
-        // This should extract and create a MongoDB provider from the agent's chat-history tool
-        await using var chat = await CreateChatAsync(agent);
-        
-        // Verify the chat was created successfully
+        // Inject a fake factory so the chat-history tool drives store creation without ever
+        // touching Docker/MongoDB. The factory captures the definition for assertion.
+        ChatHistoryProviderDefinition? observedDefinition = null;
+        var invocationCount = 0;
+        ValueTask<IAgentPersistenceStore> FakeFactory(
+            ChatHistoryProviderDefinition? definition, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref invocationCount);
+            observedDefinition = definition;
+            return ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore());
+        }
+
+        await using var chat = await CreateChatAsync(agent, persistenceStoreFactory: FakeFactory);
+
         Assert.NotNull(chat);
+        Assert.Equal(1, invocationCount);
+        var mongo = Assert.IsType<MongoDbChatHistoryProviderDefinition>(observedDefinition);
+        Assert.Equal("container", mongo.MongoProvider);
+        Assert.Equal("test-db", mongo.DatabaseName);
+        Assert.Equal("test-collection", mongo.CollectionName);
+        Assert.Equal("test-mongo", mongo.ContainerName);
+        Assert.Equal("/tmp/mongo", mongo.DataDirectory);
         chat.EnqueueUserMessage("hello");
+    }
+
+    [Fact]
+    public async Task CreateAgentChat_NoChatHistoryTool_InvokesPersistenceStoreFactoryWithNullDefinition()
+    {
+        var agentJson = """
+            {
+              "kind": "prompt",
+              "name": "echo-agent",
+              "model": {
+                "id": "echo",
+                "provider": "echo",
+                "apiType": "Echo"
+              },
+              "tools": []
+            }
+            """;
+
+        var agent = AgentDefinitionLoader.LoadAgentFromJson(agentJson);
+
+        ChatHistoryProviderDefinition? observedDefinition = null;
+        var invocationCount = 0;
+        var store = new InMemoryAgentPersistenceStore();
+        ValueTask<IAgentPersistenceStore> FakeFactory(
+            ChatHistoryProviderDefinition? definition, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref invocationCount);
+            observedDefinition = definition;
+            return ValueTask.FromResult<IAgentPersistenceStore>(store);
+        }
+
+        await using var chat = await CreateChatAsync(agent, persistenceStoreFactory: FakeFactory);
+
+        Assert.NotNull(chat);
+        Assert.Equal(1, invocationCount);
+        Assert.Null(observedDefinition);
+        Assert.Same(store, GetConfiguredStore(chat));
+    }
+
+    [Fact]
+    public async Task CreateAgentChat_DefaultFactory_NoChatHistoryTool_UsesInMemoryStore()
+    {
+        var agent = CreateEchoPromptAgentDefinition();
+
+        // No injected factory: the default delegate must map a null definition to an in-memory store.
+        await using var chat = await CreateChatAsync(agent);
+
+        Assert.NotNull(chat);
+        Assert.IsType<InMemoryAgentPersistenceStore>(GetConfiguredStore(chat));
+    }
+
+    [Fact]
+    public async Task CreateAgentChat_AgentPersistenceStoreOverride_TakesPrecedenceOverPersistenceStoreFactory()
+    {
+        var agent = LoadEchoAgentWithChatHistoryTool();
+        var overrideStore = new RecordingAgentPersistenceStore();
+        var services = new AgentServices { AgentPersistenceStoreOverride = overrideStore };
+
+        var factoryInvoked = false;
+        ValueTask<IAgentPersistenceStore> FakeFactory(
+            ChatHistoryProviderDefinition? definition, CancellationToken cancellationToken)
+        {
+            factoryInvoked = true;
+            return ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore());
+        }
+
+        await using var chat = await CreateChatAsync(agent, services, persistenceStoreFactory: FakeFactory);
+
+        Assert.NotNull(chat);
+        Assert.False(factoryInvoked, "AgentPersistenceStoreOverride should short-circuit the factory.");
+        Assert.Same(overrideStore, GetConfiguredStore(chat));
     }
 
     [Fact]
@@ -1207,15 +1461,42 @@ public class AgentFactoryTests
             AgentPersistenceStoreOverride = store,
         };
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            AgentFactory.CreateAgentChatAsync(
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var failure = await Record.ExceptionAsync(() =>
+                AgentFactory.CreateAgentChatAsync(
                 new CreateAgentChatRequest
                 {
-                    AgentSessionId = "unknown-session",
+                    AgentSessionId = $"unknown-session-{attempt}",
                     AgentServices = services,
                 }));
+            var exception = Assert.IsType<InvalidOperationException>(failure);
 
-        Assert.Contains("Agent definition could not be resolved", exception.Message, StringComparison.Ordinal);
+            Assert.Contains("Agent definition could not be resolved", exception.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task CreateAgentChatAsync_PropagatesRequestTokenIntoInitialization()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var store = new RecordingAgentPersistenceStore();
+        var services = new AgentServices
+        {
+            AgentPersistenceStoreOverride = store,
+            ChatClientOverride = new DeterministicTestChatClient(),
+        };
+
+        await using var chat = await AgentFactory.CreateAgentChatAsync(
+            new CreateAgentChatRequest
+            {
+                AgentSessionId = "token-propagation",
+                AgentDefinition = CreateEchoPromptAgentDefinition(),
+                AgentServices = services,
+                CancellationToken = cancellation.Token,
+            });
+
+        Assert.True(store.LastReadCancellationToken.CanBeCanceled);
     }
 
     [Fact]
@@ -1573,15 +1854,20 @@ public class AgentFactoryTests
         Assert.NotNull(chat);
     }
 
-    [Fact]
-    public async Task CreateAgentChat_FallsBackToInMemory_WhenTokenCancelledDuringStoreCreation()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CreateAgentChat_FallsBackToInMemory_WhenTokenCancelledDuringStoreCreation(
+        bool cancelBeforeStoreCreation)
     {
         // OperationCanceledException is caught by the broad catch(Exception) in CreateAgentChatAsync
         // and falls back to InMemoryAgentPersistenceStore. This is the documented fall-back policy:
         // any failure during store creation (including cancellation) is swallowed to keep the session alive.
         var agent = LoadEchoAgentWithChatHistoryTool();
         using var cts = new CancellationTokenSource();
-        cts.Cancel();
+        if (cancelBeforeStoreCreation)
+            cts.Cancel();
+        CancellationToken capturedToken = default;
 
         await using var chat = await AgentFactory.CreateAgentChatAsync(new CreateAgentChatRequest
         {
@@ -1589,12 +1875,17 @@ public class AgentFactoryTests
             CancellationToken = cts.Token,
             PersistenceStoreFactory = (def, ct) =>
             {
+                capturedToken = ct;
+                cts.Cancel();
                 ct.ThrowIfCancellationRequested();
                 return ValueTask.FromResult<IAgentPersistenceStore>(new InMemoryAgentPersistenceStore());
             },
         });
 
-        Assert.NotNull(chat);
+        Assert.Equal(cts.Token, capturedToken);
+        Assert.True(chat.HistoryPopulated.IsCompletedSuccessfully);
+        Assert.True(chat.RestoreCompleted.IsCompletedSuccessfully);
+        Assert.Empty(chat.History);
     }
 
     [Fact]
@@ -1694,13 +1985,66 @@ public class AgentFactoryTests
         public void Dispose() => _queue.CompleteAdding();
     }
 
-    private static Task<AgentChat> CreateChatAsync(AgentDefinition agentDefinition, AgentServices? agentServices = null)
+    [Fact]
+    public async Task CreateAgentChatAsync_SlowMcpServer_ReturnsBeforeMcpToolInitializationCompletes()
+    {
+        // #1430: CreateAgentChatAsync must return as soon as the chat is constructed and history is
+        // populated, without waiting for a slow toolset/MCP server to finish initializing. The gated
+        // scripted toolset stands in for a slow MCP server so no network is involved.
+        var invoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new ScriptedToolsetContextProvider(
+            tools: [new WebSearchTool()],
+            invoked: invoked,
+            release: release.Task);
+        var services = new AgentServices
+        {
+            ToolsetFactory = ToolsetFactory.CreateNamedToolsetFactory(
+                kind: "scripted_kind",
+                createToolsetAsync: (_, _) => Task.FromResult<Microsoft.Agents.AI.AIContextProvider?>(provider)),
+        };
+        var agent = AgentDefinitionLoader.LoadAgentFromJson(
+            """
+            {
+              "kind": "prompt",
+              "name": "echo-agent",
+              "model": { "id": "echo", "provider": "echo", "apiType": "Echo" },
+              "tools": [ { "kind": "scripted_kind", "description": "Slow toolset" } ]
+            }
+            """);
+
+        await using var chat = await CreateChatAsync(agent, services);
+
+        // Creation returned while the toolset load is still gated (i.e. before it completed).
+        await invoked.Task;
+        Assert.False(chat.Initialization.IsCompleted);
+
+        // Releasing the gate lets the background initialization finish and the tool attach.
+        release.TrySetResult();
+        await chat.Initialization;
+        Assert.Contains(chat.Tools, root => root.Kind == "scripted_kind");
+    }
+
+    private static Task<AgentChat> CreateChatAsync(
+        AgentDefinition agentDefinition,
+        AgentServices? agentServices = null,
+        Func<ChatHistoryProviderDefinition?, CancellationToken, ValueTask<IAgentPersistenceStore>>? persistenceStoreFactory = null)
         => AgentFactory.CreateAgentChatAsync(
             new CreateAgentChatRequest
             {
                 AgentDefinition = agentDefinition,
                 AgentServices = agentServices,
+                PersistenceStoreFactory = persistenceStoreFactory,
             });
+    // Reads the persistence store the AgentChat was configured with. AgentChat holds it on the
+    // internal request record; InternalsVisibleTo makes the type visible to the test project.
+    private static IAgentPersistenceStore GetConfiguredStore(AgentChat chat)
+    {
+        var field = typeof(AgentChat).GetField("request", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("AgentChat.request field not found.");
+        var request = (InternalCreateAgentChatRequest)field.GetValue(chat)!;
+        return request.ConfiguredStore;
+    }
 
     private static async Task WaitForConditionAsync(
         System.Collections.Specialized.INotifyCollectionChanged collection,
@@ -1750,6 +2094,7 @@ public class AgentFactoryTests
         public int ReadCalls => this.readCalls;
         public int StoreCalls => this.storeCalls;
         public int RestoreCalls => this.restoreCalls;
+        public CancellationToken LastReadCancellationToken { get; private set; }
 
         public IReadOnlyList<string> StoredAgentSessionIds => this.storedAgentSessionIds;
 
@@ -1787,6 +2132,7 @@ public class AgentFactoryTests
             CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref this.readCalls);
+            this.LastReadCancellationToken = cancellationToken;
             return ValueTask.FromResult(Array.Empty<ChatMessage>());
         }
 
@@ -1811,8 +2157,7 @@ public class AgentFactoryTests
 
         var result = AgentFactory.CreateChatClient(
             agent,
-            services: null,
-            apiKeyResolver: new FixedApiKeyResolver("test-token"));
+            services: null);
 
         return Assert.IsType<CopilotSdkChatClient>(result.ChatClient);
     }
@@ -1828,19 +2173,12 @@ public class AgentFactoryTests
                 "provider": "github-copilot",
                 "apiType": "OpenAI",
                 "connection": {
-                  "kind": "key",
-                  "apiKey": "${GITHUB_TOKEN}"
+                  "kind": "key"
                 }
               },
               "tools": {{toolsJson}}
             }
             """);
-
-    private sealed class FixedApiKeyResolver(string key) : IApiKeyResolver
-    {
-        public string ResolveApiKey(string? apiKeyValue, string? serverName) => key;
-        public Task<string> ResolveApiKeyAsync(string? apiKeyValue, string? serverName, CancellationToken cancellationToken = default) => Task.FromResult(key);
-    }
 
     // ─── Fix #1187: hosted Copilot sub-agent AgentDefinition compatibility ─────
 
@@ -1902,45 +2240,4 @@ public class AgentFactoryTests
         }
         """);
 
-    private static SecureString ToSecureString(string value, bool makeReadOnly = true)
-    {
-        var secure = new SecureString();
-        foreach (var ch in value)
-        {
-            secure.AppendChar(ch);
-        }
-
-        if (makeReadOnly)
-        {
-            secure.MakeReadOnly();
-        }
-
-        return secure;
-    }
-
-    private sealed class FakeSecretProvider : ISecretProvider
-    {
-        public int CallCount { get; private set; }
-        public bool ReturnNull { get; set; }
-        public Dictionary<string, SecureString> Secrets { get; } = [];
-
-        public Task<RequestSecretsResult?> RequestSecretsAsync(IReadOnlyList<SecretRequest> requests, CancellationToken cancellationToken)
-        {
-            this.CallCount++;
-            if (this.ReturnNull)
-            {
-                return Task.FromResult<RequestSecretsResult?>(null);
-            }
-
-            var retrievers = requests
-                .Where(request => this.Secrets.ContainsKey(request.SecretName))
-                .Select(request => new SecretRetriever
-                {
-                    SecretName = request.SecretName,
-                    Secret = _ => Task.FromResult(this.Secrets[request.SecretName]),
-                })
-                .ToArray();
-
-            return Task.FromResult<RequestSecretsResult?>(new RequestSecretsResult(retrievers, []));
-        }
-    }}
+}

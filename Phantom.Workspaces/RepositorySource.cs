@@ -17,11 +17,20 @@ public sealed record UnknownRepositorySource : RepositorySource;
 /// <summary>A remote Phantom.Workspaces web data-access endpoint.</summary>
 /// <param name="Endpoint">The absolute endpoint URL.</param>
 /// <param name="UseGitHubAuthToken">
-/// When true (dev tunnel access), the <c>X-Tunnel-Authorization</c> token is resolved automatically
-/// from the GitHub auth token (the <c>GITHUB_TOKEN</c> environment variable, else <c>gh auth token</c>),
-/// so no token source needs to be configured.
+/// When true, private dev-tunnel access acquires a Connect credential through the host access broker.
+/// GitHub is the default identity provider unless <paramref name="Authentication"/> selects another
+/// provider; identity credentials are never forwarded to the relay.
 /// </param>
-public sealed record WebRepositorySource(string Endpoint, bool UseGitHubAuthToken = false) : RepositorySource;
+/// <param name="Authentication">
+/// Optional pluggable authentication configuration (issue #1455). Because <see cref="EntityRepository"/>
+/// and the chat-persistence store both dispatch on this source, this single field configures data and
+/// persistence auth uniformly. Null selects GitHub identity for private tunnel access when
+/// <paramref name="UseGitHubAuthToken"/> is set.
+/// </param>
+public sealed record WebRepositorySource(
+    string Endpoint,
+    bool UseGitHubAuthToken = false,
+    RemoteAuthentication? Authentication = null) : RepositorySource;
 
 /// <summary>
 /// A remote Phantom.Workspaces web endpoint reached through a dev tunnel located by name. The relay
@@ -29,10 +38,18 @@ public sealed record WebRepositorySource(string Endpoint, bool UseGitHubAuthToke
 /// change its listening port without the client reconfiguring.
 /// </summary>
 /// <param name="TunnelName">The dev tunnel name to resolve.</param>
-/// <param name="AccessMode">The tunnel access mode (Anonymous: no token; Private/Token: connect token fetched automatically from Management API).</param>
+/// <param name="AccessMode">The relay access mode (Anonymous: no relay token; Private/Token: Connect credential acquired through the broker).</param>
+/// <param name="Authentication">
+/// Optional pluggable authentication configuration (issue #1455), threaded uniformly to the data and
+/// persistence layers. Name discovery always requires an independently broker-authorized Management
+/// identity. Null selects GitHub; an explicit github/entra/oauth identity is retained even for anonymous
+/// relay access. The anonymous scheme selects tokenless relay access, not anonymous Management:
+/// discovery uses an unbound GitHub request whose actual account must be verified by the provider.
+/// </param>
 public sealed record DevTunnelNameRepositorySource(
     string TunnelName,
-    Configuration.DevTunnelAccessMode AccessMode) : RepositorySource;
+    Configuration.DevTunnelAccessMode AccessMode,
+    RemoteAuthentication? Authentication = null) : RepositorySource;
 
 /// <summary>A local Git-backed repository at the given path.</summary>
 public sealed record LocalGitRepositorySource(string Path) : RepositorySource;

@@ -9,8 +9,11 @@ using AgentSchema;
 using Phantom.Workspaces.Agent.Gui;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.Llm;
+using Phantom.Workspaces.Llm.Remote;
 using Phantom.Workspaces.Llm.Interfaces;
 using Phantom.Workspaces.Services;
+using Phantom.Workspaces.Services.Logging;
+using Microsoft.Extensions.Logging;
 
 namespace Phantom.Workspaces.ViewModels;
 
@@ -214,8 +217,12 @@ public sealed class StartAgentSessionOnProfileViewModel : WorkspaceTabViewModel
             return;
         }
 
-        var agentDefinition = AgentDefinition.FromJson(definitionElement.GetRawText());
-        var agentServices = await this.agentSessionShortcutContext.CreateAgentServicesAsync(this.mainWindowViewModel);
+        var agentDefinition = PhantomAgentSchema.AgentDefinitionFromJson(definitionElement.GetRawText());
+        var sessionMemoryFactory = new ObservableLoggerFactory();
+        var sessionLoggerFactory = new SessionTeeLoggerFactory(
+            this.mainWindowViewModel.ApplicationServices.LoggerFactory, sessionMemoryFactory);
+        var agentServices = await this.agentSessionShortcutContext.CreateAgentServicesAsync(
+            this.mainWindowViewModel, sessionLoggerFactory);
 
         // #1309: Route through IRunningAgentChatTable → AgentChatFactory.GetOrCreateAsync so
         // the newly-created root chat is registered in _entries[sessionId] and
@@ -239,10 +246,19 @@ public sealed class StartAgentSessionOnProfileViewModel : WorkspaceTabViewModel
             return;
         }
 
+        var persistedEntity = createdAgentSessionEntity.Data is JsonElement value
+            ? value
+            : throw new InvalidOperationException("The created agent session has no persisted data.");
+        var acquisition = await this.openAgentSessionShortcutHandler.OpenPersistedSessionAsync(
+            this.mainWindowViewModel,
+            persistedEntity,
+            AgentSessionOpenIntent.StartOrAttach,
+            CancellationToken.None);
         var lease = await this.openAgentSessionShortcutHandler.RunningAgentChatTable.AcquireAsync(
             new AcquireAgentChatRequest
             {
                 AgentSessionId = new AgentSessionId(agentSessionId),
+                AgentSessionEntity = acquisition.Entity,
                 AgentDefinition = agentDefinition,
                 AgentServices = agentServices,
                 ToolResourceFactory = agentServices.ToolResourceFactory,
@@ -250,12 +266,23 @@ public sealed class StartAgentSessionOnProfileViewModel : WorkspaceTabViewModel
                 EntityName = createdAgentSessionEntity.DisplayName,
                 EntityId = createdAgentSessionEntity.EntityId.ToString(),
                 WorkspaceId = this.mainWindowViewModel.SelectedWorkspacePane?.Id,
+                AcquisitionMode = acquisition.Mode,
+                OwningProfileTransport = acquisition.Transport,
             });
+        sessionLoggerFactory.CreateLogger<StartAgentSessionOnProfileViewModel>()
+            .LogInformation("Agent session profile launch; outcome acquired.");
+        this.openAgentSessionShortcutHandler.RegisterSessionLogger(
+            lease.AgentChat.Information.AgentSessionId, sessionMemoryFactory);
 
-        var agentSessionTab = await this.openAgentSessionShortcutHandler.CreateAgentSessionTabAsync(
-            this.mainWindowViewModel,
-            createdAgentSessionEntity,
-            lease.AgentChat);
+        var agentSessionTab = await this.openAgentSessionShortcutHandler.CreateAgentSessionTabWithRemoteProfileAsync(
+            new CreateAgentSessionTabRequest
+            {
+                MainWindowViewModel = this.mainWindowViewModel,
+                AgentSessionEntity = createdAgentSessionEntity,
+                AgentChat = lease.AgentChat,
+            },
+            acquisition.RemoteProfileDisplayName,
+            sessionMemoryFactory);
         agentSessionTab.SetLease(lease);
 
         await this.tabService.ReplaceTabAsync(this, agentSessionTab);

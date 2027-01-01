@@ -6,42 +6,81 @@ namespace Phantom.Workspaces.Transport.Local;
 public sealed class LocalTransport : ITransport
 {
     private readonly TransportRegistry registry;
+    private readonly Action<IMessageChannel>? authenticateServerChannel;
     private readonly object gate = new();
     private readonly List<LocalMessageChannel> channels = [];
+    private readonly List<Task> channelSessions = [];
     private readonly List<Stream> streams = [];
     private bool disposed;
 
-    public LocalTransport(TransportRegistry registry)
+    public LocalTransport(
+        TransportRegistry registry,
+        Action<IMessageChannel>? authenticateServerChannel = null)
     {
         this.registry = registry ?? throw new ArgumentNullException(nameof(registry));
+        this.authenticateServerChannel = authenticateServerChannel;
     }
 
     public Task<IMessageChannel> ConnectToMessageChannelAsync(JsonElement request, CancellationToken ct = default)
     {
-        this.ThrowIfDisposed();
-
         var (clientChannel, serverChannel) = LocalMessageChannel.CreatePair();
+        var channelId = Guid.NewGuid().ToString("D");
+        this.authenticateServerChannel?.Invoke(serverChannel);
+        var sessionCompletion = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         lock (this.gate)
         {
+            if (this.disposed)
+            {
+                throw new ObjectDisposedException(nameof(LocalTransport));
+            }
+
             this.channels.Add(clientChannel);
+            this.channelSessions.Add(sessionCompletion.Task);
         }
 
         _ = Task.Run(async () =>
         {
+            IAsyncDisposable? lease = null;
             try
             {
-                var lease = await this.registry.OnChannelOpenAsync(request.Clone(), serverChannel, ct).ConfigureAwait(false);
+                lease = await this.registry.OnChannelOpenAsync(request.Clone(), serverChannel, ct).ConfigureAwait(false);
                 if (lease is null)
                 {
-                    clientChannel.Complete(new TransportException("No local listener handled the channel request."));
+                    clientChannel.Complete(ChannelOpenRejectedException.Create(channelId,
+                        ChannelOpenRejectedException.ReadCorrelation(request), "no-listener",
+                        "No local listener handled the channel request."));
                     serverChannel.Complete();
                     return;
                 }
+
+                await serverChannel.Closed.ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 clientChannel.Complete(ex);
                 serverChannel.Complete(ex);
+            }
+            finally
+            {
+                if (lease is not null)
+                {
+                    try
+                    {
+                        await lease.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                await serverChannel.DisposeAsync().ConfigureAwait(false);
+                lock (this.gate)
+                {
+                    this.channels.Remove(clientChannel);
+                    this.channelSessions.Remove(sessionCompletion.Task);
+                }
+                sessionCompletion.TrySetResult();
             }
         }, CancellationToken.None);
 
@@ -80,6 +119,7 @@ public sealed class LocalTransport : ITransport
     public async ValueTask DisposeAsync()
     {
         List<LocalMessageChannel> channelSnapshot;
+        List<Task> channelSessionSnapshot;
         List<Stream> streamSnapshot;
         lock (this.gate)
         {
@@ -90,8 +130,10 @@ public sealed class LocalTransport : ITransport
 
             this.disposed = true;
             channelSnapshot = [.. this.channels];
+            channelSessionSnapshot = [.. this.channelSessions];
             streamSnapshot = [.. this.streams];
             this.channels.Clear();
+            this.channelSessions.Clear();
             this.streams.Clear();
         }
 
@@ -103,6 +145,14 @@ public sealed class LocalTransport : ITransport
         foreach (var stream in streamSnapshot)
         {
             await stream.DisposeAsync().ConfigureAwait(false);
+        }
+
+        try
+        {
+            await Task.WhenAll(channelSessionSnapshot).ConfigureAwait(false);
+        }
+        catch
+        {
         }
     }
 
@@ -117,12 +167,14 @@ public sealed class LocalTransport : ITransport
     private sealed class LocalMessageChannel : IMessageChannel
     {
         private readonly Channel<JsonElement> inbound = Channel.CreateUnbounded<JsonElement>();
+        private readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private LocalMessageChannel? peer;
-        private bool disposed;
+        private int disposed;
 
         public ChannelWriter<JsonElement> Writer => new ForwardingWriter(this);
 
         public ChannelReader<JsonElement> Reader => this.inbound.Reader;
+        public Task Closed => this.closed.Task;
 
         public static (LocalMessageChannel client, LocalMessageChannel server) CreatePair()
         {
@@ -136,18 +188,18 @@ public sealed class LocalTransport : ITransport
         public void Complete(Exception? exception = null)
         {
             this.inbound.Writer.TryComplete(exception);
+            this.closed.TrySetResult();
         }
 
         public ValueTask DisposeAsync()
         {
-            if (this.disposed)
+            if (Interlocked.Exchange(ref this.disposed, 1) != 0)
             {
                 return ValueTask.CompletedTask;
             }
 
-            this.disposed = true;
-            this.inbound.Writer.TryComplete();
-            this.peer?.inbound.Writer.TryComplete();
+            this.Complete();
+            this.peer?.Complete();
             return ValueTask.CompletedTask;
         }
 

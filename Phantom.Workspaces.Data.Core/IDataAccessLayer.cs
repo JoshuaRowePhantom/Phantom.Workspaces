@@ -100,6 +100,9 @@ public sealed record UpdateMetadata
 {
     [JsonPropertyName("comment")]
     public required Markdown Comment { get; init; }
+
+    [JsonIgnore]
+    internal SchemaValidationPassKind ValidationPassKind { get; init; }
 }
 
 public sealed record EntityChange
@@ -252,6 +255,13 @@ public sealed record QueryRequest
 
 public sealed record QueryResult
 {
+    /// <summary>
+    /// The data service's UTC time when it evaluated the query. Callers that make distributed
+    /// expiry decisions must use this value rather than their process-local clock.
+    /// </summary>
+    [JsonPropertyName("authoritative-timestamp")]
+    public Timestamp? AuthoritativeTimestamp { get; init; }
+
     [JsonPropertyName("batches")]
     public required IReadOnlyCollection<TimestampedQueryBatch> Batches { get; init; }
 }
@@ -578,8 +588,9 @@ public readonly record struct ConcurrencyTag(string Value);
 public readonly record struct Timestamp(
     // The date and time when the change was made, in UTC.
     DateTimeOffset DateTime,
-    // An orderable specific identifier for the change, e.g. a datetime-prefixed git commit id or a database transaction id,
-    // disambiguating changes that were made at the same time.
+    // A backend-specific change identity. Git uses the actual SHA and resolves causal
+    // cuts by accepted ancestry, not lexical SHA ordering. Local snapshot tokens have
+    // identity but do not establish chronological order at an equal wall-clock time.
     string ChangeId);
 
 public readonly record struct RenderTimeIndex(string Value);

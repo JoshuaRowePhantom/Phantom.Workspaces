@@ -11,6 +11,13 @@
     <StyleInclude Source="avares://Markdown.Avalonia.SyntaxHigh/StyleCollections/AppendixOfFluentTheme.axaml" />
 
     <Styles.Resources>
+        <DataTemplate x:Key="CopyableCardButtonContentTemplate">
+            <controls:CopyableLinkTextBlock Text="{Binding}"
+                                            Background="Transparent"
+                                            Command="{Binding $parent[Button].Command}"
+                                            CommandParameter="{Binding $parent[Button].CommandParameter}"
+                                            TextWrapping="Wrap" />
+        </DataTemplate>
         <!-- WorkspaceMarkdownView code styling resources (issue #1173). Values mirror the WebView
              chat-output-shell.html tokens (chat-font-family, chat-foreground, chat-tool-body-background).
              Brushes are aliased to Fluent-theme color keys so they swap with light/dark theming just
@@ -253,6 +260,11 @@
     <Style Selector="TreeView.entity-card-tree TreeViewItem, TreeView.entity-card-tree-view TreeViewItem">
         <Setter Property="HorizontalAlignment" Value="Stretch" />
         <Setter Property="MinWidth" Value="160" />
+        <Setter Property="ItemsPanel">
+            <ItemsPanelTemplate>
+                <VirtualizingStackPanel Orientation="Vertical" HorizontalAlignment="Stretch" />
+            </ItemsPanelTemplate>
+        </Setter>
         <Setter Property="Template">
             <ControlTemplate>
                 <!-- Issue #1347: the items row is Auto (not *) so the header Auto row measures
@@ -260,7 +272,7 @@
                      infinite vertical constraint); a * row cannot resolve against infinity and the
                      inner ScrollViewer's ExtentHeight never grows past the viewport for a tall card. -->
                 <Grid RowDefinitions="Auto,Auto"
-                      ColumnDefinitions="20,*"
+                      ColumnDefinitions="40,*"
                       HorizontalAlignment="Stretch">
                     <StackPanel Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2"
                                 Classes="entity-card-tree-item"
@@ -271,14 +283,11 @@
                                         Content="{TemplateBinding Header}"
                                         ContentTemplate="{TemplateBinding HeaderTemplate}" />
                     </StackPanel>
-                    <Border Grid.Column="0" Grid.Row="1"
-                            Classes="entity-card-child-rail"
-                            Background="{Binding ChildRailBrush, FallbackValue=#808080}"
-                            Width="2"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Stretch" />
-                    <ItemsPresenter Grid.Column="1" Grid.Row="1"
+                    <ItemsPresenter Grid.Column="1" Grid.Row="1" ItemsPanel="{TemplateBinding ItemsPanel}"
                                     IsVisible="{Binding IsExpanded}" />
+                    <controls:EntityTreeConnectors Grid.Column="0" Grid.Row="1" Grid.ColumnSpan="2"
+                            Classes="entity-card-child-rail"
+                            Brush="{Binding ChildRailBrush, FallbackValue=#808080}" />
                 </Grid>
             </ControlTemplate>
         </Setter>
@@ -324,6 +333,19 @@
                                         HorizontalAlignment="Stretch"
                                         MinWidth="160"
                                         MaxWidth="{Binding $parent[ScrollViewer].Viewport.Width}" />
+            </ItemsPanelTemplate>
+        </Setter>
+    </Style>
+    <!-- Only explicitly opted-in entity Views use ordinary scrolling below 100 total nodes.
+         Other consumers retain the virtualizing default; both panels share the width limits. -->
+    <Style Selector="TreeView.entity-card-tree.entity-card-tree-small, TreeView.entity-card-tree-view.entity-card-tree-small,
+                     TreeView.entity-card-tree.entity-card-tree-small TreeViewItem, TreeView.entity-card-tree-view.entity-card-tree-small TreeViewItem">
+        <Setter Property="ItemsPanel">
+            <ItemsPanelTemplate>
+                <StackPanel Orientation="Vertical"
+                            HorizontalAlignment="Stretch"
+                            MinWidth="160"
+                            MaxWidth="{Binding $parent[ScrollViewer].Viewport.Width}" />
             </ItemsPanelTemplate>
         </Setter>
     </Style>
@@ -454,7 +476,7 @@
         <Setter Property="Margin" Value="0,0,4,4" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
-    <Style Selector="Border.status-badge > TextBlock.status-badge-text">
+    <Style Selector="Border.status-badge > :is(TextBlock).status-badge-text">
         <Setter Property="Foreground" Value="{DynamicResource Theme.Status.Foreground}" />
         <Setter Property="FontSize" Value="12" />
         <Setter Property="FontWeight" Value="SemiBold" />
@@ -717,6 +739,65 @@
         <Setter Property="Opacity" Value="1" />
     </Style>
     <Style Selector="Border.entity-card-shell-border:focus-within Button.entity-card-action-button">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Button.running-agent-row-action-button">
+        <Setter Property="MinWidth" Value="28" />
+        <Setter Property="MinHeight" Value="28" />
+        <Setter Property="Padding" Value="6,2" />
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="0:0:0.16" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="CheckBox.running-agent-row-action-toggle">
+        <Setter Property="MinHeight" Value="28" />
+        <Setter Property="Padding" Value="4,2" />
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="0:0:0.16" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="Grid.running-agent-row:pointerover Button.running-agent-row-action-button">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Grid.running-agent-row:pointerover CheckBox.running-agent-row-action-toggle">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Grid.running-agent-row:focus-within Button.running-agent-row-action-button">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Grid.running-agent-row:focus-within CheckBox.running-agent-row-action-toggle">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Button.running-agent-row-action-button:focus">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="CheckBox.running-agent-row-action-toggle:focus">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Button.running-agent-row-action-button:pressed">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="CheckBox.running-agent-row-action-toggle:pressed">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Button.running-agent-row-action-button.pending">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="CheckBox.running-agent-row-action-toggle:checked">
         <Setter Property="Opacity" Value="1" />
     </Style>
     <Style Selector="Button.workspace-edit-indicator-button">
@@ -1332,15 +1413,18 @@
         <Setter Property="ToolTip.Tip" Value="{Binding Content.TabViewModel.TabTooltip}" />
     </Style>
 
-    <Style Selector="Button.workspace-url-link">
+    <Style Selector="controls|CopyableLinkTextBlock.workspace-url-link, controls|CopyableLinkTextBlock.workspace-entity-reference-link">
         <Setter Property="Background" Value="Transparent" />
-        <Setter Property="BorderThickness" Value="0" />
-        <Setter Property="Padding" Value="0" />
-        <Setter Property="Foreground" Value="{DynamicResource SystemAccentColor}" />
-        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Foreground" Value="{DynamicResource Theme.Class.muted.Foreground}" />
+        <Setter Property="Opacity" Value="0.65" />
+        <Setter Property="Cursor" Value="Arrow" />
+        <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
-    <Style Selector="Button.workspace-url-link:pointerover /template/ ContentPresenter">
-        <Setter Property="Background" Value="Transparent" />
+    <Style Selector="controls|CopyableLinkTextBlock.workspace-url-link.available, controls|CopyableLinkTextBlock.workspace-entity-reference-link.available">
+        <Setter Property="Foreground" Value="{DynamicResource SystemAccentColor}" />
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="TextDecorations" Value="Underline" />
     </Style>
 
     <!-- Issue #1120: shared pane-collapser toggle. Rounded box with white ">>"/"<<" chevron
@@ -1387,5 +1471,3 @@
     </Style>
 
 </Styles>
-
-

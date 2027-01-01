@@ -9,6 +9,254 @@ namespace Phantom.Workspaces.Llm.Tests;
 
 public abstract class AgentPersistenceStoreContractTests
 {
+    [Fact]
+    public async Task DisplayHistory_AppendReceiptMatchesStoredOccurrencesWithoutLoadingToolBodies()
+    {
+        await this.ResetStoreAsync();
+        var store = await this.CreateStoreAsync();
+        var writer = Assert.IsAssignableFrom<IAgentDisplayHistoryWriter>(store);
+        Assert.True(await writer.SupportsDisplayHistoryWritesAsync());
+        var display = Assert.IsAssignableFrom<IAgentDisplayHistoryStore>(store);
+        var agent = CreatePersistedAgent("display-append-receipt", "display-agent");
+        var original = new ChatMessage(ChatRole.Assistant, [
+            new TextContent("duplicate ordinary content"),
+            new FunctionCallContent("duplicate-call", "read",
+                new Dictionary<string, object?> { ["complete"] = new string('p', 4096) }),
+        ]);
+        var first = await writer.StoreDisplayHistoryAsync(new() { Agent = agent, NewMessages = [original] });
+        var second = await writer.StoreDisplayHistoryAsync(new() { Agent = agent, NewMessages = [original] });
+        var firstRow = Assert.Single(first.Messages);
+        var secondRow = Assert.Single(second.Messages);
+        Assert.NotEqual(firstRow.Position, secondRow.Position);
+        Assert.Null(Assert.IsType<FunctionCallContent>(firstRow.Message.Contents[1]).Arguments);
+        var snapshot = await display.OpenDisplayHistoryAsync(new() { AgentSessionId = agent.AgentSessionId });
+        try
+        {
+            var page = await display.ReadDisplayHistoryAsync(new() { Snapshot = snapshot });
+            Assert.Equal(new[] { firstRow.Position, secondRow.Position }, page.Messages.Select(row => row.Position));
+            Assert.Equal(firstRow.ToolPayloads, page.Messages[0].ToolPayloads);
+            Assert.Equal(2, (await store.ReadMessagesAsync(new() { AgentSessionId = agent.AgentSessionId })).Length);
+            var body = await display.ReadDisplayToolPayloadAsync(new()
+            {
+                AgentSessionId = agent.AgentSessionId,
+                Payload = Assert.Single(firstRow.ToolPayloads),
+            });
+            Assert.Equal(4096, Assert.IsType<FunctionCallContent>(body).Arguments!["complete"]!.ToString()!.Length);
+        }
+        finally { await display.ReleaseDisplayHistoryAsync(snapshot); }
+    }
+
+    [Fact]
+    public async Task DisplayHistory_BoundedSnapshotPreservesDuplicatesAndDefersCompleteToolBodies()
+    {
+        await this.ResetStoreAsync();
+        var store = await this.CreateStoreAsync();
+        var display = Assert.IsAssignableFrom<IAgentDisplayHistoryStore>(store);
+        var agent = CreatePersistedAgent("display-contract", "display-agent");
+        var privateBody = "TOOL-BODY-NOT-FOR-AUTOMATIC-HYDRATION-" + new string('x', 100_000);
+        ChatMessage[] messages =
+        [
+            new(ChatRole.User, "equal ordinary text"),
+            new(ChatRole.User, "equal ordinary text"),
+            new(ChatRole.Assistant, [
+                new TextContent("complete ordinary text\r\n<tag>"),
+                new FunctionCallContent("duplicate-call", "read", new Dictionary<string, object?> { ["body"] = privateBody })
+                {
+                    AdditionalProperties = new() { ["hierarchical-owner"] = "parent-owner" },
+                },
+            ]),
+            new(ChatRole.Tool, [new FunctionResultContent("duplicate-call", privateBody)
+            {
+                AdditionalProperties = new() { ["completion-state"] = "failed" },
+            }]),
+            new(ChatRole.Assistant, "latest ordinary text"),
+        ];
+        await store.StoreAsync(new() { Agent = agent, NewMessages = messages });
+        var snapshot = await display.OpenDisplayHistoryAsync(new() { AgentSessionId = agent.AgentSessionId });
+        try
+        {
+            Assert.Equal(5, snapshot.Count);
+            await store.StoreAsync(new() { Agent = agent, NewMessages = [new(ChatRole.User, "after snapshot")] });
+            var accepted = new List<AgentDisplayHistoryMessage>();
+            AgentDisplayHistoryPosition? continuation = null;
+            do
+            {
+                var request = new ReadAgentDisplayHistoryRequest
+                {
+                    Snapshot = snapshot,
+                    Before = continuation,
+                    MaximumMessages = 2,
+                    MaximumBytes = 4096,
+                };
+                var page = await display.ReadDisplayHistoryAsync(request);
+                var retried = await display.ReadDisplayHistoryAsync(request);
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(page, AIJsonUtilities.DefaultOptions),
+                    System.Text.Json.JsonSerializer.Serialize(retried, AIJsonUtilities.DefaultOptions));
+                Assert.InRange(page.Messages.Length, 1, 2);
+                Assert.Equal(page.Messages.OrderBy(row => row.Position.Sequence).Select(row => row.Position),
+                    page.Messages.Select(row => row.Position));
+                Assert.DoesNotContain(privateBody,
+                    System.Text.Json.JsonSerializer.Serialize(page, AIJsonUtilities.DefaultOptions));
+                Assert.Equal(0, page.LegacyPayloadBytesRead);
+                accepted.InsertRange(0, page.Messages);
+                continuation = page.Continuation;
+            }
+            while (continuation is not null);
+            Assert.Equal(5, accepted.Count);
+            Assert.Equal(5, accepted.Select(row => row.Position.Occurrence).Distinct().Count());
+            Assert.Equal("equal ordinary text", accepted[0].Message.Text);
+            Assert.Equal("equal ordinary text", accepted[1].Message.Text);
+            Assert.Equal("complete ordinary text\r\n<tag>", accepted[2].Message.Text);
+            Assert.Equal("latest ordinary text", accepted[^1].Message.Text);
+            Assert.Null(Assert.IsType<FunctionCallContent>(accepted[2].Message.Contents[1]).Arguments);
+            Assert.Null(Assert.IsType<FunctionResultContent>(accepted[3].Message.Contents[0]).Result);
+            Assert.Equal("parent-owner", accepted[2].Message.Contents[1].AdditionalProperties!["hierarchical-owner"]!.ToString());
+            Assert.Equal("failed", accepted[3].Message.Contents[0].AdditionalProperties!["completion-state"]!.ToString());
+            var call = Assert.IsType<FunctionCallContent>(await display.ReadDisplayToolPayloadAsync(new()
+            {
+                AgentSessionId = agent.AgentSessionId,
+                Payload = Assert.Single(accepted[2].ToolPayloads),
+            }));
+            Assert.Equal(privateBody, call.Arguments!["body"]!.ToString());
+            var result = Assert.IsType<FunctionResultContent>(await display.ReadDisplayToolPayloadAsync(new()
+            {
+                AgentSessionId = agent.AgentSessionId,
+                Payload = Assert.Single(accepted[3].ToolPayloads),
+            }));
+            Assert.Equal(privateBody, result.Result!.ToString());
+            Assert.Equal(6, (await store.ReadMessagesAsync(new() { AgentSessionId = agent.AgentSessionId })).Length);
+        }
+        finally { await display.ReleaseDisplayHistoryAsync(snapshot); }
+        await Assert.ThrowsAsync<KeyNotFoundException>(async () =>
+            await display.ReadDisplayHistoryAsync(new() { Snapshot = snapshot }));
+    }
+
+    [Fact]
+    public async Task DisplayHistory_ByteBudgetAndCancellationPreserveCompleteOrdinaryMessages()
+    {
+        await this.ResetStoreAsync();
+        var store = await this.CreateStoreAsync();
+        var display = Assert.IsAssignableFrom<IAgentDisplayHistoryStore>(store);
+        var agent = CreatePersistedAgent("display-budget", "display-agent");
+        var text = new string('o', 8192) + "\r\ncomplete";
+        await store.StoreAsync(new() { Agent = agent, NewMessages = [new(ChatRole.User, text), new(ChatRole.User, text)] });
+        var snapshot = await display.OpenDisplayHistoryAsync(new() { AgentSessionId = agent.AgentSessionId });
+        try
+        {
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await display.ReadDisplayHistoryAsync(new() { Snapshot = snapshot }, cancelled.Token));
+            var page = await display.ReadDisplayHistoryAsync(new() { Snapshot = snapshot, MaximumBytes = 512 });
+            Assert.Equal(text, Assert.Single(page.Messages).Message.Text);
+            Assert.NotNull(page.Continuation);
+            var older = await display.ReadDisplayHistoryAsync(new()
+            {
+                Snapshot = snapshot,
+                Before = page.Continuation,
+                MaximumBytes = 512,
+            });
+            Assert.Equal(text, Assert.Single(older.Messages).Message.Text);
+            Assert.Null(older.Continuation);
+            Assert.NotEqual(page.Messages[0].Position, older.Messages[0].Position);
+        }
+        finally { await display.ReleaseDisplayHistoryAsync(snapshot); }
+    }
+
+    [Fact]
+    public async Task DisplayHistory_PayloadsAreFrozenAndSnapshotHandlesAreSessionScoped()
+    {
+        await this.ResetStoreAsync();
+        var store = await this.CreateStoreAsync();
+        var display = Assert.IsAssignableFrom<IAgentDisplayHistoryStore>(store);
+        var agent = CreatePersistedAgent("display-lifetimes", "display-agent");
+        var arguments = new Dictionary<string, object?> { ["value"] = "accepted original" };
+        await store.StoreAsync(new()
+        {
+            Agent = agent,
+            NewMessages = [new(ChatRole.Assistant, [
+                new TextContent("original ordinary"),
+                new FunctionCallContent("call", "read", arguments),
+            ])],
+        });
+        arguments["value"] = "changed producer";
+        var snapshot = await display.OpenDisplayHistoryAsync(new() { AgentSessionId = agent.AgentSessionId });
+        try
+        {
+            var wrongSession = snapshot with { AgentSessionId = "different-session" };
+            await Assert.ThrowsAsync<KeyNotFoundException>(async () =>
+                await display.ReadDisplayHistoryAsync(new() { Snapshot = wrongSession }));
+            await display.ReleaseDisplayHistoryAsync(wrongSession);
+            var page = await display.ReadDisplayHistoryAsync(new() { Snapshot = snapshot });
+            var row = Assert.Single(page.Messages);
+            var reference = Assert.Single(row.ToolPayloads);
+            await Assert.ThrowsAsync<KeyNotFoundException>(async () => await display.ReadDisplayToolPayloadAsync(new()
+            {
+                AgentSessionId = agent.AgentSessionId,
+                Payload = reference with { Revision = 2 },
+            }));
+            await Assert.ThrowsAsync<KeyNotFoundException>(async () => await display.ReadDisplayToolPayloadAsync(new()
+            {
+                AgentSessionId = "different-session",
+                Payload = reference,
+            }));
+            var payload = Assert.IsType<FunctionCallContent>(await display.ReadDisplayToolPayloadAsync(new()
+            {
+                AgentSessionId = agent.AgentSessionId,
+                Payload = reference,
+            }));
+            Assert.Equal("accepted original", payload.Arguments!["value"]!.ToString());
+            payload.Arguments["value"] = "changed consumer";
+            row.Message.Contents[0] = new TextContent("changed consumer");
+            var reread = Assert.Single((await display.ReadDisplayHistoryAsync(new() { Snapshot = snapshot })).Messages);
+            Assert.Equal("original ordinary", reread.Message.Text);
+            var original = Assert.IsType<FunctionCallContent>(await display.ReadDisplayToolPayloadAsync(new()
+            {
+                AgentSessionId = agent.AgentSessionId,
+                Payload = reference,
+            }));
+            Assert.Equal("accepted original", original.Arguments!["value"]!.ToString());
+        }
+        finally { await display.ReleaseDisplayHistoryAsync(snapshot); }
+        await display.ReleaseDisplayHistoryAsync(snapshot);
+        var empty = await display.OpenDisplayHistoryAsync(new() { AgentSessionId = "empty-display" });
+        try
+        {
+            Assert.Equal(0, empty.Count);
+            var page = await display.ReadDisplayHistoryAsync(new() { Snapshot = empty });
+            Assert.Empty(page.Messages);
+            Assert.Null(page.Continuation);
+        }
+        finally { await display.ReleaseDisplayHistoryAsync(empty); }
+    }
+
+    [Theory]
+    [InlineData("cancelled")]
+    [InlineData("failed")]
+    [InlineData("idle")]
+    [InlineData("unknown")]
+    [InlineData("running")]
+    [InlineData("completed")]
+    public async Task StoreAsync_LifecycleOnlyThenTranscriptWrite_PreservesOutcomeAndHistory(string state)
+    {
+        await this.ResetStoreAsync();
+        var store = await this.CreateStoreAsync();
+        var agent = CreatePersistedAgent("lifecycle-contract", "child");
+        await store.StoreAsync(new() { Agent = agent, NewMessages = [new(ChatRole.Assistant, "retained answer")] });
+        await store.StoreAsync(new()
+        {
+            Agent = new() { AgentSessionId = agent.AgentSessionId, SubAgentLifecycleState = state },
+        });
+        await store.StoreAsync(new() { Agent = agent, NewMessages = [new(ChatRole.Assistant, "later answer")] });
+        var restored = await store.RestoreAsync(new() { AgentSessionId = agent.AgentSessionId });
+        Assert.Equal(state, restored!.Value.SubAgentLifecycleState);
+        Assert.Equal(agent.AgentDefinitionJson, restored.Value.AgentDefinitionJson);
+        Assert.Equal(agent.AgentSessionJson, restored.Value.AgentSessionJson);
+        var messages = await store.ReadMessagesAsync(new() { AgentSessionId = agent.AgentSessionId });
+        Assert.Equal(2, messages.Length);
+        Assert.Equal("retained answer", messages[0].Text);
+    }
+
     protected abstract ValueTask<IAgentPersistenceStore> CreateStoreAsync();
 
     protected virtual ValueTask ResetStoreAsync()

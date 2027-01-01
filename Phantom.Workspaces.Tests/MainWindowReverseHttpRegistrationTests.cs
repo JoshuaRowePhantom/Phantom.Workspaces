@@ -10,11 +10,37 @@ public sealed class MainWindowReverseHttpRegistrationTests
     private static readonly EntityId LocalProfileId = new("11111111-1111-1111-1111-111111111111");
 
     [Fact]
+    public void BuildReverseHttpHubFactories_HttpDnsEndpoint_CanBeAdvertisedForPersistedReachability()
+    {
+        var factory = Assert.Single(MainWindowViewModel.BuildReverseHttpHubFactories(
+            new WebRepositorySource("http://hub.example"),
+            LocalProfileId,
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance));
+
+        Assert.Equal("http://hub.example", factory.HubUrl);
+        Assert.Equal("http://hub.example/", factory.AdvertisedHubUrl);
+        Assert.Null(factory.LastReachabilityPublicationStatus);
+    }
+
+    [Fact]
+    public void BuildReverseHttpHubFactories_SeparateAdvertisedEndpoint_DoesNotChangeOutboundConnection()
+    {
+        var factory = Assert.Single(MainWindowViewModel.BuildReverseHttpHubFactories(
+            new WebRepositorySource("http://hub.example"),
+            LocalProfileId,
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            "https://hub.example"));
+        Assert.Equal("http://hub.example", factory.HubUrl);
+        Assert.Equal("https://hub.example/", factory.AdvertisedHubUrl);
+    }
+
+    [Fact]
     public void BuildReverseHttpHubFactories_WhenRepositorySourceIsWeb_RegistersReverseHttpWithHost()
     {
         var hubFactories = MainWindowViewModel.BuildReverseHttpHubFactories(
             new WebRepositorySource("http://localhost:5282"),
-            LocalProfileId);
+            LocalProfileId,
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
 
         var factory = Assert.Single(hubFactories);
         Assert.Equal("http://localhost:5282", factory.HubUrl);
@@ -26,7 +52,8 @@ public sealed class MainWindowReverseHttpRegistrationTests
     {
         var hubFactories = MainWindowViewModel.BuildReverseHttpHubFactories(
             new MongoDbRepositorySource("container", "root"),
-            LocalProfileId);
+            LocalProfileId,
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
 
         Assert.Empty(hubFactories);
     }
@@ -36,7 +63,8 @@ public sealed class MainWindowReverseHttpRegistrationTests
     {
         var hubFactories = MainWindowViewModel.BuildReverseHttpHubFactories(
             new UnknownRepositorySource(),
-            LocalProfileId);
+            LocalProfileId,
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance);
 
         Assert.Empty(hubFactories);
     }
@@ -48,7 +76,8 @@ public sealed class MainWindowReverseHttpRegistrationTests
 
         var factory = Assert.Single(MainWindowViewModel.BuildReverseHttpHubFactories(
             new WebRepositorySource("http://localhost:5282"),
-            localProfile));
+            localProfile,
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance));
 
         // The client registers itself under its own local profile id, which is what the host records
         // in its Inbound Connections registry.

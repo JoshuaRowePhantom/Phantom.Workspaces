@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.ViewModels;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 
 namespace Phantom.Workspaces;
 
@@ -90,15 +91,52 @@ public sealed class EntityBroker
     public static async Task<EntityBroker> CreateInitializedAsync(
         RepositorySource repositorySource,
         CancellationToken cancellationToken = default,
-        string? userComputerProfileOverride = null)
-    {
-        var repository = await EntityRepository.CreateAsync(repositorySource, userComputerProfileOverride);
-        cancellationToken.ThrowIfCancellationRequested();
+        string? userComputerProfileOverride = null,
+        IAccessBroker? accessBroker = null,
+        Func<AccessPresentationScope>? accessPresentationScope = null,
+        DevTunnelIdentityRoute? devTunnelIdentityRoute = null)
+        => await CreateInitializedAsync(new EntityRepositoryInitializationOptions
+        {
+            RepositorySource = repositorySource,
+            UserComputerProfileOverride = userComputerProfileOverride,
+            AccessBroker = accessBroker,
+            AccessPresentationScope = accessPresentationScope,
+            DevTunnelIdentityRoute = devTunnelIdentityRoute,
+        }, cancellationToken);
 
-        var broker = new EntityBroker(repository);
-        await broker.InitializeAsync(cancellationToken);
-        broker.InterestCatalog = await InterestCatalog.CreateAsync(broker, cancellationToken);
-        return broker;
+    internal static async Task<EntityBroker> CreateInitializedAsync(
+        EntityRepositoryInitializationOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        using var startup = RepositoryStartupDiagnostics.Start("broker-initialization");
+        // In-memory awaits can complete synchronously through seed validation. Offload only
+        // repository work; broker construction and initialization retain the caller's UI context.
+        var repository = await Task.Run(
+            () => EntityRepository.CreateAsync(
+                options,
+                cancellationToken),
+            cancellationToken);
+
+        try
+        {
+            EntityBroker broker;
+            using (RepositoryStartupDiagnostics.Start("broker-construction"))
+                broker = new EntityBroker(repository);
+            using (RepositoryStartupDiagnostics.Start("broker-initialize"))
+                await broker.InitializeAsync(cancellationToken);
+            using (RepositoryStartupDiagnostics.Start("broker-interest-catalog"))
+                broker.InterestCatalog = await InterestCatalog.CreateAsync(broker, cancellationToken);
+            return broker;
+        }
+        catch (Exception initializationFailure)
+        {
+            try { await repository.DisposeAsync(); }
+            catch (Exception cleanupFailure)
+            {
+                throw new AggregateException("Broker initialization and cleanup failed.", initializationFailure, cleanupFailure);
+            }
+            throw;
+        }
     }
 
     public event EventHandler<EntityBrokerChangedEventArgs>? Changed;
@@ -159,6 +197,7 @@ public sealed class EntityBroker
         GetRequest request,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var key = JsonSerializer.Serialize(request);
 
         lock (this.gate)
@@ -171,6 +210,9 @@ public sealed class EntityBroker
         }
 
         var subscribedGet = new SubscribedGet(this, request);
+        // A cancelled population must not leave an unfinished subscription in the shared cache.
+        await subscribedGet.RefreshAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         lock (this.gate)
         {
             if (this.subscribedGets.TryGetValue(key, out var existingRef)
@@ -182,7 +224,6 @@ public sealed class EntityBroker
             this.subscribedGets[key] = new WeakReference<SubscribedGet>(subscribedGet);
         }
 
-        await subscribedGet.RefreshAsync(cancellationToken);
         return subscribedGet;
     }
 
@@ -195,6 +236,7 @@ public sealed class EntityBroker
         QueryRequest request,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var key = JsonSerializer.Serialize(request);
 
         lock (this.gate)
@@ -207,6 +249,8 @@ public sealed class EntityBroker
         }
 
         var subscribedQuery = new SubscribedQuery(this, request);
+        await subscribedQuery.RefreshAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         lock (this.gate)
         {
             if (this.subscribedQueries.TryGetValue(key, out var existingRef)
@@ -218,7 +262,6 @@ public sealed class EntityBroker
             this.subscribedQueries[key] = new WeakReference<SubscribedQuery>(subscribedQuery);
         }
 
-        await subscribedQuery.RefreshAsync(cancellationToken);
         return subscribedQuery;
     }
 
@@ -340,6 +383,23 @@ public sealed class EntityBroker
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Re-registers <paramref name="entity"/> as the canonical instance for its id, replacing any
+    /// other instance currently tracked for that id. An in-place view reconcile can reuse a view model
+    /// wired to an earlier <see cref="SubscribedEntityViewModel"/> instance while a fresh query has
+    /// produced a different one; without this the broker would keep routing updates to the query's
+    /// instance and leave the reused (displayed) instance permanently stale. Re-pointing the canonical
+    /// entry to the displayed instance ensures subsequent data-only updates reach the UI.
+    /// </summary>
+    internal void AdoptCanonicalEntity(SubscribedEntityViewModel entity)
+    {
+        lock (this.gate)
+        {
+            this.subscribedEntitiesById[entity.EntityId] =
+                new WeakReference<SubscribedEntityViewModel>(entity);
+        }
     }
 
     public async Task RefreshAsync(
@@ -941,34 +1001,50 @@ internal static class SubscribedResults
         ObservableCollection<SubscribedEntityViewModel> results,
         IReadOnlyList<SubscribedEntityViewModel> nextResults)
     {
+        return ObservableCollectionReconciler.Merge(results, nextResults, static result => result.EntityId);
+    }
+}
+
+internal static class ObservableCollectionReconciler
+{
+    public static bool Merge<T, TKey>(
+        ObservableCollection<T> existing,
+        IReadOnlyList<T> next,
+        Func<T, TKey> keySelector)
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(existing);
+        ArgumentNullException.ThrowIfNull(next);
+        ArgumentNullException.ThrowIfNull(keySelector);
+
         bool membershipChanged = false;
-        var nextIds = nextResults.Select(static result => result.EntityId).ToHashSet();
-        for (var index = results.Count - 1; index >= 0; index--)
+        var nextIds = next.Select(keySelector).ToHashSet();
+        for (var index = existing.Count - 1; index >= 0; index--)
         {
-            if (!nextIds.Contains(results[index].EntityId))
+            if (!nextIds.Contains(keySelector(existing[index])))
             {
-                results.RemoveAt(index);
+                existing.RemoveAt(index);
                 membershipChanged = true;
             }
         }
 
-        for (var targetIndex = 0; targetIndex < nextResults.Count; targetIndex++)
+        for (var targetIndex = 0; targetIndex < next.Count; targetIndex++)
         {
-            var expected = nextResults[targetIndex];
-            if (targetIndex < results.Count
-                && ReferenceEquals(results[targetIndex], expected))
+            var expected = next[targetIndex];
+            if (targetIndex < existing.Count
+                && ReferenceEquals(existing[targetIndex], expected))
             {
                 continue;
             }
 
-            var existingIndex = results.IndexOf(expected);
+            var existingIndex = existing.IndexOf(expected);
             if (existingIndex >= 0)
             {
-                results.Move(existingIndex, targetIndex);
+                existing.Move(existingIndex, targetIndex);
                 continue;
             }
 
-            results.Insert(targetIndex, expected);
+            existing.Insert(targetIndex, expected);
             membershipChanged = true;
         }
 

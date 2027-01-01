@@ -38,13 +38,9 @@ public sealed class ISubAgentTableTests
             ForegroundScheduler = foregroundScheduler ?? TaskScheduler.Default,
         });
 
-        // Initialization now unconditionally dispatches session init onto the foreground scheduler
-        // and awaits it (issue #1100). A CapturingTaskScheduler only runs work when driven, so run
-        // the queued init task here to let creation complete; work it queues as a side effect (e.g.
-        // sub-agent stub adds, the processing-loop start) stays pending for the test to drain.
         if (foregroundScheduler is CapturingTaskScheduler capturing)
         {
-            capturing.RunPending();
+            capturing.RunUntilAsync(createTask).GetAwaiter().GetResult();
         }
 
         return createTask.GetAwaiter().GetResult();
@@ -80,7 +76,20 @@ public sealed class ISubAgentTableTests
     /// </summary>
     private sealed class CapturingTaskScheduler : TaskScheduler
     {
-        private readonly List<Task> _queue = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<Task> _queue = new();
+        private readonly SemaphoreSlim queued = new(0);
+        private volatile bool autoDrain;
+
+        public IDisposable DrainDuringTeardown() => new Teardown(this);
+
+        private sealed class Teardown(CapturingTaskScheduler scheduler) : IDisposable
+        {
+            public void Dispose()
+            {
+                scheduler.autoDrain = true;
+                scheduler.Drain();
+            }
+        }
 
         public int QueuedCount => _queue.Count;
 
@@ -90,30 +99,35 @@ public sealed class ISubAgentTableTests
         /// </summary>
         public void Drain()
         {
-            while (_queue.Count > 0)
-            {
-                var tasks = _queue.ToList();
-                _queue.Clear();
-                foreach (var task in tasks)
-                    TryExecuteTask(task);
-            }
+            while (_queue.TryDequeue(out var task)) TryExecuteTask(task);
         }
 
         /// <summary>
-        /// Executes the tasks currently queued in a single pass, leaving any tasks they queue as a
-        /// side effect pending. Used to drive AgentChat initialization to completion without also
-        /// running the init-queued mutations, so the test retains control of when those run.
+        /// Pumps foreground work until asynchronous initialization settles, without draining
+        /// unrelated mutations queued after completion.
         /// </summary>
-        public void RunPending()
+        public async Task RunUntilAsync(Task completion)
         {
-            var tasks = _queue.ToList();
-            _queue.Clear();
-            foreach (var task in tasks)
-                TryExecuteTask(task);
+            using var settled = new CancellationTokenSource();
+            var signal = completion.ContinueWith(_ => settled.Cancel(), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            while (!completion.IsCompleted)
+            {
+                try { await this.queued.WaitAsync(settled.Token); }
+                catch (OperationCanceledException) when (completion.IsCompleted) { break; }
+                if (this._queue.TryDequeue(out var task)) this.TryExecuteTask(task);
+            }
+            await signal;
+            await completion;
         }
 
         protected override IEnumerable<Task>? GetScheduledTasks() => _queue;
-        protected override void QueueTask(Task task) => _queue.Add(task);
+        protected override void QueueTask(Task task)
+        {
+            this._queue.Enqueue(task);
+            this.queued.Release();
+            if (this.autoDrain) this.Drain();
+        }
         protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
     }
 
@@ -156,6 +170,7 @@ public sealed class ISubAgentTableTests
         var scheduler = new CapturingTaskScheduler();
         await using var parent = CreateParentChat(foregroundScheduler: scheduler);
         await using var child = CreateChildChat();
+        using var teardown = scheduler.DrainDuringTeardown();
 
         var subAgent = await ((ISubAgentTable)parent).Add(child);
         scheduler.Drain();
@@ -164,11 +179,45 @@ public sealed class ISubAgentTableTests
     }
 
     [Fact]
+    public async Task TryGetRegisteredSubAgent_ResolvesBeforeObservableCollectionPopulated()
+    {
+        // Regression for issue #1386: the sub-agent table map is populated synchronously by Add,
+        // whereas the SubAgents observable collection is filled asynchronously on the foreground
+        // scheduler. Session resolution must consult the map so a just-registered (or
+        // stop-with-disposed) session is never momentarily reported "not found" while the
+        // observable Add is still pending.
+        var scheduler = new CapturingTaskScheduler();
+        await using var parent = CreateParentChat(foregroundScheduler: scheduler);
+        await using var child = CreateChildChat();
+        using var teardown = scheduler.DrainDuringTeardown();
+
+        // Drain initialization tasks so only the pending sub-agent Add remains observable-side.
+        scheduler.Drain();
+
+        var subAgent = await ((ISubAgentTable)parent).Add(child);
+
+        // The observable collection has not been drained, so it is still empty…
+        Assert.Empty(parent.SubAgents);
+
+        // …but the synchronous map-based lookup already resolves the sub-agent.
+        Assert.Same(subAgent, parent.TryGetRegisteredSubAgent(child.AgentSessionId));
+    }
+
+    [Fact]
+    public async Task TryGetRegisteredSubAgent_UnknownSessionId_ReturnsNull()
+    {
+        await using var parent = CreateParentChat();
+
+        Assert.Null(parent.TryGetRegisteredSubAgent("does-not-exist"));
+    }
+
+    [Fact]
     public async Task Add_AppendsToSubAgentsCollection()
     {
         var scheduler = new CapturingTaskScheduler();
         await using var parent = CreateParentChat(foregroundScheduler: scheduler);
         await using var child = CreateChildChat();
+        using var teardown = scheduler.DrainDuringTeardown();
 
         var subAgent = await ((ISubAgentTable)parent).Add(child);
         scheduler.Drain();
@@ -183,6 +232,7 @@ public sealed class ISubAgentTableTests
         var scheduler = new CapturingTaskScheduler();
         await using var parent = CreateParentChat(foregroundScheduler: scheduler);
         await using var child = CreateChildChat();
+        using var teardown = scheduler.DrainDuringTeardown();
 
         // Drain initialization tasks (including the processing loop startup).
         scheduler.Drain();
@@ -202,6 +252,7 @@ public sealed class ISubAgentTableTests
         var scheduler = new CapturingTaskScheduler();
         await using var parent = CreateParentChat(foregroundScheduler: scheduler);
         await using var child = CreateChildChat();
+        using var teardown = scheduler.DrainDuringTeardown();
 
         // Drain initialization tasks first.
         scheduler.Drain();
@@ -251,7 +302,7 @@ public sealed class ISubAgentTableTests
 
         await using var factory = CreateFactory(store: store);
         await using var childLease = await factory.CreateAsync(EchoAgentDefinition, sessionId);
-        var childChat = childLease.AgentChat;
+        var childChat = childLease.LocalAgentChat;
 
         var factoryServices = new AgentServices { RunningAgentChatFactory = factory };
         await using var parent = CreateParentChat(services: factoryServices);
@@ -260,7 +311,7 @@ public sealed class ISubAgentTableTests
 
         await using var lease = await subAgent.AcquireLeaseAsync();
 
-        Assert.Same(childChat, lease.AgentChat);
+        Assert.Same(childChat, lease.LocalAgentChat);
     }
 
     [Fact]

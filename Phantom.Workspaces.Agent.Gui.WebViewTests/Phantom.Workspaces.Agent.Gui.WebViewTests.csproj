@@ -10,8 +10,10 @@
   <ItemGroup>
     <PackageReference Include="Avalonia.Desktop" />
     <PackageReference Include="Avalonia.Themes.Fluent" />
+    <PackageReference Include="Dock.Avalonia.Themes.Fluent" />
     <PackageReference Include="Avalonia.Controls.WebView" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Moq" />
     <PackageReference Include="xunit.v3" />
     <PackageReference Include="xunit.runner.visualstudio" />
   </ItemGroup>
@@ -21,12 +23,19 @@
   <ItemGroup>
     <ProjectReference Include="..\Phantom.Workspaces.Agent.Gui\Phantom.Workspaces.Agent.Gui.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Gui.Shared\Phantom.Workspaces.Gui.Shared.csproj" />
+    <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
+    <ProjectReference Include="..\Phantom.Workspaces.Tests\Phantom.Workspaces.Tests.csproj" Aliases="ProductionRecovery" />
   </ItemGroup>
   <ItemGroup>
-    <!-- Shares the scripted BYOK server and CLI locator with the Llm.Core test suite (issue #912).
+    <Compile Include="..\Phantom.Workspaces.Testing\Xunit3StorageTestFramework.cs" Link="Infrastructure\StorageTestFramework.cs" />
+    <Compile Include="..\Phantom.Workspaces.Testing\NativeWebViewTestHost.cs" Link="Infrastructure\NativeWebViewTestHost.cs" />
+    <Compile Include="..\Phantom.Workspaces.Testing\NativeWebViewTestHost.Interop.cs" Link="Infrastructure\NativeWebViewTestHost.Interop.cs" />
+    <!-- Shares the scripted BYOK server, CLI locator, and typed credential fixture with managed tests.
          Linked as sources (not a project reference) because the two test projects use different
          xunit major versions. -->
     <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\ScriptedByokChatServer.cs" Link="ScriptedByokChatServer.cs" />
     <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\CopilotCliLocator.cs" Link="CopilotCliLocator.cs" />
+    <Compile Include="..\Phantom.Workspaces.Llm.Core.Tests\IsolatedCopilotClientFactory.cs" Link="IsolatedCopilotClientFactory.cs" />
+    <Compile Include="..\Phantom.Workspaces.Transport.Tests\Infrastructure\ByokScenarioCredentials.cs" Link="Infrastructure\ByokScenarioCredentials.cs" />
   </ItemGroup>
 </Project>

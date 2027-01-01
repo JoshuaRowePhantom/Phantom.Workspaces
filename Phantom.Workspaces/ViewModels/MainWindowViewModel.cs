@@ -16,6 +16,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Dock.Avalonia.Controls;
 using Dock.Model.Controls;
 using Dock.Model.Core;
 using Dock.Model.Mvvm.Controls;
@@ -25,10 +26,15 @@ using Phantom.Workspaces.Configuration;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.Data.Web.Client;
 using Phantom.Workspaces.Llm;
+using Phantom.Workspaces.Llm.Interfaces.Access;
 using Phantom.Workspaces.Services;
+using Phantom.Workspaces.Services.DevTunnel;
 using Phantom.Workspaces.Services.Navigation;
 using Phantom.Workspaces.Services.Notifications;
+using Phantom.Workspaces.Services.TabCommands;
+using Phantom.Workspaces.Transport;
 using Phantom.Workspaces.Transport.ReverseHttp;
+using Phantom.Workspaces.ViewModels.Configuration;
 
 namespace Phantom.Workspaces.ViewModels;
 
@@ -44,15 +50,17 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         IconGlyph = "◻",
     };
     private readonly Task<EntityBroker> entityBrokerTask;
-    private readonly WorkspacesConfiguration? configuration;
+    private WorkspacesConfiguration? configuration;
     private WorkspacesWebHost? webHost;
     private Services.WorkspacesTransportComposition? transportComposition;
     private readonly Trust.DeferredTrustedExecutorSelector trustedExecutorSelector;
     private Services.DevTunnel.IDevTunnelHostService? devTunnelHostService;
     private Task? devTunnelHostStartTask;
+    internal Func<Services.DevTunnel.IDevTunnelHostService> DevTunnelHostServiceFactory { get; set; }
     private EntityBroker? entityBroker;
     private InterestCatalog? interestCatalog;
     private EntityTypeCatalog? entityTypeCatalog;
+    private RunningAgentSessionDisplaySubscription? runningSessionDisplaySubscription;
     private EntityTypeViewCatalog? entityTypeViewCatalog;
     private FieldEditorFactory? fieldEditorFactory;
     private SubscribedEntityViewModel? mainNavigationView;
@@ -86,17 +94,65 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     private Services.UsageMetricsService? usageMetricsService;
     private readonly Services.ApplicationServices applicationServices;
     private readonly Microsoft.Extensions.Logging.ILoggerFactory loggerFactory;
+    private readonly bool ownsLoggerFactory;
+    private Services.Access.AccessHostServices? ownedAccessHost;
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly TaskCompletionSource disposal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object initializationGate = new();
+    private Task? initializationTask;
+    private Task? shellPreparationTask;
+    private Task? visibleStartupTask;
+    private WorkspaceStartupState startupState;
+
+    public WorkspaceStartupState StartupState
+    {
+        get => this.startupState;
+        private set
+        {
+            if (this.SetProperty(ref this.startupState, value))
+            {
+                this.RaisePropertyChanged(nameof(this.StartupStatus));
+                this.RaisePropertyChanged(nameof(this.IsStartupReady));
+            }
+        }
+    }
+
+    public bool IsStartupReady => this.StartupState == WorkspaceStartupState.Ready;
+
+    public string StartupStatus => this.StartupState switch
+    {
+        WorkspaceStartupState.PreparingShell => "Preparing workspace window…",
+        WorkspaceStartupState.ShellPrepared => "Window ready. Workspaces have not finished loading.",
+        WorkspaceStartupState.LoadingWorkspaces => "Loading workspaces and services…",
+        WorkspaceStartupState.Failed => "Workspace loading failed. See the application log for details.",
+        WorkspaceStartupState.Cancelled => "Workspace loading cancelled.",
+        _ => string.Empty,
+    };
+
+    private string accessAdministrationStatus = string.Empty;
+    public string AccessAdministrationStatus => this.accessAdministrationStatus;
+
+    internal void ReportAccessAdministrationFailure()
+    {
+        this.accessAdministrationStatus = "Credential access is unavailable. Close the window and try again.";
+        this.RaisePropertyChanged(nameof(this.AccessAdministrationStatus));
+        this.loggerFactory.CreateLogger<MainWindowViewModel>().LogError("Credential access window operation failed.");
+    }
+    private int disposalStarted;
     private readonly Services.Logging.ILogDirectoryProvider? logDirectoryProvider;
     private readonly global::Phantom.Workspaces.Configuration.ConfigurationPersistenceService? configurationPersistence;
 
     /// <summary>The process log-directory provider (the single source of truth), or <c>null</c> when unwired.</summary>
     public Services.Logging.ILogDirectoryProvider? LogDirectoryProvider => this.logDirectoryProvider;
+
+    public ConfigurationPersistenceService? ConfigurationStore => this.configurationPersistence;
     private readonly NotificationService notificationService;
     private NotificationsViewModel? notificationsViewModel;
     private readonly NavigationHistoryService navigationHistoryService = new();
     private bool navigatingViaHistory;
     private ITabNavigator tabNavigator = null!;
     private Action? focusWindowAction;
+    private Action<Window> activateWindowAction = static window => window.Activate();
     private NavigationStackPopupViewModel? navStackPopup;
     private readonly Dictionary<string, bool> expandedEntityIds = new(StringComparer.Ordinal);
     private readonly List<RunningAgentChatLease> autoResumeLeases = [];
@@ -106,18 +162,46 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         WorkspacesConfiguration? configuration = null,
         ProfileStore? profileStore = null,
         ApplicationServices? applicationServices = null)
+        : this(repositorySource, configuration, profileStore, applicationServices, null)
     {
-        var services = applicationServices ?? CreateDefaultApplicationServices();
+    }
+
+    internal MainWindowViewModel(
+        RepositorySource repositorySource,
+        WorkspacesConfiguration? configuration,
+        ProfileStore? profileStore,
+        ApplicationServices? applicationServices,
+        WorkspaceEntitySession? preparedSession)
+    {
+        var services = applicationServices ?? CreateDefaultApplicationServices(out this.ownedAccessHost);
         this.applicationServices = services;
-        this.loggerFactory = services.LoggerFactory
-            ?? Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance;
+        this.ownsLoggerFactory = applicationServices is null;
+        this.loggerFactory = services.LoggerFactory;
         this.logDirectoryProvider = services.LogDirectoryProvider;
         this.configurationPersistence = services.ConfigurationPersistence;
         this.RepositorySource = repositorySource;
         this.configuration = configuration;
+        this.DevTunnelHostServiceFactory = () =>
+        {
+            var factory = services.DevTunnelHostServiceFactory
+                ?? throw new InvalidOperationException("Dev tunnel hosting access is not configured.");
+            if (services.AccessBroker is not { } broker ||
+                services.AccessPresentationScope is not { } presentationScope)
+            {
+                throw new DevTunnelCredentialAccessException(AccessErrorCode.UnsupportedRequest);
+            }
+            return factory(this.configuration?.DevTunnel?.Authentication, broker, presentationScope);
+        };
         this.entityBrokerTask = EntityBroker.CreateInitializedAsync(
-            repositorySource,
-            userComputerProfileOverride: configuration?.UserComputerProfileOverride);
+            new EntityRepositoryInitializationOptions
+            {
+                RepositorySource = repositorySource,
+                UserComputerProfileOverride = configuration?.UserComputerProfileOverride,
+                AccessBroker = services.AccessBroker,
+                AccessPresentationScope = services.AccessPresentationScope,
+                DevTunnelIdentityRoute = services.DevTunnelIdentityRouteFactory?.Invoke(repositorySource, CredentialUseKind.Repository),
+                PreparedSession = preparedSession,
+            }, this.lifetime.Token);
         this.profileStore = profileStore ?? ProfileStore.ForCurrentUser();
 
         this.TopLevelViews = new ObservableCollection<ViewDefinitionViewModel>();
@@ -127,6 +211,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         // created, because the pane captures a WorkspacePaneEnvironment bundling these services.
         this.dockFactory = new WorkspaceDockFactory(this);
         this.notificationService = new NotificationService(this);
+        this.TabCommandInvoker = new TabCommandInvoker(
+            new NotificationTabCommandErrorSink(this.notificationService));
 
         this.selectedWorkspacePane = CreatePlaceholderWorkspacePane(DefaultWorkspaceId, "No workspace selected.");
         this.WorkspacePanes.Add(this.selectedWorkspacePane);
@@ -140,7 +226,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         this.NavigateBackCommand = new RelayCommand(_ => this.OnNavigateBack());
         this.NavigateForwardCommand = new RelayCommand(_ => this.OnNavigateForward());
         this.DuplicateBrowserTabCommand = new RelayCommand(async _ => await this.DuplicateBrowserTabAsync());
-        this.OpenCredentialManagerCommand = new RelayCommand(_ => this.OpenCredentialManagerRequested?.Invoke());
+        this.OpenAccessAdministrationCommand = new RelayCommand(_ => this.OpenAccessAdministrationRequested?.Invoke());
         var agentSessionShortcutContext = new AgentSessionShortcutContext(
             userComputerProfileOverride: configuration?.UserComputerProfileOverride,
             persistenceStoreCache: services.AgentPersistenceStoreCache);
@@ -153,6 +239,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         this.shortcutManager.AddShortcutHandler(this.openAgentSessionShortcutHandler);
         this.shortcutManager.AddShortcutHandler(new StartAgentSessionFromEntityShortcutHandler(agentSessionShortcutContext, this.openAgentSessionShortcutHandler));
         this.shortcutManager.AddShortcutHandler(new StartAgentSessionOnProfileShortcutHandler(agentSessionShortcutContext, this.openAgentSessionShortcutHandler));
+        this.shortcutManager.AddShortcutHandler(new NewAgentOnWorkspaceShortcutHandler(agentSessionShortcutContext, this.openAgentSessionShortcutHandler));
         this.shortcutManager.AddShortcutHandler(new StartShellFromEntityShortcutHandler(trustedExecutorSelector));
         this.shortcutManager.AddShortcutHandler(new StartShellOnProfileShortcutHandler(trustedExecutorSelector));
         this.shortcutManager.AddShortcutHandler(new OpenExternalEntityShortcutHandler());
@@ -196,14 +283,41 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             action => Dispatcher.UIThread.Post(action));
     }
 
-    private static ApplicationServices CreateDefaultApplicationServices()
+    private static ApplicationServices CreateDefaultApplicationServices(out Services.Access.AccessHostServices accessHost)
     {
-        var agentPersistenceStoreCache = new AgentPersistenceStoreCache();
         var agentPersistenceStore = AgentPersistenceStoreFactory.CreateInMemory();
-        var agentChatFactory = new AgentChatFactory(agentPersistenceStore, new AgentServices(), TaskScheduler.Current);
+        var loggerFactory = Services.Logging.HostFileLoggerFactory.Create(
+            Services.Logging.HostLogDirectoryResolver.Resolve(AppContext.BaseDirectory));
+        accessHost = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new Llm.Secrets.NullPlatformSecretStore(),
+            Dispatch = action => Dispatcher.UIThread.Post(action),
+        });
+        var ownedHost = accessHost;
+        var presentationScope = ownedHost.GetPresentationScope;
+        var agentChatFactory = new AgentChatFactory(
+            agentPersistenceStore,
+            AgentServicesComposition.ComposeHostServices(
+                ownedHost.Broker, loggerFactory, ownedHost.McpOAuthCredentials,
+                ownedHost.RemoteCopilotProviders, presentationScope),
+            TaskScheduler.Current);
+        var registryProvider = new TransportFactoryRegistryProvider();
+        var agentPersistenceStoreCache = new AgentPersistenceStoreCache(
+            ownedHost.Broker, presentationScope,
+            source => ownedHost.CreateDevTunnelIdentityRoute(source, CredentialUseKind.Application));
         return new ApplicationServices(
-            new RunningAgentChatTable(agentChatFactory),
-            agentPersistenceStoreCache);
+            new RunningAgentChatTable(agentChatFactory, AgentSessionRuntimeContextFactory.FromProvider(registryProvider)),
+            agentPersistenceStoreCache,
+            loggerFactory,
+            accessBroker: accessHost.Broker,
+            accessPresentationScope: presentationScope,
+            mcpOAuthCredentials: ownedHost.McpOAuthCredentials,
+            transportFactoryRegistryProvider: registryProvider)
+        {
+            DevTunnelHostServiceFactory = ownedHost.CreateDevTunnelHostService,
+            DevTunnelIdentityRouteFactory = ownedHost.CreateDevTunnelIdentityRoute,
+            RemoteCopilotProviderCatalog = ownedHost.RemoteCopilotProviders,
+        };
     }
 
     public RepositorySource RepositorySource { get; }
@@ -241,12 +355,12 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     /// <summary>
     /// Opens the credential/memorized-secrets manager dialog (#1267). Exposed as a command so the
     /// 🤫 top-right button and any keyboard binding open the same dialog through one path; the
-    /// view raises the actual window via <see cref="OpenCredentialManagerRequested"/>.
+    /// view raises the actual window via <see cref="OpenAccessAdministrationRequested"/>.
     /// </summary>
-    public RelayCommand OpenCredentialManagerCommand { get; }
+    public RelayCommand OpenAccessAdministrationCommand { get; }
 
-    /// <summary>Raised when <see cref="OpenCredentialManagerCommand"/> is invoked.</summary>
-    public event Action? OpenCredentialManagerRequested;
+    /// <summary>Raised when <see cref="OpenAccessAdministrationCommand"/> is invoked.</summary>
+    public event Action? OpenAccessAdministrationRequested;
 
     /// <summary>
     /// Find (Ctrl-F) session over the active View's <see cref="ViewPopulationViewModel"/>. The population
@@ -288,7 +402,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         try
         {
             await this.tabNavigator.NavigateAsync(
-                new NavigationTarget { DocumentTabId = entry.DocumentTabId, WorkspaceTabId = entry.WorkspaceTabId },
+                new NavigationTarget { Path = entry.Path },
                 new NavigationOptions { PushHistory = false });
         }
         finally
@@ -400,7 +514,10 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         {
             if (this.SetProperty(ref this.showHiddenItems, value))
             {
-                _ = this.ApplySelectedViewAsync();
+                _ = this.UpdateSelectedViewIncrementallyAsync(
+                    changedEntityIds: null,
+                    hasQueryMembershipChanges: true);
+                _ = this.RefreshViewTabsAsync(changedEntityIds: null, hasQueryMembershipChanges: true);
             }
         }
     }
@@ -513,9 +630,33 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     internal ShortcutManager ShortcutManager => this.shortcutManager;
 
+    /// <summary>#1461: the window-scoped lifetime, used to host background work (such as the
+    /// agent-session chat wiring) that must outlive the short-lived tab that initiated it —
+    /// notably the "New Agent" selection tab, which is dismissed the instant the launch begins.</summary>
+    internal Phantom.Workspaces.Gui.Shared.Utilities.ViewModelLifetime BackgroundLifetime => this.Lifetime;
+
     /// <summary>#1172: shared services holder. Exposes <see cref="ApplicationServices.UrlOpener"/>
     /// once <c>App.axaml.cs</c> has registered it.</summary>
     internal Services.ApplicationServices ApplicationServices => this.applicationServices;
+
+    public async Task<WorkspacesSettingsViewModel> CreateSettingsDialogViewModelAsync()
+    {
+        var store = this.configurationPersistence ?? new ConfigurationPersistenceService();
+        var configuration = store.ConfigurationExists()
+            ? await store.LoadAsync().ConfigureAwait(false)
+            : new WorkspacesConfiguration();
+
+        return new WorkspacesSettingsViewModel(
+            store,
+            configuration,
+            this,
+            this.applicationServices.UpdateController,
+            action => Avalonia.Threading.Dispatcher.UIThread.Post(action),
+            this.LogDirectoryProvider,
+            new Phantom.Workspaces.Install.RealProcessLauncher(),
+            runningSettings: true,
+            updateUnavailableReason: this.applicationServices.UpdateUnavailableReason);
+    }
 
     /// <summary>
     /// Reflects the persisted scheduled-tools pause state on the clock / scheduled-tools button, and
@@ -600,9 +741,37 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         this.entityBroker?.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId
         ?? default;
 
-    public async Task InitializeAsync()
+    public Task InitializeAsync()
+    {
+        lock (this.initializationGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposalStarted) != 0, this);
+            return this.initializationTask ??= this.CompleteVisibleStartupAsync();
+        }
+    }
+
+    public Task PrepareShellAsync()
+    {
+        lock (this.initializationGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposalStarted) != 0, this);
+            return this.shellPreparationTask ??= this.PrepareShellCoreAsync();
+        }
+    }
+
+    public Task CompleteVisibleStartupAsync()
+    {
+        lock (this.initializationGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposalStarted) != 0, this);
+            return this.visibleStartupTask ??= this.CompleteVisibleStartupCoreAsync();
+        }
+    }
+
+    private async Task PrepareShellCoreAsync()
     {
         this.entityBroker = await this.entityBrokerTask;
+        this.lifetime.Token.ThrowIfCancellationRequested();
 
         // The broker refreshes subscriptions off the UI thread (UpdateAsync runs on the thread pool);
         // marshal its UI-bound collection/snapshot mutations onto the Avalonia dispatcher.
@@ -619,31 +788,78 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         };
 
         this.entityBroker.Changed += this.OnEntityBrokerChanged;
+        this.runningSessionDisplaySubscription = await RunningAgentSessionDisplaySubscription.CreateAsync(
+            this.entityBroker,
+            this.ApplicationServices.RunningAgentChats,
+            this.lifetime.Token);
         this.interestCatalog = await InterestCatalog.CreateAsync(this.entityBroker);
+        this.lifetime.Token.ThrowIfCancellationRequested();
         this.interestCatalog.Changed += this.OnInterestCatalogChanged;
         this.entityBroker.InterestCatalog = this.interestCatalog;
         this.entityTypeCatalog = await EntityTypeCatalog.CreateAsync(this.entityBroker);
+        this.lifetime.Token.ThrowIfCancellationRequested();
         this.entityTypeCatalog.Changed += this.OnEntityTypeCatalogChanged;
         this.entityTypeViewCatalog = await EntityTypeViewCatalog.CreateAsync(this.entityBroker);
+        this.lifetime.Token.ThrowIfCancellationRequested();
         this.fieldEditorFactory = new FieldEditorFactory(
             this.entityBroker,
             this.entityTypeViewCatalog,
             entityReferenceSearch: new EntityReferenceSearch(this.entityBroker),
             openEntity: entityId => _ = this.OpenEntityByIdAsync(entityId));
         this.mainNavigationView = await this.LoadNavigationSubscriptionAsync();
+        this.lifetime.Token.ThrowIfCancellationRequested();
         this.InitializeTopLevelViews();
         await this.ApplySelectedViewAsync();
+        this.lifetime.Token.ThrowIfCancellationRequested();
         await this.InitializeProfileAsync();
+        this.lifetime.Token.ThrowIfCancellationRequested();
         this.InitializeDockLayout(); // Initialize workspace-level dock
+        this.StartupState = WorkspaceStartupState.ShellPrepared;
+    }
+
+    private async Task CompleteVisibleStartupCoreAsync()
+    {
+        try
+        {
+            await this.PrepareShellAsync();
+            // Loaded is below Render: the shown shell gets a layout/render opportunity
+            // even when the repository and workspace loaders initially complete synchronously.
+            await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Loaded);
+            this.lifetime.Token.ThrowIfCancellationRequested();
+            this.StartupState = WorkspaceStartupState.LoadingWorkspaces;
+            await this.LoadStartupWorkspacesAndRuntimeAsync();
+            this.StartupState = WorkspaceStartupState.Ready;
+        }
+        catch (OperationCanceledException) when (this.lifetime.IsCancellationRequested)
+        {
+            this.StartupState = WorkspaceStartupState.Cancelled;
+            throw;
+        }
+        catch (Exception exception)
+        {
+            this.StartupState = WorkspaceStartupState.Failed;
+            this.loggerFactory.CreateLogger<MainWindowViewModel>()
+                .LogError(exception, "Visible workspace startup failed.");
+            throw;
+        }
+    }
+
+    private async Task LoadStartupWorkspacesAndRuntimeAsync()
+    {
         if (this.configuration?.SkipStartupWorkspace != true)
         {
             await this.OpenStartupWorkspaceAsync();
+            this.lifetime.Token.ThrowIfCancellationRequested();
         }
-        this.refreshTimer.Start();
         await this.InitializeWebHostAsync();
+        this.lifetime.Token.ThrowIfCancellationRequested();
         await this.InitializeScheduledToolsAsync();
+        this.lifetime.Token.ThrowIfCancellationRequested();
         await this.InitializeAutoResumeAsync();
+        this.lifetime.Token.ThrowIfCancellationRequested();
         await this.InitializeUsageTrackerAsync();
+        this.lifetime.Token.ThrowIfCancellationRequested();
+        this.refreshTimer.Start();
     }
 
     /// <summary>
@@ -662,6 +878,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         var dataAccessLayer = broker.EntityRepository.DataAccessLayer;
         var hostEntityId = this.HostProfileEntityId;
         var hostNameComponents = await this.ResolveHostNameComponentsAsync(hostEntityId);
+        this.lifetime.Token.ThrowIfCancellationRequested();
 
         var registry = new ScheduledTools.ScheduledToolRegistry(
         [
@@ -672,9 +889,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             new Tools.VsCodeTunnelDiscoveryTool(
                 notificationService: this.notificationService,
                 logger: this.loggerFactory.CreateLogger<Tools.VsCodeTunnelDiscoveryTool>()),
-            new Tools.RunVsCodeTunnelTool(
-                notificationService: this.notificationService,
-                logger: this.loggerFactory.CreateLogger<Tools.RunVsCodeTunnelTool>()),
+            new Tools.RunVsCodeTunnelTool(this.applicationServices.AccessBroker),
             new Tools.GitHub.GitHubWorkItemDiscoveryTool(),
             new Tools.AzureDevOps.AzureDevOpsWorkItemDiscoveryTool(),
         ]);
@@ -685,7 +900,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         this.scheduledToolPauseStateService = new ScheduledTools.ScheduledToolPauseStateService(
             dataAccessLayer,
             this.scheduledToolHost);
-        await this.scheduledToolPauseStateService.RefreshAsync(hostEntityId);
+        await this.scheduledToolPauseStateService.RefreshAsync(hostEntityId, this.lifetime.Token);
+        this.lifetime.Token.ThrowIfCancellationRequested();
         this.ScheduledToolsPause = new ScheduledToolsPauseIndicatorViewModel(
             this.scheduledToolPauseStateService,
             hostEntityId,
@@ -695,7 +911,11 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         // prior process termination or completion-write failure. See #1155.
         try
         {
-            await this.scheduledToolHost.ReconcileOrphanRunningResultsAsync(hostNameComponents);
+            await this.scheduledToolHost.ReconcileOrphanRunningResultsAsync(hostNameComponents, this.lifetime.Token);
+        }
+        catch (OperationCanceledException) when (this.lifetime.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception exception)
         {
@@ -704,12 +924,14 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 .LogError(exception, "Failed to reconcile orphan running tool-execution-result entities on startup.");
         }
 
+        this.lifetime.Token.ThrowIfCancellationRequested();
         this.ScheduledToolsRunning = new ScheduledToolsRunningViewModel(
             this.scheduledToolHost,
             dataAccessLayer,
             action => Dispatcher.UIThread.Post(action),
             TaskScheduler.FromCurrentSynchronizationContext());
-        _ = this.ScheduledToolsRunning.RefreshHistoryAsync();
+        await this.ScheduledToolsRunning.RefreshHistoryAsync(this.lifetime.Token);
+        this.lifetime.Token.ThrowIfCancellationRequested();
 
         this.scheduledToolRunner = ScheduledTools.ScheduledToolRunner.Create(
             this.scheduledToolHost,
@@ -729,7 +951,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
         var dataAccessLayer = broker.EntityRepository.DataAccessLayer;
         var sessions = await AutoResumeService.FindMatchingSessionsAsync(
-            dataAccessLayer, Llm.Trust.TrustProfile.LocalClientInstance);
+            dataAccessLayer, Llm.Trust.TrustProfile.LocalClientInstance, this.lifetime.Token);
+        this.lifetime.Token.ThrowIfCancellationRequested();
 
         if (sessions.Count == 0)
         {
@@ -740,7 +963,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
         foreach (var session in sessions)
         {
-            var entities = await broker.GetEntitiesAsync([session.EntityId]);
+            var entities = await broker.GetEntitiesAsync([session.EntityId], this.lifetime.Token);
+            this.lifetime.Token.ThrowIfCancellationRequested();
             var entity = entities.FirstOrDefault(e => e.EntityId == session.EntityId);
             if (entity is null)
             {
@@ -748,12 +972,13 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             }
 
             var lease = await this.openAgentSessionShortcutHandler.TryStartAutoResumeAsync(
-                this, entity, session.ResumePrompt, foregroundScheduler);
+                this, entity, session.ResumePrompt, foregroundScheduler, this.lifetime.Token);
 
             if (lease is not null)
             {
                 this.autoResumeLeases.Add(lease);
             }
+            this.lifetime.Token.ThrowIfCancellationRequested();
         }
     }
 
@@ -793,12 +1018,16 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         {
             new Services.UsageProviders.GitHubCopilotUsageProvider(
                 new HttpClient(),
+                this.applicationServices.AccessBroker,
                 this.loggerFactory.CreateLogger<Services.UsageProviders.GitHubCopilotUsageProvider>(),
-                TimeProvider.System),
+                TimeProvider.System,
+                presentationScope: this.applicationServices.AccessPresentationScope),
             new Services.UsageProviders.GitHubActionsUsageProvider(
                 new HttpClient(),
+                this.applicationServices.AccessBroker,
                 this.loggerFactory.CreateLogger<Services.UsageProviders.GitHubActionsUsageProvider>(),
-                TimeProvider.System),
+                TimeProvider.System,
+                presentationScope: this.applicationServices.AccessPresentationScope),
         };
         this.usageMetricsService = new Services.UsageMetricsService(
             dataAccessLayer,
@@ -806,7 +1035,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             providers,
             TimeProvider.System,
             this.loggerFactory.CreateLogger<Services.UsageMetricsService>());
-        await this.usageMetricsService.StartAsync(CancellationToken.None);
+        await this.usageMetricsService.StartAsync(this.lifetime.Token);
     }
 
     private async Task<IReadOnlyList<string>> ResolveHostNameComponentsAsync(EntityId hostEntityId)
@@ -821,7 +1050,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             {
                 Entities = [new GetEntityRequest { EntityId = hostEntityId }],
                 Timestamps = [null],
-            });
+            }, this.lifetime.Token);
+        this.lifetime.Token.ThrowIfCancellationRequested();
         var snapshot = getResult.Batches
             .SelectMany(batch => batch.Entities)
             .FirstOrDefault(entity => entity.EntityId == hostEntityId);
@@ -852,12 +1082,21 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     /// </summary>
     internal static IReadOnlyList<ReverseHttpClientTransportFactory> BuildReverseHttpHubFactories(
         RepositorySource repositorySource,
-        EntityId localProfileEntityId)
+        EntityId localProfileEntityId,
+        ILoggerFactory loggerFactory,
+        string? advertisedReverseHubEndpoint = null)
     {
         if (repositorySource is WebRepositorySource web
             && !string.IsNullOrWhiteSpace(web.Endpoint))
         {
-            return [new ReverseHttpClientTransportFactory(web.Endpoint, localProfileEntityId.ToString())];
+            return
+            [
+                new ReverseHttpClientTransportFactory(
+                    web.Endpoint,
+                    localProfileEntityId.ToString(),
+                    loggerFactory.CreateLogger<ReverseHttpClientTransportFactory>(),
+                    advertisedReverseHubEndpoint),
+            ];
         }
 
         return [];
@@ -872,16 +1111,35 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
         var hubFactories = BuildReverseHttpHubFactories(
             this.RepositorySource,
-            this.entityBroker!.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId);
+            this.entityBroker!.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId,
+            this.applicationServices.LoggerFactory,
+            this.configuration.DataAccess.AdvertisedReverseHubEndpoint);
 
+        var runtimeHostServices =
+            await Services.AgentServicesComposition.ComposeRuntimeHostServicesAsync(
+                this,
+                this.applicationServices.LoggerFactory,
+                this.lifetime.Token);
+        this.lifetime.Token.ThrowIfCancellationRequested();
         var composition = new Services.WorkspacesTransportComposition(
             this.entityBroker!.EntityRepository.DataAccessLayer,
             this.entityBroker.EntityRepository.WorkspaceEntitySession,
-            hubFactories);
+            this.applicationServices.LoggerFactory,
+            hubFactories,
+            runtimeHostServices,
+            registryProvider: this.applicationServices.TransportFactoryRegistryProvider,
+            runningAgentChats: this.applicationServices.RunningAgentChats,
+            outboundHttpTransportFactory: this.applicationServices.OutboundHttpTransportFactory);
         this.transportComposition = composition;
         this.trustedExecutorSelector.SetRemoteExecutor(composition.TrustedExecutor);
-        await composition.StartAsync();
-        this.webHost = new WorkspacesWebHost(composition.ConnectionStatusRegistry);
+        await composition.StartAsync(this.lifetime.Token);
+        this.lifetime.Token.ThrowIfCancellationRequested();
+        this.webHost = new WorkspacesWebHost(
+            composition.ConnectionStatusRegistry,
+            this.applicationServices.LoggerFactory,
+            composition.ReverseHttpServerTransportFactory,
+            composition.ReachabilityRouteStore,
+            this.entityBroker.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId);
         this.ConnectionStatus = new ConnectionStatusViewModel(
             composition.ConnectionStatusRegistry,
             action => Dispatcher.UIThread.Post(action));
@@ -891,41 +1149,101 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             await this.webHost.StartAsync(
                 this.configuration.RemoteHosting,
                 this.entityBroker.EntityRepository.DataAccessLayer,
-                this.logDirectoryProvider);
+                this.lifetime.Token);
+            this.lifetime.Token.ThrowIfCancellationRequested();
             this.ConnectionStatus.SetLocalAccessPoint(this.webHost.ListenUrl);
             this.StartDevTunnelHostIfConfigured(this.webHost.ListenUrl);
+        }
+    }
+
+    public async Task<bool> ApplyRemoteHostingChangeAsync(RemoteHostingSettings newSettings)
+        => await this.ApplyRemoteAccessChangeAsync(
+            newSettings,
+            this.configuration?.DevTunnel ?? new DevTunnelConfiguration()).ConfigureAwait(false);
+
+    /// <summary>Applies remote endpoint and dev-tunnel hosting changes to the running instance.</summary>
+    public async Task<bool> ApplyRemoteAccessChangeAsync(
+        RemoteHostingSettings newSettings,
+        DevTunnelConfiguration newDevTunnelConfiguration)
+    {
+        ArgumentNullException.ThrowIfNull(newSettings);
+        ArgumentNullException.ThrowIfNull(newDevTunnelConfiguration);
+
+        if (this.webHost is null)
+        {
+            return false;
+        }
+
+        await this.StopDevTunnelHostAsync().ConfigureAwait(false);
+        await this.webHost.StopAsync().ConfigureAwait(false);
+
+        this.configuration = (this.configuration ?? new WorkspacesConfiguration()) with
+        {
+            RemoteHosting = newSettings,
+            DevTunnel = newDevTunnelConfiguration,
+        };
+
+        if (newSettings.Enabled && this.entityBroker is not null)
+        {
+            await this.webHost.StartAsync(
+                newSettings,
+                this.entityBroker.EntityRepository.DataAccessLayer).ConfigureAwait(false);
+            this.ConnectionStatus?.SetLocalAccessPoint(this.webHost.ListenUrl);
+            this.StartDevTunnelHostIfConfigured(this.webHost.ListenUrl);
+        }
+        else
+        {
+            this.ConnectionStatus?.SetLocalAccessPoint(null);
+        }
+
+        return true;
+    }
+
+    private async Task StopDevTunnelHostAsync()
+    {
+        if (this.devTunnelHostService is not null)
+        {
+            await this.devTunnelHostService.DisposeAsync().ConfigureAwait(false);
+            this.devTunnelHostService = null;
+            this.devTunnelHostStartTask = null;
         }
     }
 
     private void StartDevTunnelHostIfConfigured(string? listenUrl)
     {
         var devTunnelConfiguration = this.configuration?.DevTunnel;
-        if (devTunnelConfiguration is null
-            || (string.IsNullOrWhiteSpace(devTunnelConfiguration.TunnelName)
-                && string.IsNullOrWhiteSpace(devTunnelConfiguration.TunnelId)))
+        if (!ShouldStartDevTunnelHost(devTunnelConfiguration, listenUrl))
         {
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(listenUrl) || !Uri.TryCreate(listenUrl, UriKind.Absolute, out var listenUri))
-        {
-            return;
-        }
-
-        this.ConnectionStatus?.SetTunnelName(devTunnelConfiguration.TunnelName);
+        // ShouldStartDevTunnelHost guarantees both values are present and valid.
+        var configuredTunnel = devTunnelConfiguration!;
+        var listenUri = new Uri(listenUrl!, UriKind.Absolute);
+        this.ConnectionStatus?.SetTunnelName(configuredTunnel.TunnelName);
 
         var localPort = listenUri.Port;
         var protocol = listenUri.Scheme;
-        var hostService = new Services.DevTunnel.DevTunnelServiceFactory().CreateHostService();
+        var hostService = this.DevTunnelHostServiceFactory();
         this.devTunnelHostService = hostService;
-        hostService.StatusChanged += (_, status) => Dispatcher.UIThread.Post(
-            () => this.ConnectionStatus?.SetDevTunnelStatus(status.State, status.AccessPointUrl, status.LastError));
+        hostService.StatusChanged += (_, status) =>
+        {
+            Dispatcher.UIThread.Post(
+                () => this.ConnectionStatus?.SetDevTunnelStatus(status.State, status.AccessPointUrl, status.LastError));
+            if (this.webHost is not null)
+            {
+                var publishedEndpoint = status.State == Services.DevTunnel.DevTunnelHostState.Hosting
+                    ? status.AccessPointUrl
+                    : this.webHost.ListenUrl;
+                _ = ObservePublishedEndpointAsync(this.webHost, publishedEndpoint);
+            }
+        };
 
         // Hosting runs in the background and surfaces progress/errors through the status event, so a
         // sign-in or relay failure never blocks GUI startup. The task is observed to avoid an
         // unobserved-exception escalation; the Error status already carries the failure detail.
         this.devTunnelHostStartTask = ObserveAsync(
-            hostService.StartAsync(localPort, protocol, devTunnelConfiguration));
+            hostService.StartAsync(localPort, protocol, configuredTunnel));
 
         static async Task ObserveAsync(Task task)
         {
@@ -938,7 +1256,34 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 // Surfaced via DevTunnelHostStatus.Error.
             }
         }
+
+        static async Task ObservePublishedEndpointAsync(
+            WorkspacesWebHost webHost,
+            string? endpoint)
+        {
+            try
+            {
+                await webHost.SetPublishedEndpointAsync(endpoint).ConfigureAwait(false);
+            }
+            catch (ReachabilityRouteStoreException exception)
+            {
+                webHost.ReportPublicationError(exception);
+            }
+            catch (InvalidOperationException exception)
+            {
+                webHost.ReportPublicationError(exception);
+            }
+        }
     }
+
+    internal static bool ShouldStartDevTunnelHost(
+        DevTunnelConfiguration? configuration,
+        string? listenUrl)
+        => configuration?.HostingEnabled == true
+            && (!string.IsNullOrWhiteSpace(configuration.TunnelName)
+                || !string.IsNullOrWhiteSpace(configuration.TunnelId))
+            && !string.IsNullOrWhiteSpace(listenUrl)
+            && Uri.TryCreate(listenUrl, UriKind.Absolute, out _);
 
     private void InitializeDockLayout()
     {
@@ -1287,13 +1632,13 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     private async Task ApplySelectedViewAsync()
     {
-        var next = new ViewPopulationViewModel();
+        var next = new ViewPopulationViewModel(this.expandedEntityIds);
         var previous = this.currentPopulation;
         this.CurrentViewPopulation = next;
 
         await previous.DisposeAsync();
 
-        await this.PopulateViewAsync(next);
+        await this.PopulateViewAsync(next, this.selectedTopLevelView ?? EmptyView);
     }
 
     /// <summary>
@@ -1306,73 +1651,323 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     {
         // A population that is no longer current (already replaced by a navigation) must not resurrect
         // itself; only the displayed population rebinds.
-        if (!ReferenceEquals(this.currentPopulation, population)
-            || population.CancellationToken.IsCancellationRequested)
+        if (population.CancellationToken.IsCancellationRequested)
         {
             return;
         }
 
-        population.PrepareForRebuild();
-        await this.PopulateViewAsync(population);
+        await this.UpdateSelectedViewIncrementallyAsync(
+            changedEntityIds: null,
+            hasQueryMembershipChanges: true,
+            targetPopulation: population,
+            view: this.GetViewForPopulation(population));
     }
 
-    private async Task PopulateViewAsync(ViewPopulationViewModel next)
+    private ViewDefinitionViewModel? GetViewForPopulation(ViewPopulationViewModel population) =>
+        ReferenceEquals(this.currentPopulation, population)
+            ? this.selectedTopLevelView
+            : this.WorkspacePanes.SelectMany(static pane => pane.Tabs)
+                .OfType<ViewWorkspaceTabViewModel>()
+                .FirstOrDefault(tab => ReferenceEquals(tab.Population, population))?.Definition;
+
+    private async Task UpdateSelectedViewIncrementallyAsync(
+        IReadOnlyCollection<EntityId>? changedEntityIds,
+        bool hasQueryMembershipChanges,
+        ViewPopulationViewModel? targetPopulation = null,
+        ViewDefinitionViewModel? view = null)
     {
-        var selectedView = this.selectedTopLevelView ?? EmptyView;
-        if (string.Equals(selectedView.Id, EmptyView.Id, StringComparison.Ordinal))
+        // The broker raises Changed on a thread-pool thread (its refresh pipeline awaits with
+        // ConfigureAwait(false)), so this reconcile can otherwise mutate view models and the broker's
+        // canonical entity map off the UI thread while the broker applies its own snapshot updates on the
+        // UI thread. Those concurrent mutations produced a preserved-reference item that intermittently
+        // never observed a later rename. Marshal the whole reconcile onto the UI thread so every view-model
+        // and entity mutation is serialized with the broker's UI-thread updates.
+        if (!Dispatcher.UIThread.CheckAccess())
         {
-            this.StickyParentContextText = string.Empty;
+            await Dispatcher.UIThread.InvokeAsync(
+                () => this.UpdateSelectedViewIncrementallyAsync(
+                    changedEntityIds,
+                    hasQueryMembershipChanges,
+                    targetPopulation,
+                    view));
             return;
         }
 
-        if (next.CancellationToken.IsCancellationRequested) return;
+        var population = targetPopulation ?? this.currentPopulation;
+        view ??= this.GetViewForPopulation(population);
+        if (view is null || view.IsEntityBrowser)
+        {
+            return;
+        }
+
+        try
+        {
+            await population.ReconcileGate.WaitAsync(population.CancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            await this.ReconcileViewPopulationAsync(
+                population, view, changedEntityIds, hasQueryMembershipChanges);
+        }
+        catch (OperationCanceledException) when (
+            population.CancellationToken.IsCancellationRequested || this.lifetime.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            population.ReconcileGate.Release();
+        }
+    }
+
+    private async Task ReconcileViewPopulationAsync(
+        ViewPopulationViewModel population,
+        ViewDefinitionViewModel view,
+        IReadOnlyCollection<EntityId>? changedEntityIds,
+        bool hasQueryMembershipChanges)
+    {
+        if (population.CancellationToken.IsCancellationRequested
+            || (!ReferenceEquals(this.currentPopulation, population)
+                && this.GetViewForPopulation(population) is null))
+        {
+            return;
+        }
+
+        if (view.ViewEntity is { } viewEntity
+            && changedEntityIds?.Contains(viewEntity.EntityId) == true)
+        {
+            var latest = this.entityBroker?.GetEntity(viewEntity.EntityId);
+            if (latest is not null && !ReferenceEquals(latest, viewEntity))
+            {
+                viewEntity.UpdateSnapshot(latest.Snapshot);
+            }
+            hasQueryMembershipChanges = true;
+        }
+        if (!hasQueryMembershipChanges)
+        {
+            this.RefreshPopulationEntityData(
+                population,
+                changedEntityIds?.Select(static id => id.ToString()).ToHashSet(StringComparer.Ordinal));
+            return;
+        }
+
+        var candidate = new ViewPopulationViewModel(population.ExpandedEntityIds);
+        try
+        {
+            await this.PopulateViewAsync(candidate, view,
+                () => this.RebindPopulationAsync(population), population);
+
+            if (population.CancellationToken.IsCancellationRequested
+                || this.lifetime.IsCancellationRequested
+                || (!ReferenceEquals(this.currentPopulation, population)
+                    && this.GetViewForPopulation(population) is null))
+            {
+                return;
+            }
+
+            await this.ReconcilePopulationInPlaceAsync(population, candidate);
+            population.AdoptSubscriptions(candidate);
+        }
+        finally
+        {
+            await candidate.DisposeAsync();
+        }
+    }
+
+    private void RefreshPopulationEntityData(
+        ViewPopulationViewModel population,
+        HashSet<string>? changedEntityIds)
+    {
+        foreach (var entity in population.Entities)
+        {
+            if (changedEntityIds is not null
+                && changedEntityIds.Count > 0
+                && !changedEntityIds.Contains(entity.EntityId))
+            {
+                continue;
+            }
+
+            // A data-only update is applied by the broker to the canonical SubscribedEntityViewModel it
+            // tracks for the id. If an earlier in-place reconcile left this reused view entity wired to a
+            // different instance, RefreshFromEntity alone would observe stale data. Pull the broker's
+            // canonical (authoritative, latest) snapshot forward and adopt the reused instance as canonical
+            // so this and every future update reach the instance the UI is observing.
+            var canonical = this.entityBroker?.GetEntity(entity.Entity.EntityId);
+            if (canonical is not null && !ReferenceEquals(canonical, entity.Entity))
+            {
+                entity.Entity.UpdateSnapshot(canonical.Snapshot);
+                this.entityBroker!.AdoptCanonicalEntity(entity.Entity);
+            }
+
+            this.ProjectEntityBadges(entity.Entity);
+            entity.RefreshFromEntity();
+        }
+    }
+
+    private async Task ReconcilePopulationInPlaceAsync(
+        ViewPopulationViewModel population,
+        ViewPopulationViewModel candidate)
+    {
+        var previousEntities = population.Entities.ToArray();
+        var existingByEntityId = population.Entities
+            .GroupBy(static entity => entity.EntityId, StringComparer.Ordinal)
+            .ToDictionary(static group => group.Key, static group => group.First(), StringComparer.Ordinal);
+        var desiredEntities = new List<ViewEntityViewModel>();
+        var desiredRoots = new List<ViewEntityViewModel>();
+
+        foreach (var candidateRoot in candidate.RootEntities)
+        {
+            var resolvedRoot = this.ResolveOrReuseViewEntity(candidateRoot, existingByEntityId);
+            desiredRoots.Add(resolvedRoot);
+            this.ReconcileNodeChildren(resolvedRoot, candidateRoot, existingByEntityId, desiredEntities);
+        }
+
+        ObservableCollectionReconciler.Merge(population.RootEntities, desiredRoots, static entity => entity.EntityId);
+        ObservableCollectionReconciler.Merge(population.Entities, desiredEntities, static entity => entity.EntityId);
+        foreach (var removed in previousEntities.Concat(candidate.Entities).Except(desiredEntities))
+        {
+            await removed.DisposeAsync();
+        }
+        candidate.Entities.Clear();
+        population.ReapplyFindAfterAssembly();
+    }
+
+    private void ReconcileNodeChildren(
+        ViewEntityViewModel targetNode,
+        ViewEntityViewModel candidateNode,
+        Dictionary<string, ViewEntityViewModel> existingByEntityId,
+        List<ViewEntityViewModel> desiredEntities)
+    {
+        desiredEntities.Add(targetNode);
+        var desiredChildren = new List<ViewEntityViewModel>();
+        foreach (var candidateChild in candidateNode.Children)
+        {
+            var resolvedChild = this.ResolveOrReuseViewEntity(candidateChild, existingByEntityId);
+            desiredChildren.Add(resolvedChild);
+            this.ReconcileNodeChildren(resolvedChild, candidateChild, existingByEntityId, desiredEntities);
+        }
+
+        ObservableCollectionReconciler.Merge(targetNode.Children, desiredChildren, static entity => entity.EntityId);
+        targetNode.HasTraversedChildren = desiredChildren.Count > 0;
+    }
+
+    private ViewEntityViewModel ResolveOrReuseViewEntity(
+        ViewEntityViewModel candidate,
+        Dictionary<string, ViewEntityViewModel> existingByEntityId)
+    {
+        if (!existingByEntityId.TryGetValue(candidate.EntityId, out var existing))
+        {
+            this.ProjectEntityBadges(candidate.Entity);
+            candidate.RefreshFromEntity();
+            return candidate;
+        }
+
+        if (!ReferenceEquals(existing.Entity, candidate.Entity))
+        {
+            // The candidate came from a fresh query that produced a different SubscribedEntityViewModel
+            // instance for this entity id than the one the reused view model is wired to. Copying the
+            // candidate's snapshot is unsafe: a reconcile can be raised from a query captured before a
+            // more recent data-only update, so the candidate may be staler than the entity the UI is
+            // already showing and blindly copying it would regress the display. Pull the broker's
+            // canonical (authoritative, latest) snapshot instead, then re-register the reused instance
+            // as canonical so every future update targets the instance the UI is actually observing.
+            var canonical = this.entityBroker?.GetEntity(existing.Entity.EntityId);
+            var freshest = canonical ?? candidate.Entity;
+            if (!ReferenceEquals(freshest, existing.Entity))
+            {
+                existing.Entity.UpdateSnapshot(freshest.Snapshot);
+            }
+
+            this.entityBroker?.AdoptCanonicalEntity(existing.Entity);
+        }
+
+        this.ProjectEntityBadges(existing.Entity);
+        existing.RefreshFromEntity();
+        this.RegisterCardNode(existing.Entity, existing.EntityCardNode);
+        return existing;
+    }
+
+    private async Task PopulateViewAsync(
+        ViewPopulationViewModel next,
+        ViewDefinitionViewModel selectedView,
+        Func<Task>? onResultsChanged = null,
+        ViewPopulationViewModel? subscriptionOwner = null)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            this.lifetime.Token,
+            next.CancellationToken,
+            (subscriptionOwner ?? next).CancellationToken);
+        var cancellationToken = cancellation.Token;
+        this.lifetime.Token.ThrowIfCancellationRequested();
+        var isLeftView = ReferenceEquals(next, this.currentPopulation);
+        if (string.Equals(selectedView.Id, EmptyView.Id, StringComparison.Ordinal))
+        {
+            if (isLeftView) this.StickyParentContextText = string.Empty;
+            return;
+        }
+
+        if (cancellationToken.IsCancellationRequested) return;
 
         if (selectedView.IsEntityBrowser)
         {
             await this.OpenEntityBrowserTabAsync();
-            this.StickyParentContextText = string.Empty;
+            if (isLeftView) this.StickyParentContextText = string.Empty;
             return;
         }
 
-        if (next.CancellationToken.IsCancellationRequested) return;
+        if (cancellationToken.IsCancellationRequested) return;
 
         if (selectedView.ViewEntity is not SubscribedEntityViewModel selectedViewEntity)
         {
-            this.StickyParentContextText = selectedView.Title;
+            if (isLeftView) this.StickyParentContextText = selectedView.Title;
             return;
         }
 
         if (selectedViewEntity.Snapshot.Data is not JsonElement selectedViewData)
         {
-            this.StickyParentContextText = selectedView.Title;
+            if (isLeftView) this.StickyParentContextText = selectedView.Title;
             return;
         }
 
-        var associatedNoteEntity = await this.LoadAssociatedViewNoteAsync(next, selectedViewData);
-        if (next.CancellationToken.IsCancellationRequested) return;
+        var associatedNoteEntity = await this.LoadAssociatedViewNoteAsync(next, selectedViewData, cancellationToken);
+        if (cancellationToken.IsCancellationRequested) return;
 
         if (associatedNoteEntity is not null)
         {
-            var viewEntity = await this.CreateViewEntityViewModelAsync(associatedNoteEntity, indentLevel: 0, isParentContext: true);
+            var viewEntity = await this.CreateViewEntityViewModelAsync(next, associatedNoteEntity, indentLevel: 0, isParentContext: true, cancellationToken: cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                await viewEntity.DisposeAsync();
+                return;
+            }
             next.Entities.Add(viewEntity);
             next.RootEntities.Add(viewEntity);
         }
 
-        await this.LoadSubViewEntitiesAsync(selectedViewData);
+        await this.LoadSubViewEntitiesAsync(selectedViewData, cancellationToken);
 
-        if (next.CancellationToken.IsCancellationRequested) return;
+        if (cancellationToken.IsCancellationRequested) return;
 
         if (selectedViewData.TryGetProperty("sub-views", out var subViews)
             && subViews.ValueKind == JsonValueKind.Array)
         {
             foreach (var subView in subViews.EnumerateArray())
             {
-                if (next.CancellationToken.IsCancellationRequested) return;
+                if (cancellationToken.IsCancellationRequested) return;
 
                 if (this.EntityBroker.TryGetReferencedEntity(subView, "view-entity-id", out var subViewEntity)
                     && subViewEntity is not null)
                 {
-                    var viewEntity = await this.CreateViewEntityViewModelAsync(subViewEntity, indentLevel: 0);
+                    var viewEntity = await this.CreateViewEntityViewModelAsync(next, subViewEntity, indentLevel: 0, cancellationToken: cancellationToken);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        await viewEntity.DisposeAsync();
+                        return;
+                    }
                     next.Entities.Add(viewEntity);
                     next.RootEntities.Add(viewEntity);
                     continue;
@@ -1380,30 +1975,33 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
                 if (TryReadSubViewGetRequest(subView, this.interestCatalog, out var getRequest))
                 {
-                    var getEntities = await this.LoadGetSubViewEntitiesAsync(next, getRequest);
-                    if (next.CancellationToken.IsCancellationRequested) return;
-                    await this.AddSubViewEntitiesWithHierarchyAsync(next, getEntities);
-                    if (next.CancellationToken.IsCancellationRequested) return;
+                    var getEntities = await this.LoadGetSubViewEntitiesAsync(next, getRequest, cancellationToken);
+                    if (cancellationToken.IsCancellationRequested) return;
+                    await this.AddSubViewEntitiesWithHierarchyAsync(next, getEntities, cancellationToken);
+                    if (cancellationToken.IsCancellationRequested) return;
                     continue;
                 }
 
                 if (TryReadSubViewQueryRequest(subView, this.interestCatalog, out var queryRequest))
                 {
-                    var queryEntities = await this.LoadQuerySubViewEntitiesAsync(next, queryRequest);
-                    if (next.CancellationToken.IsCancellationRequested) return;
-                    await this.AddSubViewEntitiesWithHierarchyAsync(next, queryEntities);
-                    if (next.CancellationToken.IsCancellationRequested) return;
+                    var queryEntities = await this.LoadQuerySubViewEntitiesAsync(
+                        next, queryRequest, onResultsChanged ?? (() => this.RebindPopulationAsync(next)),
+                        subscriptionOwner, cancellationToken);
+                    if (cancellationToken.IsCancellationRequested) return;
+                    await this.AddSubViewEntitiesWithHierarchyAsync(next, queryEntities, cancellationToken);
+                    if (cancellationToken.IsCancellationRequested) return;
                 }
             }
         }
 
-        if (next.CancellationToken.IsCancellationRequested) return;
+        if (cancellationToken.IsCancellationRequested) return;
 
-        this.StickyParentContextText = $"Parent Context: {selectedView.Title}";
+        if (isLeftView) this.StickyParentContextText = $"Parent Context: {selectedView.Title}";
     }
 
     private async Task LoadSubViewEntitiesAsync(
-        JsonElement viewData)
+        JsonElement viewData,
+        CancellationToken cancellationToken)
     {
         if (!viewData.TryGetProperty("sub-views", out var subViews)
             || subViews.ValueKind != JsonValueKind.Array)
@@ -1425,14 +2023,16 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             return;
         }
 
-        await this.EntityBroker!.GetEntitiesAsync(requests);
+        await this.EntityBroker!.GetEntitiesAsync(requests, cancellationToken);
     }
 
     private async Task<IReadOnlyList<SubscribedEntityViewModel>> LoadGetSubViewEntitiesAsync(
         ViewPopulationViewModel population,
-        GetRequest getRequest)
+        GetRequest getRequest,
+        CancellationToken cancellationToken)
     {
-        var subscribedGet = await this.EntityBroker.SubscribeGetAsync(getRequest);
+        var subscribedGet = await this.EntityBroker.SubscribeGetAsync(getRequest, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         population.AddGetSubscription(subscribedGet);
 
         if (subscribedGet.Results.Count == 0)
@@ -1445,7 +2045,10 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     private async Task<IReadOnlyList<SubscribedEntityViewModel>> LoadQuerySubViewEntitiesAsync(
         ViewPopulationViewModel population,
-        QueryRequest queryRequest)
+        QueryRequest queryRequest,
+        Func<Task> onResultsChanged,
+        ViewPopulationViewModel? subscriptionOwner,
+        CancellationToken cancellationToken)
     {
         // Exclude not-interesting targets at the query level (via a join) unless the user opts to show
         // hidden items.
@@ -1456,8 +2059,9 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         // The interest-relationship augmentation is performed by TryReadSubViewQueryRequest itself so
         // every view (query, get, or get-entity) always requests every interest relationship type. No
         // additional WithInterestRelationships call is needed here.
-        var subscribedQuery = await this.EntityBroker.SubscribeQueryAsync(effectiveQuery);
-        population.AddQuerySubscription(subscribedQuery, () => this.RebindPopulationAsync(population));
+        var subscribedQuery = await this.EntityBroker.SubscribeQueryAsync(effectiveQuery, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        population.AddQuerySubscription(subscribedQuery, onResultsChanged, subscriptionOwner);
 
         if (subscribedQuery.Results.Count == 0)
         {
@@ -1501,7 +2105,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     private async Task<SubscribedEntityViewModel?> LoadAssociatedViewNoteAsync(
         ViewPopulationViewModel population,
-        JsonElement selectedViewData)
+        JsonElement selectedViewData,
+        CancellationToken cancellationToken)
     {
         if (!TryReadPrimaryEntityName(selectedViewData, out var selectedViewName))
         {
@@ -1520,7 +2125,9 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                     },
                 ],
                 Timestamps = [null],
-            });
+            },
+            cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         population.AddGetSubscription(noteSubscription);
         return noteSubscription.Results.FirstOrDefault();
     }
@@ -1605,6 +2212,15 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         this.cardNodesByEntity.AddOrUpdate(entity, cardNode);
     }
 
+    internal void UnregisterCardNode(SubscribedEntityViewModel entity, EntityListNodeViewModel cardNode)
+    {
+        if (this.cardNodesByEntity.TryGetValue(entity, out var registered)
+            && ReferenceEquals(registered, cardNode))
+        {
+            this.cardNodesByEntity.Remove(entity);
+        }
+    }
+
     /// <summary>Finds the card node currently rendering the supplied entity, if any.</summary>
     public EntityListNodeViewModel? FindCardNode(SubscribedEntityViewModel entity)
     {
@@ -1635,30 +2251,14 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     /// entity, by the current user) when none exists.
     /// </summary>
     private async Task<ViewEntityViewModel> CreateViewEntityViewModelAsync(
+        ViewPopulationViewModel population,
         SubscribedEntityViewModel entity,
         int indentLevel,
         bool isExpanded = true,
-        bool isParentContext = false)
+        bool isParentContext = false,
+        CancellationToken cancellationToken = default)
     {
-        // Project the entity's interests (from its loaded relationships) into toggleable badge glyphs.
-        if (this.interestCatalog is { } interestCatalog && this.entityTypeCatalog is { } entityTypeCatalog)
-        {
-            var session = this.entityBroker!.EntityRepository.WorkspaceEntitySession;
-            var userId = session.UserEntityId;
-            var profileId = session.UserComputerProfileEntityId;
-            entity.Badges.SetBadges(InterestBadgeProjector.Project(interestCatalog, entityTypeCatalog, entity.Snapshot, userId, profileId));
-
-            // Re-project interest badges whenever the entity's snapshot changes so relationship-only
-            // updates (for example toggling an interest, which the broker now pushes live) refresh the
-            // badges without requiring the user to navigate away and back.
-            entity.PropertyChanged += (_, e) =>
-            {
-                if (string.Equals(e.PropertyName, nameof(SubscribedEntityViewModel.Snapshot), StringComparison.Ordinal))
-                {
-                    entity.Badges.SetBadges(InterestBadgeProjector.Project(interestCatalog, entityTypeCatalog, entity.Snapshot, userId, profileId));
-                }
-            };
-        }
+        this.ProjectEntityBadges(entity);
 
         // Project the entity's annotated status fields into colored status badges. Discovery is
         // asynchronous (each field's status annotation is resolved through the schema), so the badges
@@ -1670,10 +2270,23 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             this,
             this.shortcutManager,
             indentLevel,
-            isExpanded: this.expandedEntityIds.TryGetValue(entity.EntityId.ToString(), out var storedExpanded) ? storedExpanded : isExpanded,
+            isExpanded: population.ExpandedEntityIds.TryGetValue(entity.EntityId.ToString(), out var storedExpanded) ? storedExpanded : isExpanded,
             isParentContext: isParentContext,
             fieldEditorFactory: this.fieldEditorFactory);
-        await vm.InitializeAsync();
+        var initialized = false;
+        try
+        {
+            await vm.InitializeAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            initialized = true;
+        }
+        finally
+        {
+            if (!initialized)
+            {
+                await vm.DisposeAsync();
+            }
+        }
 
         // Persist expansion state changes; the tree template shows/hides cached children locally.
         var entityIdStr = entity.EntityId.ToString();
@@ -1682,11 +2295,26 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             if (string.Equals(e.PropertyName, nameof(ViewEntityViewModel.IsExpanded), StringComparison.Ordinal)
                 && sender is ViewEntityViewModel toggled)
             {
-                this.expandedEntityIds[entityIdStr] = toggled.IsExpanded;
+                population.ExpandedEntityIds[entityIdStr] = toggled.IsExpanded;
             }
         };
 
         return vm;
+    }
+
+    internal void ProjectEntityBadges(SubscribedEntityViewModel entity)
+    {
+        if (this.interestCatalog is not { } interestCatalog
+            || this.entityTypeCatalog is not { } entityTypeCatalog
+            || this.entityBroker is not { } broker)
+        {
+            return;
+        }
+
+        var session = broker.EntityRepository.WorkspaceEntitySession;
+        var userId = session.UserEntityId;
+        var profileId = session.UserComputerProfileEntityId;
+        entity.Badges.SetBadges(InterestBadgeProjector.Project(interestCatalog, entityTypeCatalog, entity.Snapshot, userId, profileId));
     }
 
     /// <summary>
@@ -1719,12 +2347,14 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     /// </summary>
     private async Task AddSubViewEntitiesWithHierarchyAsync(
         ViewPopulationViewModel population,
-        IReadOnlyList<SubscribedEntityViewModel> rootEntities)
+        IReadOnlyList<SubscribedEntityViewModel> rootEntities,
+        CancellationToken cancellationToken)
     {
-        var hierarchy = await new ViewHierarchyAssembler(this.EntityBroker).AssembleAsync(rootEntities);
+        var hierarchy = await new ViewHierarchyAssembler(this.EntityBroker).AssembleAsync(rootEntities, cancellationToken);
         foreach (var node in hierarchy)
         {
-            await this.AddHierarchyNodeAsync(population, node, indentLevel: 0);
+            if (cancellationToken.IsCancellationRequested) return;
+            await this.AddHierarchyNodeAsync(population, node, indentLevel: 0, cancellationToken: cancellationToken);
         }
 
         population.ReapplyFindAfterAssembly();
@@ -1734,12 +2364,19 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         ViewPopulationViewModel population,
         ViewHierarchyNode node,
         int indentLevel,
-        ViewEntityViewModel? parent = null)
+        ViewEntityViewModel? parent = null,
+        CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested) return;
         ViewEntityViewModel? vm = null;
         if (!node.IsAncestorGroup)
         {
-            vm = await this.CreateViewEntityViewModelAsync(node.Entity!, indentLevel, isExpanded: node.IsExpanded);
+            vm = await this.CreateViewEntityViewModelAsync(population, node.Entity!, indentLevel, isExpanded: node.IsExpanded, cancellationToken: cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                await vm.DisposeAsync();
+                return;
+            }
             if (node.Children.Count > 0)
             {
                 vm.HasTraversedChildren = true;
@@ -1761,7 +2398,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         {
             foreach (var child in node.Children)
             {
-                await this.AddHierarchyNodeAsync(population, child, indentLevel + 1, vm ?? parent);
+                await this.AddHierarchyNodeAsync(population, child, indentLevel + 1, vm ?? parent, cancellationToken);
             }
         }
     }
@@ -1808,27 +2445,53 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             this.InitializeTopLevelViews();
         }
 
-        if (navigationEntityChanged || e.HasQueryMembershipChanges)
+        if (navigationEntityChanged || e.HasQueryMembershipChanges || e.ChangedEntityIds.Count > 0)
         {
-            _ = this.ApplySelectedViewAsync();
+            _ = this.UpdateSelectedViewIncrementallyAsync(
+                e.ChangedEntityIds,
+                e.HasQueryMembershipChanges);
+            _ = this.RefreshViewTabsAsync(e.ChangedEntityIds, e.HasQueryMembershipChanges);
+        }
+    }
+
+    private async Task RefreshViewTabsAsync(
+        IReadOnlyCollection<EntityId>? changedEntityIds,
+        bool hasQueryMembershipChanges)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            await Dispatcher.UIThread.InvokeAsync(
+                () => this.RefreshViewTabsAsync(changedEntityIds, hasQueryMembershipChanges));
+            return;
+        }
+
+        foreach (var tab in this.WorkspacePanes.SelectMany(static pane => pane.Tabs)
+            .OfType<ViewWorkspaceTabViewModel>().ToArray())
+        {
+            _ = this.UpdateSelectedViewIncrementallyAsync(
+                changedEntityIds, hasQueryMembershipChanges, tab.Population, tab.Definition);
         }
     }
 
     private void OnInterestCatalogChanged(object? sender, EventArgs e)
     {
-        // Interest types changed - refresh the current view to update badge glyphs
-        _ = this.ApplySelectedViewAsync();
+        _ = this.UpdateSelectedViewIncrementallyAsync(
+            changedEntityIds: null,
+            hasQueryMembershipChanges: false);
     }
 
     private void OnEntityTypeCatalogChanged(object? sender, EventArgs e)
     {
-        // Entity types changed - refresh the current view to update badge filtering
-        _ = this.ApplySelectedViewAsync();
+        _ = this.UpdateSelectedViewIncrementallyAsync(
+            changedEntityIds: null,
+            hasQueryMembershipChanges: false);
     }
 
     internal async Task OpenWorkspaceAsync(
-        GetEntityRequest workspaceRequest)
+        GetEntityRequest workspaceRequest,
+        bool awaitPopulation = false)
     {
+        this.lifetime.Token.ThrowIfCancellationRequested();
         var (loadingWorkspacePane, alreadyOpening) = this.GetOrCreateLoadingWorkspacePane(workspaceRequest);
         this.SelectedWorkspacePane = loadingWorkspacePane;
 
@@ -1840,6 +2503,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         }
 
         var workspaceSnapshot = await this.LoadSingleEntitySnapshotAsync(workspaceRequest);
+        this.lifetime.Token.ThrowIfCancellationRequested();
         if (workspaceSnapshot?.Data is not JsonElement workspaceData)
         {
             this.DismissLoadingPane(loadingWorkspacePane);
@@ -1873,7 +2537,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         }
 
         // Fetch just the workspace entity to build the skeleton pane
-        var workspaceEntities = await this.EntityBroker!.GetEntitiesAsync([workspaceRequest]);
+        var workspaceEntities = await this.EntityBroker!.GetEntitiesAsync([workspaceRequest], this.lifetime.Token);
+        this.lifetime.Token.ThrowIfCancellationRequested();
         var workspaceEntity = workspaceEntities.FirstOrDefault(e => e.EntityId == workspaceSnapshot.EntityId);
         if (workspaceEntity is null)
         {
@@ -1900,7 +2565,22 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         this.SelectedWorkspacePane = workspacePane;
 
         // Phase 2: populate tabs asynchronously (fire and forget)
-        var populateTask = workspacePane.PopulateTabsAsync(workspaceEntity, workspaceData);
+        var populateTask = workspacePane.PopulateTabsAsync(workspaceEntity, workspaceData, this.lifetime.Token);
+        if (awaitPopulation)
+        {
+            try
+            {
+                await populateTask;
+                this.lifetime.Token.ThrowIfCancellationRequested();
+                workspacePane.SignalPopulated();
+            }
+            catch (Exception exception)
+            {
+                workspacePane.SignalPopulated(exception);
+                throw;
+            }
+            return;
+        }
         _ = populateTask.ContinueWith(t =>
         {
             if (t.IsFaulted && t.Exception != null)
@@ -2010,7 +2690,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             if (this.navigationHistoryService.GoBackSkipping(this.IsTabOpen, out var entry)
                 && entry is not null)
             {
-                this.ActivateTabById(entry.DocumentTabId, entry.WorkspaceTabId);
+                this.ActivateTabById(entry.Path.TabId!, entry.Path.WorkspaceId);
             }
         }
         finally
@@ -2026,7 +2706,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         {
             if (this.navigationHistoryService.GoBackSkipping(this.IsTabOpen, out var entry) && entry is not null)
             {
-                this.ActivateTabById(entry.DocumentTabId, entry.WorkspaceTabId);
+                this.ActivateTabById(entry.Path.TabId!, entry.Path.WorkspaceId);
             }
         }
         finally
@@ -2042,7 +2722,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         {
             if (this.navigationHistoryService.GoForwardSkipping(this.IsTabOpen, out var entry) && entry is not null)
             {
-                this.ActivateTabById(entry.DocumentTabId, entry.WorkspaceTabId);
+                this.ActivateTabById(entry.Path.TabId!, entry.Path.WorkspaceId);
             }
         }
         finally
@@ -2053,18 +2733,18 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     private bool IsTabOpen(NavigationEntry entry)
     {
-        if (entry.WorkspaceTabId is not null)
+        if (entry.Path.HasWorkspace)
         {
             var targetPane = this.WorkspacePanes.FirstOrDefault(
-                p => string.Equals(p.Id, entry.WorkspaceTabId, StringComparison.Ordinal));
-            if (targetPane?.Tabs.Any(t => string.Equals(t.Id, entry.DocumentTabId, StringComparison.Ordinal)) == true)
+                p => string.Equals(p.Id, entry.Path.WorkspaceId, StringComparison.Ordinal));
+            if (targetPane?.Tabs.Any(t => string.Equals(t.Id, entry.Path.TabId, StringComparison.Ordinal)) == true)
             {
                 return true;
             }
         }
 
         return this.WorkspacePanes.Any(
-            pane => pane.Tabs.Any(t => string.Equals(t.Id, entry.DocumentTabId, StringComparison.Ordinal)));
+            pane => pane.Tabs.Any(t => string.Equals(t.Id, entry.Path.TabId, StringComparison.Ordinal)));
     }
 
     /// <summary>
@@ -2076,7 +2756,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     /// </summary>
     private void ActivateTabById(string tabId, string? workspacePaneId)
     {
-        _ = this.ActivateTabByRequestAsync(new NavigationRequest(workspacePaneId ?? string.Empty, tabId));
+        _ = this.ActivateTabByRequestAsync(new NavigationRequest(UiPath.ForTab(workspacePaneId, tabId)));
     }
 
     /// <summary>
@@ -2127,7 +2807,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     /// <summary>
     /// #1341 Phase-1 of navigate-to-tab-by-id. Resolves the workspace pane by
-    /// <see cref="NavigationRequest.WorkspaceTabId"/> (opening it first if it is registered but not
+    /// <see cref="NavigationRequest.Path"/> (opening it first if it is registered but not
     /// yet loaded, per #1157), selects it, then delegates Phase-2 (resolving the document tab id
     /// against the pane's own registry and activating/focusing it) to
     /// <see cref="WorkspacePaneViewModel.NavigateToDocumentTabAsync"/>. Falls back to asking each
@@ -2135,8 +2815,12 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     /// </summary>
     internal async Task<bool> ActivateTabByRequestAsync(NavigationRequest request)
     {
-        var workspacePaneId = string.IsNullOrEmpty(request.WorkspaceTabId) ? null : request.WorkspaceTabId;
-        var documentTabId = request.DocumentTabId;
+        var workspacePaneId = request.Path.HasWorkspace ? request.Path.WorkspaceId : null;
+        var documentTabId = request.Path.TabId;
+        if (documentTabId is null)
+        {
+            return false;
+        }
 
         // Prefer the workspace pane recorded in the request.
         if (workspacePaneId is not null)
@@ -2146,8 +2830,13 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
             // If the pane is not open yet, open it first.
             var openedJustNow = false;
-            if ((targetPane is null || targetPane.ContentLayout is null)
-                && Guid.TryParse(workspacePaneId, out var paneGuid))
+            if (targetPane is not null && targetPane.ContentLayout is null)
+            {
+                targetPane.ContentLayout = this.dockFactory.CreateWorkspaceContentLayout(targetPane);
+                this.SubscribeToInnerDockChanges(targetPane);
+                openedJustNow = true;
+            }
+            else if (targetPane is null && Guid.TryParse(workspacePaneId, out var paneGuid))
             {
                 await this.OpenWorkspaceAsync(new GetEntityRequest { EntityId = new EntityId(paneGuid) });
                 targetPane = this.WorkspacePanes.FirstOrDefault(
@@ -2157,8 +2846,12 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
             if (targetPane is not null && targetPane.ContentLayout is not null)
             {
-                this.SelectedWorkspacePane = targetPane;
-                if (await targetPane.NavigateToDocumentTabAsync(documentTabId, deferIfAbsent: openedJustNow))
+                var knownTab = targetPane.OwnsDocumentTab(documentTabId)
+                    || targetPane.Tabs.Any(t => string.Equals(t.Id, documentTabId, StringComparison.Ordinal));
+                if ((knownTab || (openedJustNow && !targetPane.Populated.IsCompleted))
+                    && this.SelectAndActivateWorkspacePane(targetPane)
+                    && await targetPane.NavigateToDocumentTabAsync(documentTabId, deferIfAbsent: openedJustNow)
+                    && this.WorkspacePanes.Contains(targetPane))
                 {
                     return true;
                 }
@@ -2167,21 +2860,42 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         }
 
         // Fall back to asking each pane whether it owns the document tab id.
-        foreach (var pane in this.WorkspacePanes)
+        foreach (var pane in this.WorkspacePanes.ToArray())
         {
-            if (!pane.OwnsDocumentTab(documentTabId) || pane.ContentLayout is null)
+            if (!this.WorkspacePanes.Contains(pane)
+                || (!pane.OwnsDocumentTab(documentTabId)
+                    && !pane.Tabs.Any(t => string.Equals(t.Id, documentTabId, StringComparison.Ordinal)))
+                || pane.ContentLayout is null)
             {
                 continue;
             }
 
-            this.SelectedWorkspacePane = pane;
-            if (await pane.NavigateToDocumentTabAsync(documentTabId))
+            if (this.SelectAndActivateWorkspacePane(pane)
+                && await pane.NavigateToDocumentTabAsync(documentTabId)
+                && this.WorkspacePanes.Contains(pane))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    private bool SelectAndActivateWorkspacePane(WorkspacePaneViewModel pane)
+    {
+        if (!this.WorkspacePanes.Contains(pane))
+            return false;
+        var document = this.dockFactory.GetPaneDocument(pane.Id);
+        if (document?.Owner is not IDock owner || owner.VisibleDockables?.Contains(document) != true)
+        {
+            return false;
+        }
+
+        this.SelectedWorkspacePane = pane;
+        if (!ReferenceEquals(owner.ActiveDockable, document))
+            this.dockFactory.SetActiveDockable(document);
+        this.dockFactory.SetFocusedDockable(owner, document);
+        return ReferenceEquals(owner.ActiveDockable, document);
     }
 
     internal async Task RemoveWorkspacePaneAsync(WorkspacePaneViewModel pane)
@@ -2198,7 +2912,12 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
        }
 
        this.UnsubscribeFromInnerDockChanges(pane);
+       var removedEntities = pane.Tabs
+           .Select(static tab => tab.Entity)
+           .Append(pane.Entity)
+           .ToArray();
        this.WorkspacePanes.RemoveAt(paneIndex);
+       this.UpdateUnreadAttentionState(removedEntities);
 
        // #1198: cascade disposal into the removed pane so every child WorkspaceTabViewModel
        // is disposed. For agent-session tabs this releases the RunningAgentChatLease so the
@@ -2255,10 +2974,16 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         GetEntityRequest entityRequest,
         bool focus = true)
     {
-        var entities = await this.EntityBroker!.GetEntitiesAsync([entityRequest]);
+        var entities = await this.EntityBroker!.GetEntitiesAsync([entityRequest], this.lifetime.Token);
         var subscribedEntity = entities.FirstOrDefault();
         if (subscribedEntity is null)
         {
+            return;
+        }
+
+        if (subscribedEntity.IsEntityType("view"))
+        {
+            await this.OpenViewTabAsync(subscribedEntity, focus);
             return;
         }
 
@@ -2270,6 +2995,74 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 Entity = subscribedEntity,
             },
             focus: focus);
+    }
+
+    internal async Task<ViewWorkspaceTabViewModel> CreateViewTabAsync(
+        SubscribedEntityViewModel entity,
+        string? tabId = null,
+        string? title = null,
+        string? dockRegion = null)
+    {
+        var definition = CreateTopLevelView(entity);
+        var tab = new ViewWorkspaceTabViewModel(this, definition)
+        {
+            Id = tabId ?? entity.EntityId.ToString(),
+            Title = title ?? definition.Title,
+            Entity = entity,
+            DockRegion = dockRegion ?? "full",
+        };
+        var populated = false;
+        try
+        {
+            await this.PopulateViewAsync(
+                tab.Population, definition, () => this.RebindPopulationAsync(tab.Population));
+            this.lifetime.Token.ThrowIfCancellationRequested();
+            populated = true;
+            return tab;
+        }
+        finally
+        {
+            if (!populated)
+            {
+                await tab.DisposeAsync();
+            }
+        }
+    }
+
+    internal async Task OpenViewTabAsync(SubscribedEntityViewModel entity, bool focus = true)
+    {
+        var existing = this.WorkspacePanes.SelectMany(static pane => pane.Tabs)
+            .OfType<ViewWorkspaceTabViewModel>()
+            .FirstOrDefault(tab => tab.Entity?.EntityId == entity.EntityId);
+        if (existing is not null)
+        {
+            await this.OpenTabAsync(existing, focus: focus, workspacePaneId: existing.WorkspacePaneId);
+            return;
+        }
+
+        var legacyRawTab = this.WorkspacePanes.SelectMany(static pane => pane.Tabs)
+            .OfType<EntityWorkspaceTabViewModel>()
+            .FirstOrDefault(tab => tab.Entity?.EntityId == entity.EntityId
+                && tab.Id == entity.EntityId.ToString());
+        if (legacyRawTab is not null)
+        {
+            this.CloseTab(legacyRawTab);
+        }
+
+        await this.OpenTabAsync(await this.CreateViewTabAsync(entity), focus: focus);
+    }
+
+    internal async Task OpenViewDefinitionAsync(ViewWorkspaceTabViewModel viewTab)
+    {
+        await this.OpenTabAsync(
+            new EntityWorkspaceTabViewModel(this.EntityBroker, this.entityTypeViewCatalog, this)
+            {
+                Id = $"view-definition-{viewTab.Entity!.EntityId}",
+                Title = $"Edit definition: {viewTab.Title}",
+                Entity = viewTab.Entity,
+            },
+            insertAfterTabId: viewTab.Id,
+            workspacePaneId: viewTab.WorkspacePaneId);
     }
 
     public async Task OpenTabAsync(WorkspaceTabViewModel tab, string? insertAfterTabId = null, bool focus = true, string? workspacePaneId = null)
@@ -2311,14 +3104,23 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                     this.SelectedWorkspacePane = targetPane;
                 }
                 this.dockFactory.SetActiveDockable(existingDocument);
-                this.notificationService.MarkRead(tab.Id);
+                this.notificationService.MarkRead(new NotificationTargetRequest
+                {
+                    TabId = tab.Id,
+                    Kind = "chat-idle",
+                });
+                this.notificationService.MarkRead(new NotificationTargetRequest
+                {
+                    TabId = tab.Id,
+                    Kind = "legacy",
+                });
                 this.dockFactory.SetFocusedDockable(documentDock, existingDocument);
                 // Set SelectedTab directly so GoToPane notification-read works even when the
                 // ItemsSource/ItemContainerGenerator pipeline is inactive (e.g. headless tests).
                 targetPane.SelectedTab = existingDocument.TabViewModel;
                 if (!this.navigatingViaHistory)
                 {
-                    this.navigationHistoryService.Push(new NavigationEntry(tab.Id, targetPane.Id));
+                    this.navigationHistoryService.Push(new NavigationEntry(new UiPath(targetPane.Id, tab.Id)));
                 }
             }
             return;
@@ -2409,7 +3211,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             targetPane.SelectedTab = tab;
             if (!this.navigatingViaHistory)
             {
-                this.navigationHistoryService.Push(new NavigationEntry(tab.Id, targetPane.Id));
+                this.navigationHistoryService.Push(new NavigationEntry(new UiPath(targetPane.Id, tab.Id)));
             }
         }
         else
@@ -2474,6 +3276,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         else
             pane.Tabs.Add(newTab);
 
+        this.UpdateUnreadAttentionState(oldTab.Entity);
+
         if (wasActive)
         {
             var newDocument = pane.GetDocumentForTab(newTab.Id);
@@ -2488,6 +3292,154 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     }
 
     public void CloseTab(WorkspaceTabViewModel tab)
+        => _ = this.RequestCloseTabAsync(tab);
+
+    internal IAgentSessionCloseDecisionProvider AgentSessionCloseDecisionProvider { get; set; }
+        = new AgentSessionCloseDecisionProvider();
+
+    internal IAgentSessionRestartService AgentSessionRestartService { get; set; }
+        = Services.AgentSessions.AgentSessionRestartCoordinator.Instance;
+
+    internal IAgentSessionRestartConsentProvider AgentSessionRestartConsentProvider { get; set; }
+        = new AgentSessionRestartConsentProvider();
+
+    internal TabCommandInvoker TabCommandInvoker { get; }
+
+    private readonly Dictionary<WorkspaceTabViewModel, Task<bool>> pendingTabCloses = [];
+
+    public Task<bool> RequestCloseTabAsync(WorkspaceTabViewModel tab)
+    {
+        if (this.pendingTabCloses.TryGetValue(tab, out var pending))
+            return pending;
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        this.pendingTabCloses.Add(tab, completion.Task);
+        _ = this.CompleteCloseRequestAsync(tab, completion);
+        return completion.Task;
+    }
+
+    private async Task CompleteCloseRequestAsync(
+        WorkspaceTabViewModel tab,
+        TaskCompletionSource<bool> completion)
+    {
+        try
+        {
+            completion.TrySetResult(await this.RequestCloseTabCoreAsync(tab));
+        }
+        catch (Exception failure)
+        {
+            this.loggerFactory.CreateLogger<MainWindowViewModel>()
+                .LogError(failure, "Session close failed; the tab remains open.");
+            if (tab is AgentSessionWorkspaceTabViewModel session)
+            {
+                const string error = "Unable to close session. Termination or background retention did not complete; the tab remains open.";
+                if (session.Agent is { } agent)
+                {
+                    try
+                    {
+                        agent.AgentChat.EnqueueTransientDiagnostic(error);
+                    }
+                    catch (ObjectDisposedException diagnosticFailure)
+                    {
+                        this.loggerFactory.CreateLogger<MainWindowViewModel>()
+                            .LogWarning(diagnosticFailure, "The failed session no longer accepts close diagnostics.");
+                    }
+                }
+                else
+                    session.StartupProgress.ReportFailure(error);
+            }
+            completion.TrySetResult(false);
+        }
+        finally
+        {
+            this.pendingTabCloses.Remove(tab);
+        }
+    }
+
+    private async Task<bool> RequestCloseTabCoreAsync(WorkspaceTabViewModel tab)
+    {
+        var pane = this.WorkspacePanes.FirstOrDefault(candidate => candidate.Tabs.Contains(tab));
+        if (pane is null)
+            return false;
+        if (tab is AgentSessionWorkspaceTabViewModel session)
+        {
+            var chat = session.Agent?.AgentChat;
+            var lease = session.Lease;
+            var startupCancellation = session.StartupCancellation;
+            var row = this.applicationServices.RunningAgentChats.RunningSessions.FirstOrDefault(
+                candidate => candidate.SessionId.Value == session.AgentSessionId);
+            if (chat is null && session.State is AgentTabState.Loading or AgentTabState.Failed)
+            {
+                var loadingDecision = await this.AgentSessionCloseDecisionProvider.ChooseAsync(
+                    tab.Title, startupCancellation);
+                if (loadingDecision == AgentSessionCloseDecision.RunInBackground)
+                    throw new InvalidOperationException("Background retention is unavailable until acquisition completes.");
+                if (loadingDecision != AgentSessionCloseDecision.Terminate || !pane.Tabs.Contains(tab)
+                    || session.Agent is not null || session.Lease is not null
+                    || startupCancellation != session.StartupCancellation)
+                    return false;
+                await session.DisposeAsync();
+            }
+            else if (chat is null || session.State != AgentTabState.Ready
+                || lease?.IsRuntimeTerminal != true && row is { IsConnected: false })
+                return false;
+            else if (lease?.IsRuntimeTerminal != true && (AgentSessionCloseActivity.HasPendingWork(chat)
+                || lease is not null && !await lease.TryPrepareIdleCloseAsync(startupCancellation)
+                || lease is null && chat is AgentChat local && !local.TrySealIdleForViewerClose())
+                && lease?.IsRuntimeTerminal != true)
+            {
+                var decision = await this.AgentSessionCloseDecisionProvider.ChooseAsync(
+                    tab.Title,
+                    startupCancellation);
+                if (decision == AgentSessionCloseDecision.Cancel)
+                    return false;
+                if (!pane.Tabs.Contains(tab) || !ReferenceEquals(session.Agent?.AgentChat, chat)
+                    || !ReferenceEquals(session.Lease, lease)
+                    || startupCancellation != session.StartupCancellation)
+                    return false;
+                // A sibling may have terminated this exact runtime while consent was open.
+                // Its terminal evidence remains valid even when a replacement owns the session ID.
+                if (lease?.IsRuntimeTerminal != true)
+                {
+                    if (!ReferenceEquals(row, this.applicationServices.RunningAgentChats.RunningSessions.FirstOrDefault(
+                        candidate => candidate.SessionId.Value == session.AgentSessionId)))
+                        return false;
+                    var sessionId = new Phantom.Workspaces.Llm.Interfaces.AgentSessionId(chat.Information.AgentSessionId);
+                    if (decision == AgentSessionCloseDecision.Terminate)
+                    {
+                        if (!await this.applicationServices.RunningAgentChats.TerminateExactAsync(sessionId, chat, startupCancellation)
+                            && lease?.IsRuntimeTerminal != true)
+                            throw new InvalidOperationException("The owning session could not be terminated.");
+                    }
+                    else
+                    {
+                        if (session.Entity?.Data is not JsonElement)
+                            throw new InvalidOperationException("Background retention requires a persisted session.");
+                        await this.applicationServices.RunningAgentChats.RetainExactForViewerCloseAsync(sessionId, chat, startupCancellation);
+                        if (row?.ContinueInBackground != true)
+                            throw new InvalidOperationException("The owner did not acknowledge background retention.");
+                    }
+                }
+            }
+            if (chat is not null && (!pane.Tabs.Contains(tab) || !ReferenceEquals(session.Agent?.AgentChat, chat)
+                || !ReferenceEquals(session.Lease, lease) || startupCancellation != session.StartupCancellation))
+                return false;
+        }
+        var document = pane.GetDocumentForTab(tab.Id);
+        if (document?.Owner is not null)
+        {
+            var wasActive = ReferenceEquals((document.Owner as IDock)?.ActiveDockable, document);
+            this.dockFactory.CommitTabClose(document);
+            if (wasActive)
+                this.RunMruNavigationAfterActiveClose();
+        }
+        else
+        {
+            this.CommitCloseTab(tab);
+        }
+        return !pane.Tabs.Contains(tab);
+    }
+
+    private void CommitCloseTab(WorkspaceTabViewModel tab)
     {
         foreach (var pane in this.WorkspacePanes)
         {
@@ -2504,6 +3456,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
             // Removing from pane.Tabs removes the WorkspaceDocument via ItemsSource automatically.
             pane.Tabs.Remove(tab);
+            this.UpdateUnreadAttentionState(tab.Entity);
 
             // Navigate to MRU tab if we just closed the active tab
             if (wasActive)
@@ -2513,7 +3466,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 {
                     if (this.navigationHistoryService.GoBackSkipping(this.IsTabOpen, out var entry) && entry is not null)
                     {
-                        this.ActivateTabById(entry.DocumentTabId, entry.WorkspaceTabId);
+                        this.ActivateTabById(entry.Path.TabId!, entry.Path.WorkspaceId);
                     }
                 }
                 finally
@@ -2626,6 +3579,11 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             var tab = pane.Tabs.FirstOrDefault(t => string.Equals(t.Id, tabId, StringComparison.Ordinal));
             if (tab is null) continue;
 
+            if (tab is AgentSessionWorkspaceTabViewModel)
+            {
+                _ = this.RequestCloseTabAsync(tab);
+                return false;
+            }
             // Capture whether this tab was active before removing it
             var wasActive = false;
             if (pane.ContentLayout is not null)
@@ -2637,6 +3595,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
             // Removing from pane.Tabs removes the WorkspaceDocument via ItemsSource automatically.
             pane.Tabs.Remove(tab);
+            this.UpdateUnreadAttentionState(tab.Entity);
 
             // Navigate to MRU tab if we just closed the active tab
             if (wasActive)
@@ -2646,7 +3605,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 {
                     if (this.navigationHistoryService.GoBackSkipping(this.IsTabOpen, out var entry) && entry is not null)
                     {
-                        this.ActivateTabById(entry.DocumentTabId, entry.WorkspaceTabId);
+                        this.ActivateTabById(entry.Path.TabId!, entry.Path.WorkspaceId);
                     }
                 }
                 finally
@@ -2660,6 +3619,13 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         }
 
         return false;
+    }
+
+    internal Task<bool> CloseTabByIdAsync(string tabId)
+    {
+        var tab = this.WorkspacePanes.SelectMany(pane => pane.Tabs)
+            .FirstOrDefault(candidate => string.Equals(candidate.Id, tabId, StringComparison.Ordinal));
+        return tab is null ? Task.FromResult(false) : this.RequestCloseTabAsync(tab);
     }
 
     private void SubscribeToInnerDockChanges(WorkspacePaneViewModel workspacePane)
@@ -3004,6 +3970,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 break;
             }
         }
+        this.UpdateUnreadAttentionState(tabVm.Entity);
         _ = DisposeWorkspaceTabAsync(tabVm);
     }
 
@@ -3061,7 +4028,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     private async Task<EntitySnapshot?> LoadSingleEntitySnapshotAsync(
         GetEntityRequest request)
     {
-        var entities = await this.EntityBroker.GetEntitiesAsync([request]);
+        var entities = await this.EntityBroker.GetEntitiesAsync([request], this.lifetime.Token);
         return entities.FirstOrDefault()?.Snapshot;
     }
 
@@ -3150,6 +4117,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         DockTabDescriptor descriptor,
         string tabId)
     {
+        this.lifetime.Token.ThrowIfCancellationRequested();
         switch (descriptor)
         {
             case AgentSessionDockTabDescriptor agentDesc:
@@ -3157,7 +4125,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 {
                     var entityId = new EntityId(agentGuid);
                     var entities = await this.EntityBroker!.GetEntitiesAsync(
-                        [new GetEntityRequest { EntityId = entityId }]);
+                        [new GetEntityRequest { EntityId = entityId }], this.lifetime.Token);
+                    this.lifetime.Token.ThrowIfCancellationRequested();
                     var entity = entities.FirstOrDefault();
                     if (entity is not null && this.openAgentSessionShortcutHandler is not null)
                     {
@@ -3170,7 +4139,14 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                             entity.EntityId.Value.ToString();
                         var agentTab = await this.openAgentSessionShortcutHandler
                             .TryCreateAgentSessionTabForRestoreAsync(
-                                this, entity, tabId, title: restoredAgentTitle, dockRegion: null);
+                                new CreateAgentSessionTabForRestoreRequest
+                                {
+                                    MainWindowViewModel = this,
+                                    AgentSessionEntity = entity,
+                                    TabId = tabId,
+                                    Title = restoredAgentTitle,
+                                    DockRegion = null,
+                                }, this.lifetime.Token);
                         if (agentTab is not null)
                         {
                             agentTab.IsTitleExplicit = agentDesc.IsTitleExplicit;
@@ -3185,7 +4161,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 {
                     var entityId = new EntityId(entityGuid);
                     var entities = await this.EntityBroker!.GetEntitiesAsync(
-                        [new GetEntityRequest { EntityId = entityId }]);
+                        [new GetEntityRequest { EntityId = entityId }], this.lifetime.Token);
+                    this.lifetime.Token.ThrowIfCancellationRequested();
                     var entity = entities.FirstOrDefault();
                     if (entity is not null)
                     {
@@ -3196,6 +4173,13 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                             !string.IsNullOrEmpty(entityDesc.Title) ? entityDesc.Title :
                             !string.IsNullOrEmpty(entity.DisplayName) ? entity.DisplayName :
                             entity.EntityId.Value.ToString();
+                        if (entity.IsEntityType("view")
+                            && !tabId.StartsWith("view-definition-", StringComparison.Ordinal))
+                        {
+                            var viewTab = await this.CreateViewTabAsync(entity, tabId, restoredTitle);
+                            viewTab.IsTitleExplicit = entityDesc.IsTitleExplicit;
+                            return viewTab;
+                        }
                         return new EntityWorkspaceTabViewModel(this.EntityBroker, this.entityTypeViewCatalog, this)
                         {
                             Id = tabId,
@@ -3226,6 +4210,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     private async Task<WorkspaceTabViewModel?> TryFetchWorkspaceTabAsync(JsonElement tab)
     {
+        this.lifetime.Token.ThrowIfCancellationRequested();
         if (!tab.TryGetProperty("content", out var content)
             || content.ValueKind != JsonValueKind.Object)
         {
@@ -3250,7 +4235,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 return null;
             }
 
-            var fetched = await this.EntityBroker!.GetEntitiesAsync([request]);
+            var fetched = await this.EntityBroker!.GetEntitiesAsync([request], this.lifetime.Token);
+            this.lifetime.Token.ThrowIfCancellationRequested();
             var targetEntity = fetched.FirstOrDefault();
             if (targetEntity is not null)
             {
@@ -3432,11 +4418,13 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
     private async Task OpenStartupWorkspaceAsync()
     {
         var defaultWorkspaceIds = await this.QueryDefaultWorkspaceIdsAsync();
+        this.lifetime.Token.ThrowIfCancellationRequested();
         if (defaultWorkspaceIds.Count > 0)
         {
             foreach (var workspaceId in defaultWorkspaceIds)
             {
-                await this.OpenWorkspaceAsync(new GetEntityRequest { EntityId = workspaceId });
+                this.lifetime.Token.ThrowIfCancellationRequested();
+                await this.OpenWorkspaceAsync(new GetEntityRequest { EntityId = workspaceId }, awaitPopulation: true);
             }
 
             return;
@@ -3446,7 +4434,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             new GetEntityRequest
             {
                 EntityName = new EntityName("workspaces", "getting-started-workspace"),
-            });
+            }, awaitPopulation: true);
     }
 
     private async Task<SubscribedEntityViewModel?> LoadNavigationSubscriptionAsync()
@@ -3456,7 +4444,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             EntityName = new EntityName("views", "main"),
         };
 
-        var mainViewEntities = await this.EntityBroker.GetEntitiesAsync([mainViewRequest]);
+        var mainViewEntities = await this.EntityBroker.GetEntitiesAsync([mainViewRequest], this.lifetime.Token);
         var mainViewEntity = mainViewEntities.FirstOrDefault();
         if (mainViewEntity?.Snapshot.Data is not JsonElement mainViewData)
         {
@@ -3480,7 +4468,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             }
         }
 
-        await this.EntityBroker!.GetEntitiesAsync(requests);
+        await this.EntityBroker!.GetEntitiesAsync(requests, this.lifetime.Token);
         return mainViewEntity;
     }
 
@@ -3558,7 +4546,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                         },
                     },
                 ],
-            });
+            }, this.lifetime.Token);
 
         var workspaceIds = new List<EntityId>();
         foreach (var snapshot in queryResult.Batches.SelectMany(static batch => batch.Entities))
@@ -4053,19 +5041,63 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     private void OnNotificationsChanged(object? sender, EventArgs e)
     {
+        this.UpdateUnreadAttentionState();
+    }
+
+    private void UpdateUnreadAttentionState(params SubscribedEntityViewModel?[] removedEntities)
+    {
         var notifications = this.notificationService.Notifications;
+        var entityAttention = new Dictionary<EntityId, (SubscribedEntityViewModel Entity, bool HasUnread)>();
+        foreach (var removedEntity in removedEntities)
+        {
+            if (removedEntity is not null)
+            {
+                removedEntity.HasUnreadAttention = false;
+            }
+        }
+
         foreach (var pane in this.WorkspacePanes)
         {
             var anyUnread = false;
             foreach (var tab in pane.Tabs)
             {
                 var doc = pane.GetDocumentForTab(tab.Id);
-                if (doc is null) continue;
-                var hasUnread = notifications.Any(n => n.TabKey == doc.Id && !n.IsRead);
-                doc.HasUnreadNotification = hasUnread;
-                if (hasUnread) anyUnread = true;
+                var hasUnread = doc is not null
+                    && notifications.Any(n => n.TabKey == doc.Id && !n.IsRead);
+                if (doc is not null)
+                {
+                    doc.HasUnreadNotification = hasUnread;
+                }
+
+                anyUnread |= hasUnread;
+                if (tab.Entity is { } tabEntity)
+                {
+                    MergeEntityAttention(entityAttention, tabEntity, hasUnread);
+                }
             }
+
             pane.AnyTabHasUnreadNotification = anyUnread;
+            MergeEntityAttention(entityAttention, pane.Entity, anyUnread);
+        }
+
+        foreach (var (entity, hasUnread) in entityAttention.Values)
+        {
+            entity.HasUnreadAttention = hasUnread;
+        }
+    }
+
+    private static void MergeEntityAttention(
+        IDictionary<EntityId, (SubscribedEntityViewModel Entity, bool HasUnread)> entityAttention,
+        SubscribedEntityViewModel entity,
+        bool hasUnread)
+    {
+        if (entityAttention.TryGetValue(entity.EntityId, out var existing))
+        {
+            entityAttention[entity.EntityId] = (existing.Entity, existing.HasUnread || hasUnread);
+        }
+        else
+        {
+            entityAttention.Add(entity.EntityId, (entity, hasUnread));
         }
     }
 
@@ -4080,7 +5112,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 var activeTabId = this.ActiveTabId;
                 if (activeTabId is not null)
                 {
-                    this.navigationHistoryService.Push(new NavigationEntry(activeTabId, paneDoc.WorkspacePane.Id));
+                    this.navigationHistoryService.Push(new NavigationEntry(new UiPath(paneDoc.WorkspacePane.Id, activeTabId)));
                 }
             }
 
@@ -4093,12 +5125,30 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
                 ?? paneDoc.WorkspacePane.Tabs.FirstOrDefault();
             if (activeTab is not null)
             {
-                this.notificationService.MarkRead(activeTab.Id);
+                this.notificationService.MarkRead(new NotificationTargetRequest
+                {
+                    TabId = activeTab.Id,
+                    Kind = "chat-idle",
+                });
+                this.notificationService.MarkRead(new NotificationTargetRequest
+                {
+                    TabId = activeTab.Id,
+                    Kind = "legacy",
+                });
             }
         }
         else if (e.Dockable is WorkspaceDocument doc)
         {
-            this.notificationService.MarkRead(doc.Id);
+            this.notificationService.MarkRead(new NotificationTargetRequest
+            {
+                TabId = doc.Id,
+                Kind = "chat-idle",
+            });
+            this.notificationService.MarkRead(new NotificationTargetRequest
+            {
+                TabId = doc.Id,
+                Kind = "legacy",
+            });
             // Update the selected tab on the pane that owns this document
             var ownerPane = this.WorkspacePanes.FirstOrDefault(
                 p => p.Tabs.Any(t => string.Equals(t.Id, doc.Id, StringComparison.Ordinal)));
@@ -4109,13 +5159,34 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             if (doc.TabViewModel is { } focusTab)
             {
                 Dispatcher.UIThread.Post(
-                    () => focusTab.RequestFocusPrimaryControl(),
+                    () =>
+                    {
+                        // Older queued focus requests must not steal focus back into another
+                        // region after cross-workspace navigation selects its final document.
+                        if (ownerPane is not null
+                            && this.WorkspacePanes.Contains(ownerPane)
+                            && ReferenceEquals(this.SelectedWorkspacePane, ownerPane)
+                            && doc.Owner is IDock owner
+                            && ReferenceEquals(owner.ActiveDockable, doc)
+                            && ReferenceEquals(GetOwningRoot(doc)?.FocusedDockable, doc))
+                        {
+                            focusTab.RequestFocusPrimaryControl();
+                        }
+                    },
                     Avalonia.Threading.DispatcherPriority.Input);
             }
         }
     }
 
-    private void OnNavigateNotification(int direction)
+    private static IRootDock? GetOwningRoot(IDockable dockable)
+    {
+        for (IDockable? current = dockable; current is not null; current = current.Owner)
+            if (current is IRootDock root)
+                return root;
+        return null;
+    }
+
+    private async void OnNavigateNotification(int direction)
     {
         var notifications = this.notificationService.Notifications;
         var candidates = notifications
@@ -4143,24 +5214,48 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
         }
 
         var target = candidates[nextIndex];
-        this.notificationService.MarkRead(target.TabKey);
-        this.NavigateToNotificationTab(target.TabKey);
-        this.notificationsViewModel?.OpenWithHighlight(target.TabKey);
+        if (await this.NavigateToNotificationTabAsync(target.TabKey))
+        {
+            this.notificationsViewModel?.OpenWithHighlight(target.TabKey);
+        }
     }
 
-    private void NavigateToNotificationTab(string tabId)
+    internal async Task<bool> NavigateToNotificationTabAsync(string tabId)
     {
         var workspacePaneId = this.notificationService.Notifications
             .FirstOrDefault(e => e.TabKey == tabId)
             ?.TabDescriptor.WorkspaceId;
-        _ = this.tabNavigator.NavigateAsync(
-            new NavigationTarget { DocumentTabId = tabId, WorkspaceTabId = workspacePaneId },
-            new NavigationOptions { PushHistory = true });
+        workspacePaneId ??= this.WorkspacePanes
+            .FirstOrDefault(pane => pane.Tabs.Any(tab => string.Equals(tab.Id, tabId, StringComparison.Ordinal)))
+            ?.Id;
+        return await this.tabNavigator.NavigateAsync(
+            new NavigationTarget { Path = UiPath.ForTab(workspacePaneId, tabId) },
+            new NavigationOptions
+            {
+                PushHistory = true,
+                MarkNotificationRead = true,
+                FocusWindow = true,
+            });
     }
+
+    internal Task<bool> NavigateToTabAsync(UiPath path, bool openEntityIfNoTab = false) =>
+        this.tabNavigator.NavigateAsync(
+            new NavigationTarget { Path = path },
+            new NavigationOptions
+            {
+                PushHistory = true,
+                FocusWindow = true,
+                OpenEntityIfNoTab = openEntityIfNoTab,
+            });
 
     public void WireWindowFocus(Action focusWindow)
     {
         this.focusWindowAction = focusWindow;
+    }
+
+    internal void WireWindowActivation(Action<Window> activateWindow)
+    {
+        this.activateWindowAction = activateWindow;
     }
 
     /// <summary>
@@ -4176,8 +5271,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
             NotificationService = this.notificationService,
             NavigationHistory = this.navigationHistoryService,
             TabFactory = this,
-            IsPaneLive = pane => this.WorkspacePanes.Contains(pane),
-            SelectPane = pane => this.SelectedWorkspacePane = pane,
+            IsPaneLive = pane => !this.lifetime.IsCancellationRequested && this.WorkspacePanes.Contains(pane),
+            SelectPane = this.SelectAndActivateWorkspacePane,
             RunMruNavigationAfterActiveClose = this.RunMruNavigationAfterActiveClose,
         };
 
@@ -4209,66 +5304,132 @@ public sealed class MainWindowViewModel : ViewModelBase, IProfileAppearanceContr
 
     bool ITabNavigatorHost.NavigatingViaHistory => this.navigatingViaHistory;
 
-    void ITabNavigatorHost.FocusMainWindow() => this.focusWindowAction?.Invoke();
+    void ITabNavigatorHost.FocusWindow(UiPath path) => this.FocusWindow(path);
 
-    public override async ValueTask DisposeAsync()
+    private void FocusWindow(UiPath path)
     {
-        this.refreshTimer.Stop();
-        this.notificationService.NotificationsChanged -= this.OnNotificationsChanged;
-        this.dockFactory.ActiveDockableChanged -= this.OnActiveDockableChanged;
-        this.notificationsViewModel?.Dispose();
+        var document = this.WorkspacePanes
+            .FirstOrDefault(pane => !path.HasWorkspace
+                || string.Equals(pane.Id, path.WorkspaceId, StringComparison.Ordinal))
+            ?.GetDocumentForTab(path.TabId ?? string.Empty);
 
-        await this.currentPopulation.DisposeAsync();
+        document ??= this.WorkspacePanes
+            .Select(pane => pane.GetDocumentForTab(path.TabId ?? string.Empty))
+            .FirstOrDefault(candidate => candidate is not null);
 
-        if (this.scheduledToolRunner is not null)
+        if (document is not null)
         {
-            await this.scheduledToolRunner.DisposeAsync();
-        }
-
-        this.scheduledToolsPause?.Dispose();
-        this.scheduledToolsRunning?.Dispose();
-        this.runningAgentBrain?.Dispose();
-        this.usageTracker?.Dispose();
-
-        if (this.usageMetricsService is not null)
-        {
-            await this.usageMetricsService.DisposeAsync();
-        }
-
-        if (this.devTunnelHostService is not null)
-        {
-            await this.devTunnelHostService.DisposeAsync();
-        }
-
-        if (this.webHost is not null)
-        {
-            await this.webHost.DisposeAsync();
-        }
-
-        if (this.transportComposition is not null)
-        {
-            await this.transportComposition.DisposeAsync();
-        }
-
-        foreach (var pane in this.WorkspacePanes)
-        {
-            foreach (var tab in pane.Tabs.ToArray())
+            foreach (var dockControl in this.dockFactory.DockControls.OfType<DockControl>())
             {
-                await DisposeWorkspaceTabAsync(tab);
+                for (IDockable? current = document; current is not null; current = current.Owner)
+                {
+                    if (!ReferenceEquals(current, dockControl.Layout))
+                    {
+                        continue;
+                    }
+
+                    if (TopLevel.GetTopLevel(dockControl) is Window window)
+                    {
+                        this.activateWindowAction(window);
+                        return;
+                    }
+                }
             }
         }
 
-        this.ConnectionStatus?.Dispose();
-        this.interestCatalog?.Dispose();
-        this.entityTypeCatalog?.Dispose();
+        this.focusWindowAction?.Invoke();
+    }
 
-        foreach (var lease in this.autoResumeLeases)
+    public override async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref this.disposalStarted, 1) != 0)
         {
-            await lease.DisposeAsync();
+            await this.disposal.Task;
+            return;
         }
 
-        await base.DisposeAsync();
+        Task startup;
+        lock (this.initializationGate)
+        {
+            startup = this.initializationTask ?? this.visibleStartupTask ?? this.shellPreparationTask ?? this.entityBrokerTask;
+        }
+        var failures = new List<Exception>();
+        void Clean(Action cleanup)
+        {
+            try { cleanup(); }
+            catch (Exception exception) { failures.Add(exception); }
+        }
+        async ValueTask CleanAsync(Func<ValueTask> cleanup)
+        {
+            try { await cleanup(); }
+            catch (Exception exception) { failures.Add(exception); }
+        }
+
+        await CleanAsync(() => new ValueTask(this.lifetime.CancelAsync()));
+        if (this.ownedAccessHost is not null) { await CleanAsync(this.ownedAccessHost.DisposeAsync); }
+        try
+        {
+            await startup;
+        }
+        catch (OperationCanceledException) when (this.lifetime.IsCancellationRequested) { }
+        catch (Exception exception) { failures.Add(exception); }
+        Clean(this.refreshTimer.Stop);
+        this.notificationService.NotificationsChanged -= this.OnNotificationsChanged;
+        this.dockFactory.ActiveDockableChanged -= this.OnActiveDockableChanged;
+        if (this.entityBroker is not null)
+        {
+            this.entityBroker.Changed -= this.OnEntityBrokerChanged;
+        }
+        Clean(() => this.notificationsViewModel?.Dispose());
+        await CleanAsync(this.currentPopulation.DisposeAsync);
+        if (this.scheduledToolRunner is not null) { await CleanAsync(this.scheduledToolRunner.DisposeAsync); }
+        Clean(() => this.scheduledToolsPause?.Dispose());
+        Clean(() => this.scheduledToolsRunning?.Dispose());
+        Clean(() => this.runningAgentBrain?.Dispose());
+        Clean(() => this.usageTracker?.Dispose());
+        if (this.usageMetricsService is not null) { await CleanAsync(this.usageMetricsService.DisposeAsync); }
+        if (this.devTunnelHostService is not null) { await CleanAsync(this.devTunnelHostService.DisposeAsync); }
+        if (this.webHost is not null) { await CleanAsync(this.webHost.DisposeAsync); }
+        if (this.transportComposition is not null) { await CleanAsync(this.transportComposition.DisposeAsync); }
+
+        foreach (var pane in this.WorkspacePanes.ToArray())
+        {
+            foreach (var tab in pane.Tabs.ToArray())
+            {
+                await CleanAsync(() => new ValueTask(DisposeWorkspaceTabAsync(tab)));
+            }
+        }
+
+        Clean(() => this.ConnectionStatus?.Dispose());
+        Clean(() => this.interestCatalog?.Dispose());
+        Clean(() => this.entityTypeCatalog?.Dispose());
+        Clean(() => this.runningSessionDisplaySubscription?.Dispose());
+        foreach (var lease in this.autoResumeLeases)
+        {
+            await CleanAsync(lease.DisposeAsync);
+        }
+        this.autoResumeLeases.Clear();
+        if (this.entityBroker is not null)
+        {
+            await CleanAsync(this.entityBroker.EntityRepository.DisposeAsync);
+        }
+        else if (this.entityBrokerTask.IsCompletedSuccessfully)
+        {
+            await CleanAsync(this.entityBrokerTask.Result.EntityRepository.DisposeAsync);
+        }
+        await CleanAsync(base.DisposeAsync);
+        if (this.ownsLoggerFactory && this.applicationServices.AgentPersistenceStoreCache is IAsyncDisposable ownedCache)
+        {
+            await CleanAsync(ownedCache.DisposeAsync);
+        }
+        Clean(this.lifetime.Dispose);
+        if (this.ownsLoggerFactory) { Clean(this.loggerFactory.Dispose); }
+        if (failures.Count > 0)
+        {
+            var failure = new AggregateException("Workspace shutdown did not complete cleanly.", failures);
+            this.disposal.TrySetException(failure);
+            throw failure;
+        }
+        this.disposal.TrySetResult();
     }
 }
-
-

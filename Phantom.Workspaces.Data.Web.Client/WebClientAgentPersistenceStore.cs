@@ -7,18 +7,23 @@ using Phantom.Workspaces.Llm.Interfaces;
 
 namespace Phantom.Workspaces.Data.Web.Client;
 
-public sealed class WebClientAgentPersistenceStore : IAgentPersistenceStore, IDisposable
+/// <summary>
+/// An <see cref="IAgentPersistenceStore"/> over the remote web persistence endpoint. It consumes an
+/// already-authenticated <see cref="HttpClient"/> and knows nothing about dev tunnels or tokens:
+/// attaching the <c>X-Tunnel-Authorization</c> header and retrying on a relay <c>401</c> are owned by the
+/// shared <c>DevTunnelAuthenticationHandler</c> in the client's pipeline (issue #1456).
+/// </summary>
+public sealed class WebClientAgentPersistenceStore : IAgentPersistenceStore, IAgentDisplayHistoryStore, IAgentDisplayHistoryWriter, IDisposable
 {
     private readonly HttpClient httpClient;
     private readonly bool ownsHttpClient;
-    private readonly Func<string?>? devTunnelAccessTokenResolver;
+    private readonly WebAgentDisplayHistoryClient displayHistory;
     private static readonly JsonSerializerOptions JsonSerializerOptions = AIJsonUtilities.DefaultOptions;
 
     public WebClientAgentPersistenceStore(
         string endpoint,
-        string? devTunnelAccessToken = null,
-        Func<string?>? devTunnelAccessTokenResolver = null,
-        HttpClient? httpClient = null)
+        HttpClient? httpClient = null,
+        bool ownsHttpClient = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpoint);
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri))
@@ -30,20 +35,38 @@ public sealed class WebClientAgentPersistenceStore : IAgentPersistenceStore, IDi
         {
             BaseAddress = endpointUri,
         };
-        this.ownsHttpClient = httpClient is null;
-        this.devTunnelAccessTokenResolver = devTunnelAccessTokenResolver;
+        this.ownsHttpClient = httpClient is null || ownsHttpClient;
+        this.displayHistory = new(this.httpClient);
 
         if (this.httpClient.BaseAddress is null)
         {
             this.httpClient.BaseAddress = endpointUri;
         }
-
-        if (!string.IsNullOrWhiteSpace(devTunnelAccessToken)
-            && !this.httpClient.DefaultRequestHeaders.Contains("X-Tunnel-Authorization"))
-        {
-            this.httpClient.DefaultRequestHeaders.Add("X-Tunnel-Authorization", $"tunnel {devTunnelAccessToken}");
-        }
     }
+
+    public ValueTask<AgentDisplayHistorySnapshot> OpenDisplayHistoryAsync(
+        ReadMessagesRequest request,
+        CancellationToken cancellationToken = default)
+        => this.displayHistory.SendAsync<ReadMessagesRequest, AgentDisplayHistorySnapshot>(
+            "/agent/persistence/display/open", request, cancellationToken);
+
+    public ValueTask<AgentDisplayHistoryPage> ReadDisplayHistoryAsync(
+        ReadAgentDisplayHistoryRequest request,
+        CancellationToken cancellationToken = default)
+        => this.displayHistory.SendAsync<ReadAgentDisplayHistoryRequest, AgentDisplayHistoryPage>(
+            "/agent/persistence/display/page", request, cancellationToken);
+
+    public ValueTask<AIContent> ReadDisplayToolPayloadAsync(
+        ReadAgentDisplayToolPayloadRequest request,
+        CancellationToken cancellationToken = default)
+        => this.displayHistory.SendAsync<ReadAgentDisplayToolPayloadRequest, AIContent>(
+            "/agent/persistence/display/tool", request, cancellationToken);
+
+    public async ValueTask ReleaseDisplayHistoryAsync(
+        AgentDisplayHistorySnapshot snapshot,
+        CancellationToken cancellationToken = default)
+        => _ = await this.displayHistory.SendAsync<AgentDisplayHistorySnapshot, bool>(
+            "/agent/persistence/display/release", snapshot, cancellationToken).ConfigureAwait(false);
 
     public async ValueTask StoreAsync(StoreRequestAgent request, CancellationToken cancellationToken = default)
     {
@@ -58,6 +81,16 @@ public sealed class WebClientAgentPersistenceStore : IAgentPersistenceStore, IDi
             dto,
             cancellationToken).ConfigureAwait(false);
     }
+
+    public ValueTask<AgentDisplayHistoryCommit> StoreDisplayHistoryAsync(
+        StoreRequestAgent request, CancellationToken cancellationToken = default)
+        => this.displayHistory.SendAsync<StoreAgentRequest, AgentDisplayHistoryCommit>(
+            "/agent/persistence/store",
+            new() { Agent = ToDto(request.Agent), NewMessages = request.NewMessages, IncludeDisplayCommit = true },
+            cancellationToken);
+
+    public ValueTask<bool> SupportsDisplayHistoryWritesAsync(CancellationToken cancellationToken = default)
+        => this.displayHistory.SupportsWritesAsync(cancellationToken);
 
     public async ValueTask<PersistedAgent?> RestoreAsync(
         RestoreRequest request,
@@ -85,40 +118,6 @@ public sealed class WebClientAgentPersistenceStore : IAgentPersistenceStore, IDi
                 "Web agent persistence call to '/agent/persistence/restore' timed out.",
                 statusCode: null,
                 exception);
-        }
-
-        if (response.StatusCode == HttpStatusCode.Unauthorized && this.devTunnelAccessTokenResolver is not null)
-        {
-            response.Dispose();
-            var freshToken = this.devTunnelAccessTokenResolver();
-            if (!string.IsNullOrWhiteSpace(freshToken))
-            {
-                this.httpClient.DefaultRequestHeaders.Remove("X-Tunnel-Authorization");
-                this.httpClient.DefaultRequestHeaders.Add("X-Tunnel-Authorization", $"tunnel {freshToken}");
-            }
-
-            try
-            {
-                response = await this.httpClient.PostAsJsonAsync(
-                    "/agent/persistence/restore",
-                    new { AgentSessionId = request.AgentSessionId },
-                    JsonSerializerOptions,
-                    cancellationToken).ConfigureAwait(false);
-            }
-            catch (HttpRequestException exception)
-            {
-                throw new WebDataAccessRequestException(
-                    $"Web agent persistence call to '/agent/persistence/restore' could not reach the server: {exception.Message}",
-                    exception.StatusCode,
-                    exception);
-            }
-            catch (TaskCanceledException exception) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new WebDataAccessRequestException(
-                    "Web agent persistence call to '/agent/persistence/restore' timed out.",
-                    statusCode: null,
-                    exception);
-            }
         }
 
         using (response)
@@ -222,36 +221,6 @@ public sealed class WebClientAgentPersistenceStore : IAgentPersistenceStore, IDi
                 exception);
         }
 
-        if (response.StatusCode == HttpStatusCode.Unauthorized && this.devTunnelAccessTokenResolver is not null)
-        {
-            response.Dispose();
-            var freshToken = this.devTunnelAccessTokenResolver();
-            if (!string.IsNullOrWhiteSpace(freshToken))
-            {
-                this.httpClient.DefaultRequestHeaders.Remove("X-Tunnel-Authorization");
-                this.httpClient.DefaultRequestHeaders.Add("X-Tunnel-Authorization", $"tunnel {freshToken}");
-            }
-
-            try
-            {
-                response = await this.httpClient.PostAsJsonAsync(relativeUri, request, JsonSerializerOptions, cancellationToken).ConfigureAwait(false);
-            }
-            catch (HttpRequestException exception)
-            {
-                throw new WebDataAccessRequestException(
-                    $"Web agent persistence call to '{relativeUri}' could not reach the server: {exception.Message}",
-                    exception.StatusCode,
-                    exception);
-            }
-            catch (TaskCanceledException exception) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new WebDataAccessRequestException(
-                    $"Web agent persistence call to '{relativeUri}' timed out.",
-                    statusCode: null,
-                    exception);
-            }
-        }
-
         using (response)
         {
             if (!response.IsSuccessStatusCode)
@@ -281,6 +250,7 @@ public sealed class WebClientAgentPersistenceStore : IAgentPersistenceStore, IDi
         AgentDefinitionJson = agent.AgentDefinitionJson.ToJsonElement(),
         CopilotSdkSessionId = agent.CopilotSdkSessionId,
         LastUpdatedUtc = agent.LastUpdatedUtc,
+        SubAgentLifecycleState = agent.SubAgentLifecycleState,
     };
 
     private static PersistedAgent FromDto(PersistedAgentDto dto) => new()
@@ -290,5 +260,6 @@ public sealed class WebClientAgentPersistenceStore : IAgentPersistenceStore, IDi
         AgentDefinitionJson = dto.AgentDefinitionJson.ToBsonDocument(),
         CopilotSdkSessionId = dto.CopilotSdkSessionId,
         LastUpdatedUtc = dto.LastUpdatedUtc,
+        SubAgentLifecycleState = dto.SubAgentLifecycleState,
     };
 }

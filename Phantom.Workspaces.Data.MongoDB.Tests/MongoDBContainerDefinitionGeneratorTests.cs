@@ -30,7 +30,7 @@ public sealed class MongoDbContainerDefinitionGeneratorTests
         Assert.Equal("C:\\mongo-data", containerDefinition.Mounts[0].Source);
         Assert.Equal("/data/db", containerDefinition.Mounts[0].Target);
         Assert.False(containerDefinition.Mounts[0].ReadOnly);
-        Assert.Equal("C:\\mongo-data\\configdb", containerDefinition.Mounts[1].Source);
+        Assert.Equal(Path.Combine(connectionDefinition.DataDirectory, "configdb"), containerDefinition.Mounts[1].Source);
         Assert.Equal("/data/configdb", containerDefinition.Mounts[1].Target);
         Assert.False(containerDefinition.Mounts[1].ReadOnly);
         Assert.Single(containerDefinition.PortMappings);
@@ -52,6 +52,30 @@ public sealed class MongoDbContainerDefinitionGeneratorTests
         Assert.Equal(containerDefinition.ContainerName, roundTrip.ContainerName);
         Assert.Equal(containerDefinition.ImageName, roundTrip.ImageName);
         Assert.True(validation.IsValid);
+    }
+
+    [Fact]
+    public void Generate_SetsStableHostname_NotDerivedFromContainerId()
+    {
+        var generator = new MongoDbContainerDefinitionGenerator();
+        var connectionDefinition = new MongoDbContainerConnectionDefinition
+        {
+            ContainerName = "mongo-db",
+            DataDirectory = "C:\\mongo-data",
+            DatabaseName = "workspace-db",
+            CollectionName = "workspace-collection",
+            HostPort = 37017,
+        };
+
+        var first = generator.Generate(connectionDefinition);
+        var second = generator.Generate(connectionDefinition);
+
+        // The hostname must be a fixed, non-empty constant (so the Atlas Local replica-set member
+        // host cannot float with the ephemeral container id) and identical across calls (#1415).
+        Assert.False(string.IsNullOrWhiteSpace(first.Hostname));
+        Assert.Equal(MongoDbContainerDefinitionGenerator.ReplicaSetHostname, first.Hostname);
+        Assert.Equal(first.Hostname, second.Hostname);
+        Assert.NotEqual(first.ContainerName, first.Hostname);
     }
 
     [Fact]

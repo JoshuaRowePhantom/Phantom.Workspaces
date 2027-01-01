@@ -8,6 +8,7 @@
         <converters:StatusBrushKeyConverter x:Key="StatusBrushKeyConverter" />
     </UserControl.Resources>
     <StackPanel Classes="workspace-entity-card-content"
+                Background="Transparent"
                 Classes.workspace-entity-deleted="{Binding IsDeleted}"
                 IsEnabled="{Binding IsInteractive}"
                 Tapped="OnEntityCardTapped">
@@ -18,33 +19,62 @@
                             Background="{Binding Entity.NonAbstractEntityTypeNames, Converter={x:Static converters:EntityTypeColorConverter.Instance}}"
                             VerticalAlignment="Stretch" />
                     <sharedControls:EntityCardHeaderPanel Classes="workspace-entity-header-wrap"
-                                                          ActionsMinWidth="100"
                                                           ItemSpacing="4">
                     <StackPanel Classes="workspace-entity-header-row"
-                                 MinWidth="100"
-                                 Margin="0,0,12,0">
-                        <sharedControls:SafeSelectableTextBlock Classes="workspace-entity-title"
-                                   Text="{Binding DisplayName}"
-                                   SearchQuery="{Binding SearchQuery}" />
-                        <sharedControls:SafeSelectableTextBlock Classes="muted"
-                                   Text="{Binding EntityTypeLabels}"
-                                   SearchQuery="{Binding SearchQuery}" />
+                                 HorizontalAlignment="Left">
+                        <Grid Classes="workspace-entity-title-row"
+                              ColumnDefinitions="Auto,*">
+                            <ProgressBar Grid.Column="0"
+                                         Classes="glyph-indicator exclamation-indicator"
+                                         IsIndeterminate="{Binding HasUnreadAttention}"
+                                         ToolTip.Tip="Unread notification"
+                                         Margin="0,0,4,0"
+                                         VerticalAlignment="Center" />
+                            <sharedControls:SafeSelectableTextBlock Grid.Column="1"
+                                       Classes="workspace-entity-title"
+                                       Text="{Binding DisplayName}"
+                                       SearchQuery="{Binding SearchQuery}"
+                                       TextWrapping="Wrap" />
+                        </Grid>
                     </StackPanel>
                         <ItemsControl IsVisible="{Binding HasBadges}"
                                        IsEnabled="{Binding AreBadgesEnabled}"
                                        ItemsSource="{Binding Badges.Badges}">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
-                                    <WrapPanel Orientation="Horizontal" ItemSpacing="4" />
+                                    <sharedControls:EntityCardFlowItemsPanel />
                                 </ItemsPanelTemplate>
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <Button Content="{Binding Glyph}"
+                                            ContentTemplate="{StaticResource CopyableCardButtonContentTemplate}"
                                             ToolTip.Tip="{Binding Tooltip}"
                                              Classes="entity-card-action-button entity-card-interest-button"
                                              Classes.highlighted="{Binding IsActive}"
                                             Command="{Binding $parent[ItemsControl].DataContext.ToggleInterestCommand}"
+                                            CommandParameter="{Binding}"
+                                            Tapped="OnInteractiveChildTapped" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <ItemsControl IsVisible="{Binding HasShortcuts}"
+                                      IsEnabled="{Binding AreShortcutsEnabled}"
+                                      ItemsSource="{Binding Shortcuts}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <sharedControls:EntityCardFlowItemsPanel />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button Content="{Binding Shortcut}"
+                                            ContentTemplate="{StaticResource ShortcutButtonContentTemplate}"
+                                            ToolTip.Tip="{Binding Shortcut.HoverText}"
+                                            AutomationProperties.Name="{Binding Shortcut.HoverText}"
+                                            IsEnabled="{Binding IsEnabled}"
+                                            Classes="entity-card-action-button"
+                                            Command="{Binding $parent[ItemsControl].DataContext.ActivateShortcutCommand}"
                                             CommandParameter="{Binding}"
                                             Tapped="OnInteractiveChildTapped" />
                                 </DataTemplate>
@@ -55,7 +85,7 @@
                                       ItemsSource="{Binding StatusBadges.Badges}">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
-                                    <WrapPanel Orientation="Horizontal" ItemSpacing="4" />
+                                    <sharedControls:EntityCardFlowItemsPanel />
                                 </ItemsPanelTemplate>
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
@@ -63,58 +93,45 @@
                                     <Border Classes="status-badge"
                                             Background="{Binding BrushKey, Converter={StaticResource StatusBrushKeyConverter}}"
                                             ToolTip.Tip="{Binding Tooltip}">
-                                        <TextBlock Text="{Binding StatusValue}"
-                                                   Classes="status-badge-text" />
+                                        <sharedControls:SafeSelectableTextBlock Text="{Binding StatusValue}"
+                                                                                 Classes="status-badge-text" />
                                     </Border>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
                         <Button Content="{Binding EditModeGlyph}"
+                                ContentTemplate="{StaticResource CopyableCardButtonContentTemplate}"
                                 ToolTip.Tip="Toggle edit mode"
                                 Classes="entity-card-action-button"
                                 IsVisible="{Binding ShowEditIndicator}"
                                 Command="{Binding ToggleEditModeCommand}"
                                 Tapped="OnInteractiveChildTapped" />
-                        <ItemsControl IsVisible="{Binding HasShortcuts}"
-                                      IsEnabled="{Binding AreShortcutsEnabled}"
-                                      ItemsSource="{Binding Shortcuts}">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <StackPanel Orientation="Horizontal" Spacing="4" />
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate>
-                                    <Button Content="{Binding Shortcut.Label}"
-                                            ToolTip.Tip="{Binding Shortcut.HoverText}"
-                                            IsEnabled="{Binding IsEnabled}"
-                                            Classes="entity-card-action-button"
-                                            Command="{Binding $parent[ItemsControl].DataContext.ActivateShortcutCommand}"
-                                            CommandParameter="{Binding}"
-                                            Tapped="OnInteractiveChildTapped" />
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
                         <Button Content="{Binding JsonButtonText}"
+                                ContentTemplate="{StaticResource CopyableCardButtonContentTemplate}"
                                 Classes="entity-card-action-button"
                                 IsVisible="{Binding ShowJsonButton}"
                                 Command="{Binding ToggleJsonViewCommand}"
                                 Tapped="OnInteractiveChildTapped" />
                         <Button Content="💾"
+                                ContentTemplate="{StaticResource CopyableCardButtonContentTemplate}"
                                   Classes="entity-card-action-button"
                                 IsVisible="{Binding ShowEditActions}"
                                 Command="{Binding SaveEditModeCommand}"
                                 Tapped="OnInteractiveChildTapped" />
                         <Button Content="✖"
+                                ContentTemplate="{StaticResource CopyableCardButtonContentTemplate}"
                                  Classes="entity-card-action-button"
                                  IsVisible="{Binding ShowEditActions}"
                                  Command="{Binding DiscardEditModeCommand}"
                                  Tapped="OnInteractiveChildTapped" />
                     </sharedControls:EntityCardHeaderPanel>
                 </DockPanel>
+                <sharedControls:SafeSelectableTextBlock Classes="muted"
+                                   Text="{Binding EntityTypeLabels}"
+                                   SearchQuery="{Binding SearchQuery}" />
                 <ItemsControl ItemsSource="{Binding FieldEditors}"
                               Classes="workspace-field-editor-list"
-                              IsVisible="{Binding ExternalCard, Converter={x:Static ObjectConverters.IsNull}}" />
+                              IsVisible="{Binding ShowFieldEditors}" />
                 <ContentControl Content="{Binding ExternalCard}"
                                 IsVisible="{Binding ExternalCard, Converter={x:Static ObjectConverters.IsNotNull}}" />
                 <TextBox Text="{Binding RawJsonText, Mode=TwoWay}"
@@ -128,8 +145,3 @@
                            Classes.workspace-validation-error="{Binding Validation.HasError}" />
     </StackPanel>
 </UserControl>
-
-
-
-
-

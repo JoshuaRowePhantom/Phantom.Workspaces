@@ -59,7 +59,8 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
     public override async ValueTask<bool> ShouldApplyTo(
         MainWindowViewModel mainWindowViewModel,
         Shortcut shortcut,
-        SubscribedEntityViewModel entityViewModel)
+        SubscribedEntityViewModel entityViewModel,
+        CancellationToken cancellationToken = default)
     {
         if (shortcut != Shortcut.VsCode)
         {
@@ -72,7 +73,7 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
             return false;
         }
 
-        var owningProfile = await FindOwningProfileAsync(mainWindowViewModel, entityViewModel);
+        var owningProfile = await FindOwningProfileAsync(mainWindowViewModel, entityViewModel, cancellationToken);
         var localProfileId = mainWindowViewModel.EntityBroker.EntityRepository
             .WorkspaceEntitySession.UserComputerProfileEntityId;
 
@@ -87,7 +88,7 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
             return false;
         }
 
-        var tunnelEntity = await TryFindVsCodeTunnelAsync(mainWindowViewModel, owningProfile);
+        var tunnelEntity = await TryFindVsCodeTunnelAsync(mainWindowViewModel, owningProfile, cancellationToken);
         return tunnelEntity is not null;
     }
 
@@ -149,6 +150,7 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
                     {
                         TabId = $"vscode-cli:{path}",
                         TabTitle = "VS Code",
+                        WorkspaceId = mainWindowViewModel.SelectedWorkspacePane?.Id,
                     },
                     "VS Code CLI not found",
                     "VS Code CLI ('code') was not found on PATH. Install VS Code and ensure 'code' is on your PATH.",
@@ -160,6 +162,7 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
 
         var invoker = new VsCodeCliInvoker(
             notificationService: mainWindowViewModel.NotificationService,
+            workspaceId: mainWindowViewModel.SelectedWorkspacePane?.Id,
             logger: this.logger,
             processRunner: this.processRunner);
 
@@ -167,7 +170,7 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
         {
             await invoker.RunAsync(
                 cliPath,
-                path,
+                [path],
                 operationDescription: $"open {path}",
                 VsCodeCliReporting.LogAndReportOnFailure,
                 cancellationToken: CancellationToken.None).ConfigureAwait(false);
@@ -229,6 +232,7 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
                     {
                         TabId = $"vscode-cli:remote:{tunnelName}",
                         TabTitle = "VS Code",
+                        WorkspaceId = mainWindowViewModel.SelectedWorkspacePane?.Id,
                     },
                     "VS Code remote launch failed",
                     $"Could not open '{url}': {ex.Message}",
@@ -261,7 +265,8 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
 
     private static async Task<SubscribedEntityViewModel?> FindOwningProfileAsync(
         MainWindowViewModel mainWindowViewModel,
-        SubscribedEntityViewModel entityViewModel)
+        SubscribedEntityViewModel entityViewModel,
+        CancellationToken cancellationToken = default)
     {
         if (entityViewModel.IsEntityType("user-computer-profile"))
         {
@@ -281,7 +286,7 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
             return null;
         }
 
-        var entities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync(nameRequests);
+        var entities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync(nameRequests, cancellationToken);
         return entities.FirstOrDefault(e => e.IsEntityType("user-computer-profile"));
     }
 
@@ -313,7 +318,8 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
 
     private static async Task<SubscribedEntityViewModel?> TryFindVsCodeTunnelAsync(
         MainWindowViewModel mainWindowViewModel,
-        SubscribedEntityViewModel owningProfile)
+        SubscribedEntityViewModel owningProfile,
+        CancellationToken cancellationToken = default)
     {
         if (owningProfile.Data is not JsonElement profileData
             || !profileData.TryGetProperty("names", out var namesElement)
@@ -334,25 +340,15 @@ public sealed class OpenInVsCodeShortcutHandler : ShortcutHandler
             .Select(static e => e.GetString()!)
             .ToArray();
 
-        string? userSegment = null;
-        for (int i = 0; i < nameParts.Length - 1; i++)
-        {
-            if (nameParts[i] is "username" or "user-computer-profile")
-            {
-                userSegment = nameParts[i + 1];
-                break;
-            }
-        }
-
-        if (userSegment is null)
+        if (nameParts.Length == 0)
         {
             return null;
         }
 
-        var tunnelName = new EntityName([userSegment, "vscode-tunnel"]);
+        var tunnelName = VsCodeTunnelEntityNaming.BuildTunnelName(new EntityName(nameParts));
         var request = new GetEntityRequest { EntityName = tunnelName };
 
-        var entities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync([request]);
+        var entities = await mainWindowViewModel.EntityBroker.GetEntitiesAsync([request], cancellationToken);
         return entities.FirstOrDefault(e => e.IsEntityType("vscode-tunnel"));
     }
 

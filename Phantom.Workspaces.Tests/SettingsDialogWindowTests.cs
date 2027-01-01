@@ -3,8 +3,10 @@ namespace Phantom.Workspaces.Tests;
 using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
+using Avalonia.VisualTree;
 using Phantom.Workspaces;
 using Phantom.Workspaces.Configuration;
+using Phantom.Workspaces.Services.Updates;
 using Phantom.Workspaces.ViewModels.Configuration;
 
 public sealed class SettingsDialogWindowTests
@@ -14,7 +16,7 @@ public sealed class SettingsDialogWindowTests
     {
         // #1349: a Save-path exception (here, persistence failure) must never reach the dispatcher.
         // The dialog must stay open, remain unsaved, and surface the failure in the in-dialog banner.
-        var tempFile = Path.Combine(Path.GetTempPath(), $"phantom-settings-{Guid.NewGuid():N}.tmp");
+        var tempFile = MainTestStorage.File("phantom-settings", "subject.tmp");
         File.WriteAllText(tempFile, "occupied");
         try
         {
@@ -37,8 +39,83 @@ public sealed class SettingsDialogWindowTests
         }
         finally
         {
-            File.Delete(tempFile);
+            MainTestStorage.RequestCleanup(tempFile);
         }
+    }
+
+    [AvaloniaFact]
+    public void SettingsDialogWindow_UpdateSection_RendersUnavailableMessageAndMode()
+    {
+        var settings = new WorkspacesSettingsViewModel(
+            new ConfigurationPersistenceService("settings-test.json"),
+            new WorkspacesConfiguration { Update = new UpdateSettings { Mode = AutomaticUpdateMode.NotifyOnly } },
+            runningSettings: true,
+            updateUnavailableReason: "Updates not available in this run/build.");
+        settings.SelectedSection = settings.Sections.Single(section => section.Title == "Updates");
+        var window = new SettingsDialogWindow(settings);
+        try
+        {
+            window.Show();
+            window.UpdateLayout();
+
+            Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(),
+                block => block.IsEffectivelyVisible && block.Text?.Contains("run/build", StringComparison.Ordinal) == true);
+            var modeSelector = Assert.Single(window.GetVisualDescendants().OfType<ComboBox>());
+            Assert.Equal(AutomaticUpdateMode.NotifyOnly, ((UpdateModeOption)modeSelector.SelectedItem!).Mode);
+            Assert.True(modeSelector.IsEffectivelyEnabled);
+            Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(),
+                block => block.IsEffectivelyVisible && block.Text == "Check for new releases and notify me.");
+            Assert.False(Assert.Single(window.GetVisualDescendants().OfType<CheckBox>()).IsEffectivelyEnabled);
+            Assert.False(Assert.Single(window.GetVisualDescendants().OfType<Button>(),
+                button => Equals(button.Content, "Check for updates")).IsEffectivelyEnabled);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void SettingsDialogWindow_InstalledUpdateSection_RendersLiveActions()
+    {
+        var settings = new WorkspacesSettingsViewModel(
+            new ConfigurationPersistenceService("settings-test.json"),
+            new WorkspacesConfiguration(),
+            updateController: new LiveController(),
+            runningSettings: true);
+        settings.SelectedSection = settings.Sections.Single(section => section.Title == "Updates");
+        var window = new SettingsDialogWindow(settings);
+        try
+        {
+            window.Show();
+            window.UpdateLayout();
+
+            Assert.True(Assert.Single(window.GetVisualDescendants().OfType<CheckBox>()).IsEffectivelyEnabled);
+            Assert.True(Assert.Single(window.GetVisualDescendants().OfType<Button>(),
+                button => Equals(button.Content, "Check for updates")).IsEffectivelyEnabled);
+            Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(),
+                block => block.IsEffectivelyVisible && block.Text == "1.0.0");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private sealed class LiveController : IUpdateController
+    {
+        public string RunningVersion => "1.0.0";
+        public AutomaticUpdateMode Mode { get; set; }
+        public string? LatestAvailableVersion => null;
+        public bool IsRunAtStartupEnabled => false;
+        public event EventHandler<UpdateAvailability>? UpdateAvailabilityChanged;
+        public Task<UpdateAvailability> CheckForUpdatesAsync(CancellationToken cancellationToken = default)
+        {
+            _ = this.UpdateAvailabilityChanged;
+            return Task.FromResult(UpdateAvailability.None);
+        }
+        public Task DownloadInstallAndRelaunchAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public void SetRunAtStartup(bool enabled) { }
     }
 
     [Fact]
@@ -84,6 +161,16 @@ public sealed class SettingsDialogWindowTests
         var text = ReadAxaml("SettingsDialogWindow.axaml");
 
         Assert.Contains("ColumnDefinitions=\"180,*\"", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RemoteAccessSettingsView_ExposesDevTunnelHostingToggle()
+    {
+        var text = ReadAxaml(Path.Combine("Views", "Configuration", "RemoteAccessSettingsView.axaml"));
+
+        Assert.Contains("Host a dev tunnel from this instance", text, StringComparison.Ordinal);
+        Assert.Contains("IsChecked=\"{Binding HostDevTunnelEnabled}\"", text, StringComparison.Ordinal);
+        Assert.Contains("IsEnabled=\"{Binding HostDevTunnelEnabled}\"", text, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
@@ -12,34 +11,20 @@ using Xunit;
 namespace Phantom.Workspaces.Agent.Gui.WebViewTests;
 
 /// <summary>
-/// End-to-end coverage for issue #1189: verifies that WebView2 accelerator keys posted to the
-/// browser HWND are re-dispatched through the Avalonia routed input pipeline
-/// (<see cref="BrowserAcceleratorBehavior"/>) so that <c>Ctrl+W</c> fires the top-level
-/// <c>CloseActiveTabCommand</c>, Alt-hold reaches <c>DockTabSwitchController</c>, and plain letters
-/// still reach the HTML page. Runs against the real Win32 WebView2 (see <see cref="WebViewAppFixture"/>).
+/// Routing contracts using StubBrowser and BrowserAcceleratorBehavior.Dispatch.
+/// The native application fixture supplies Avalonia routing; these tests do not post OS keys,
+/// host WebView2, or prove that native Find on Page opens.
 /// </summary>
 [Collection(WebViewTestCollection.Name)]
 [Trait("Category", "WebView")]
 public sealed class AgentChatOutputKeyInterceptionWebViewTests
 {
-    private const uint WM_KEYDOWN = 0x0100;
-    private const uint WM_KEYUP = 0x0101;
-    private const uint WM_SYSKEYDOWN = 0x0104;
-    private const uint WM_SYSKEYUP = 0x0105;
-    private const int VK_MENU = 0x12;
-    private const int VK_W = 0x57;
-    private const int VK_1 = 0x31;
-    private const int VK_A = 0x41;
-
     private readonly WebViewAppFixture fixture;
 
     public AgentChatOutputKeyInterceptionWebViewTests(WebViewAppFixture fixture) => this.fixture = fixture;
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern int PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
-
     [Fact]
-    public Task PostWmKeyDownCtrlW_ToWebView2Hwnd_InvokesCloseActiveTabCommand()
+    public Task Routing_CtrlW_InvokesCloseActiveTabCommand()
         => this.fixture.InvokeAsync(async () =>
         {
             // Simulates a Ctrl+W accelerator arriving at the browser via the AcceleratorKeyPressed
@@ -60,7 +45,7 @@ public sealed class AgentChatOutputKeyInterceptionWebViewTests
         });
 
     [Fact]
-    public Task PostWmSysKeyDownAltHold_ToWebView2Hwnd_ShowsTabSwitchOverlay()
+    public Task Routing_AltHold_ShowsTabSwitchOverlay()
         => this.fixture.InvokeAsync(async () =>
         {
             var (control, browser, window, _) = CreateHarness();
@@ -86,7 +71,7 @@ public sealed class AgentChatOutputKeyInterceptionWebViewTests
         });
 
     [Fact]
-    public Task PostWmSysKeyUpAlt_ToWebView2Hwnd_HidesTabSwitchOverlay()
+    public Task Routing_AltRelease_HidesTabSwitchOverlay()
         => this.fixture.InvokeAsync(async () =>
         {
             var (control, browser, window, _) = CreateHarness();
@@ -114,7 +99,7 @@ public sealed class AgentChatOutputKeyInterceptionWebViewTests
         });
 
     [Fact]
-    public Task PostWmSysKeyDownAltN_ToWebView2Hwnd_SwitchesTab()
+    public Task Routing_AltN_SwitchesTab()
         => this.fixture.InvokeAsync(async () =>
         {
             var (control, browser, window, _) = CreateHarness();
@@ -143,7 +128,7 @@ public sealed class AgentChatOutputKeyInterceptionWebViewTests
         });
 
     [Fact]
-    public Task PostWmKeyDownPlainLetter_ToWebView2HwndWithTextInputFocused_ReachesHtmlPage()
+    public Task Routing_UnboundPlainLetter_RemainsUnhandled()
         => this.fixture.InvokeAsync(async () =>
         {
             // A plain letter must not be "stolen" by the routed re-dispatch: no listener sets
@@ -164,11 +149,11 @@ public sealed class AgentChatOutputKeyInterceptionWebViewTests
         });
 
     [Fact]
-    public Task PostWmKeyDownCtrlF_ToWebView2HwndWithNonCapturedCtrlF_ReachesHtmlPage()
+    public Task Routing_ExcludedCtrlF_BypassesGlobalEntityFindAndRemainsUnhandled()
         => this.fixture.InvokeAsync(async () =>
         {
             // With Ctrl+F declared non-captured on the browser host (issue #1255), the accelerator
-            // is left for the WebView2 page's in-page find: the routed re-dispatch and ancestor
+            // remains unhandled: the routed re-dispatch and ancestor
             // KeyBinding walk are skipped, so the app's global find binding never fires and the COM
             // args stay unhandled (put_Handled is not called).
             var (control, browser, window, findCount) = CreateHarness(bindings: (Key.F, KeyModifiers.Control));
@@ -190,7 +175,7 @@ public sealed class AgentChatOutputKeyInterceptionWebViewTests
         });
 
     [Fact]
-    public Task PostWmKeyDownCtrlF_ToMainWindowOutsideWebView_StillOpensGlobalEntityFind()
+    public Task Routing_NonExcludedCtrlF_StillInvokesGlobalEntityFindBinding()
         => this.fixture.InvokeAsync(async () =>
         {
             // Regression guard: a web view that does NOT exempt Ctrl+F still forwards it to the

@@ -13,11 +13,14 @@ namespace Phantom.Workspaces.Llm.SlashCommands;
 /// </summary>
 internal interface IModelSlashCommandClient
 {
+    /// <summary>Raised after the active model changes successfully.</summary>
+    event EventHandler? ModelChanged;
+
     /// <summary>The currently active model identifier.</summary>
     string ModelId { get; }
 
-    /// <summary>Changes the active model for this client.</summary>
-    void SetModelId(string modelId);
+    /// <summary>Changes the active model for this client, retuning the live session in place.</summary>
+    Task SetModelIdAsync(string modelId, CancellationToken cancellationToken);
 
     /// <summary>Returns the models available from the Copilot backend.</summary>
     Task<IReadOnlyList<ModelInfo>> ListModelsAsync(CancellationToken cancellationToken);
