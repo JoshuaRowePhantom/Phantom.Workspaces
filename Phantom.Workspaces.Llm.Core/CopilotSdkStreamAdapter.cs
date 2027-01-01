@@ -3,6 +3,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 
@@ -134,12 +135,45 @@ public static class CopilotSdkStreamAdapter
         ArgumentNullException.ThrowIfNull(events);
         logger ??= NullLogger.Instance;
         var reportedTypes = new HashSet<Type>();
+        // Each translation owns one streaming request, which can contain several SDK loop turns.
+        string? activeRootTurnId = null;
+        var rootText = new Dictionary<string, RootMessageCoverage>(StringComparer.Ordinal);
+        var earlierRootMessageIds = new HashSet<string>(StringComparer.Ordinal);
+        RootMessageCoverage? lastRootText = null;
 
         await foreach (var sessionEvent in events.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
+            if (string.IsNullOrEmpty(sessionEvent.AgentId)
+                && sessionEvent is ToolExecutionStartEvent or ToolExecutionCompleteEvent or AssistantReasoningDeltaEvent)
+                lastRootText = null;
+
             switch (sessionEvent)
             {
+                case AssistantTurnStartEvent { Data.TurnId: { Length: > 0 } turnId } start
+                    when string.IsNullOrEmpty(start.AgentId):
+                    if (activeRootTurnId != turnId)
+                    {
+                        earlierRootMessageIds.UnionWith(rootText.Keys.Where(static id => id.Length > 0));
+                        rootText.Clear();
+                        activeRootTurnId = turnId;
+                        lastRootText = null;
+                    }
+                    break;
+
                 case AssistantMessageDeltaEvent delta when !string.IsNullOrEmpty(delta.Data?.DeltaContent):
+                    if (string.IsNullOrEmpty(delta.AgentId))
+                    {
+                        var id = delta.Data.MessageId ?? string.Empty;
+                        if (earlierRootMessageIds.Contains(id))
+                            break;
+                        if (!rootText.TryGetValue(id, out var coverage))
+                            rootText.Add(id, coverage = new());
+                        if (coverage.FinalSeen)
+                            break;
+                        coverage.Text.Append(delta.Data.DeltaContent);
+                        lastRootText = coverage;
+                    }
+                    // Do not change downstream message grouping; native IDs are reconciliation keys.
                     yield return new ChatResponseUpdate
                     {
                         Role = ChatRole.Assistant,
@@ -147,9 +181,55 @@ public static class CopilotSdkStreamAdapter
                     };
                     break;
 
+                case AssistantMessageEvent rootFinal when string.IsNullOrEmpty(rootFinal.AgentId)
+                                                          && !string.IsNullOrEmpty(rootFinal.Data?.Content):
+                    var rootId = rootFinal.Data.MessageId ?? string.Empty;
+                    if ((activeRootTurnId is not null && rootFinal.Data.TurnId is { Length: > 0 } finalTurnId
+                        && activeRootTurnId != finalTurnId) || earlierRootMessageIds.Contains(rootId))
+                        break;
+
+                    if (!rootText.TryGetValue(rootId, out var rootCoverage))
+                    {
+                        // Without a shared native ID, don't assume the final is unrelated to
+                        // already emitted text or risk appending a second copy.
+                        if (rootId.Length == 0 ? rootText.Count != 0 : rootText.ContainsKey(string.Empty))
+                        {
+                            logger.LogDebug("Skipped Copilot root final text with ambiguous message identity.");
+                            break;
+                        }
+                        rootText.Add(rootId, rootCoverage = new());
+                    }
+
+                    var finalText = rootFinal.Data.Content;
+                    if (!rootCoverage.CoversPrefixOf(finalText))
+                    {
+                        // Live output and storage are append-only here. Keep the emitted text
+                        // until an identity-preserving replacement can update both consumers.
+                        logger.LogWarning("Copilot root final is not a prefix extension; retained streamed text. Replacement is not supported.");
+                        break;
+                    }
+
+                    var suffix = finalText[rootCoverage.Text.Length..];
+                    if (suffix.Length > 0 && rootCoverage.Text.Length > 0 && lastRootText != rootCoverage)
+                    {
+                        logger.LogWarning("Copilot root final extends earlier text after intervening output; retained streamed text. Replacement is not supported.");
+                        break;
+                    }
+                    rootCoverage.Text.Append(suffix);
+                    rootCoverage.FinalSeen = true;
+                    if (suffix.Length > 0)
+                    {
+                        lastRootText = rootCoverage;
+                        yield return new ChatResponseUpdate
+                        {
+                            Role = ChatRole.Assistant,
+                            Contents = [new TextContent(suffix)],
+                        };
+                    }
+                    break;
+
                 // Copilot CLI 1.0.83 emits child output as a final assistant.message event rather
-                // than assistant.message_delta events. Root messages are excluded because their
-                // text has already streamed through the delta path.
+                // than assistant.message_delta events. Child content remains child-owned.
                 case AssistantMessageEvent message when !string.IsNullOrEmpty(message.AgentId)
                                                         && !string.IsNullOrEmpty(message.Data?.Content):
                     var finalContent = Tag(new TextContent(message.Data.Content), message.AgentId);
@@ -415,6 +495,26 @@ public static class CopilotSdkStreamAdapter
                     }
                     break;
             }
+        }
+    }
+
+    private sealed class RootMessageCoverage
+    {
+        internal StringBuilder Text { get; } = new();
+        internal bool FinalSeen { get; set; }
+
+        internal bool CoversPrefixOf(string final)
+        {
+            if (final.Length < this.Text.Length)
+                return false;
+            var remaining = final.AsSpan();
+            foreach (var chunk in this.Text.GetChunks())
+            {
+                if (!remaining.StartsWith(chunk.Span, StringComparison.Ordinal))
+                    return false;
+                remaining = remaining[chunk.Length..];
+            }
+            return true;
         }
     }
 

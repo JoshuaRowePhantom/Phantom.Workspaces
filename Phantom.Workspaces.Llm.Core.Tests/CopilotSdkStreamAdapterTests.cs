@@ -131,12 +131,21 @@ public sealed class CopilotSdkStreamAdapterTests
         return updates;
     }
 
-    private static AssistantMessageDeltaEvent DeltaEvent(string agentId, string text) =>
+    private static AssistantMessageDeltaEvent DeltaEvent(string agentId, string text, string messageId = "msg-1") =>
         new AssistantMessageDeltaEvent
         {
             AgentId = agentId,
-            Data = new AssistantMessageDeltaData { DeltaContent = text, MessageId = "msg-1" },
+            Data = new AssistantMessageDeltaData { DeltaContent = text, MessageId = messageId },
         };
+
+    private static AssistantMessageEvent RootFinal(string text, string messageId = "msg-1", string? turnId = null) =>
+        new() { Data = new AssistantMessageData { Content = text, MessageId = messageId, TurnId = turnId } };
+
+    private static AssistantTurnStartEvent StartTurn(string turnId, string? agentId = null) =>
+        new() { AgentId = agentId, Data = new AssistantTurnStartData { TurnId = turnId } };
+
+    private static IEnumerable<string> TextUpdates(IEnumerable<ChatResponseUpdate> updates)
+        => updates.SelectMany(update => update.Contents).Cast<TextContent>().Select(text => text.Text);
 
     [Fact]
     public async Task TranslateCopilotSdkSessionEvents_RootAssistantDelta_YieldsUntaggedTextContent()
@@ -186,17 +195,53 @@ public sealed class CopilotSdkStreamAdapterTests
     [Fact]
     public async Task TranslateCopilotSdkSessionEvents_RootAssistantMessage_DoesNotDuplicateStreamedText()
     {
-        var updates = await TranslateAsync(new AssistantMessageEvent
-        {
-            AgentId = string.Empty,
-            Data = new AssistantMessageData
-            {
-                Content = "already emitted as deltas",
-                MessageId = "message-1",
-            },
-        });
+        var updates = await TranslateAsync(DeltaEvent(string.Empty, "already "),
+            DeltaEvent(string.Empty, "streamed"), RootFinal("already streamed"));
 
-        Assert.Empty(updates);
+        Assert.Equal(["already ", "streamed"], TextUpdates(updates));
+    }
+
+    [Fact]
+    public async Task RootFinal_RecoversFinalOnlyTextAndOnlyTheMissingSuffixPerMessage()
+    {
+        var updates = await TranslateAsync(DeltaEvent(string.Empty, "first "),
+            RootFinal("first reply"), RootFinal("first reply"),
+            RootFinal("another message", "msg-2"), RootFinal("another message", "msg-2"));
+
+        Assert.Equal(["first ", "reply", "another message"], TextUpdates(updates));
+    }
+
+    [Fact]
+    public async Task RootFinal_DoesNotAppendAnEarlierMessagesSuffixAfterInterveningText()
+    {
+        var updates = await TranslateAsync(DeltaEvent(string.Empty, "first "),
+            DeltaEvent(string.Empty, "second ", "msg-2"), RootFinal("first reply"),
+            RootFinal("second reply", "msg-2"));
+
+        Assert.Equal(["first ", "second ", "reply"], TextUpdates(updates));
+    }
+
+    [Fact]
+    public async Task RootFinal_UsesTheActiveRootTurnAndIgnoresLateOldFrames()
+    {
+        var updates = await TranslateAsync(StartTurn("old"), DeltaEvent(string.Empty, "old prefix", "old-msg"),
+            StartTurn("current"), DeltaEvent(string.Empty, "current ", "current-msg"),
+            StartTurn("child-turn", "child"),
+            RootFinal("old tail", "old-msg"), RootFinal("old final only", "unseen", "old"),
+            DeltaEvent(string.Empty, "late old delta", "old-msg"),
+            RootFinal("current reply", "current-msg", "current"));
+
+        Assert.Equal(["old prefix", "current ", "reply"], TextUpdates(updates));
+        Assert.Equal(["fresh"], TextUpdates(await TranslateAsync(RootFinal("fresh", "old-msg"))));
+    }
+
+    [Fact]
+    public async Task RootFinal_NonPrefixRewriteRetainsEmittedTextAndTheStreamContinues()
+    {
+        var updates = await TranslateAsync(DeltaEvent(string.Empty, "original"),
+            RootFinal("replacement"), RootFinal("other reply", "msg-2"));
+
+        Assert.Equal(["original", "other reply"], TextUpdates(updates));
     }
 
     [Fact]
