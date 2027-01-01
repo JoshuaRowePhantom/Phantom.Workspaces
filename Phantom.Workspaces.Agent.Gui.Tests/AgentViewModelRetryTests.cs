@@ -397,20 +397,20 @@ public sealed class AgentViewModelRetryTests
         await completed.Task.WaitAsync(CancellationToken.None);
         Assert.Empty(local.RunningItems);
 
-        var noteAdded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        ((System.Collections.Specialized.INotifyCollectionChanged)local.History).CollectionChanged += (_, _) =>
+        const string noteText = "usable-after-remote-interrupt";
+        var noteAdded = new TaskCompletionSource<AgentChatHistoryItem>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((System.Collections.Specialized.INotifyCollectionChanged)local.History).CollectionChanged += (_, change) =>
         {
-            if (local.History.Any(item => item.Contents.OfType<Microsoft.Extensions.AI.TextContent>()
-                .Any(content => content.Text == "usable-after-remote-interrupt")))
+            var note = change.NewItems?.OfType<AgentChatHistoryItem>().FirstOrDefault(
+                item => item.Contents.OfType<TextContent>().Any(content => content.Text == noteText));
+            if (note is not null)
             {
-                noteAdded.TrySetResult();
+                noteAdded.TrySetResult(note);
             }
         };
-        local.EnqueueSystemNote("usable-after-remote-interrupt");
-        await noteAdded.Task.WaitAsync(CancellationToken.None);
-        Assert.Contains(local.History,
-            item => item.Contents.OfType<Microsoft.Extensions.AI.TextContent>()
-                .Any(content => content.Text == "usable-after-remote-interrupt"));
+        local.EnqueueSystemNote(noteText);
+        var addedNote = await noteAdded.Task.WaitAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(AgentChatHistoryItem.DiagnosticChatRole, addedNote.Role);
     }
 
     [Fact]
