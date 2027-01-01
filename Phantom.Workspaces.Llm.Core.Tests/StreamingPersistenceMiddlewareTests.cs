@@ -466,20 +466,123 @@ public class StreamingPersistenceMiddlewareTests
 
         try
         {
-            // Next iteration respects cancellationToken in StaticChatClient and throws.
-            await enumerator.MoveNextAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await enumerator.MoveNextAsync());
         }
-        catch (OperationCanceledException) { }
         finally
         {
             await enumerator.DisposeAsync();
         }
 
-        // message[0] (FunctionCallContent) is still in the store: CancellationToken.None means
-        // StoreAsync cannot be aborted retroactively by the consumer's cancellation token.
-        Assert.Single(spyStore.StoredMessages);
+        // The stable call remains durable and cleanup stores only the already accepted result.
+        Assert.Equal(2, spyStore.StoreCallCount);
         Assert.Equal(ChatRole.Assistant, spyStore.StoredMessages[0].Role);
         Assert.Contains(spyStore.StoredMessages[0].Contents, c => c is FunctionCallContent fc && fc.CallId == "c0");
+        Assert.Equal("result", Assert.IsType<FunctionResultContent>(
+            Assert.Single(spyStore.StoredMessages[1].Contents)).Result);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EarlyDisposal_FlushesAcceptedTailOffForegroundWithoutAnotherPull(bool cancel)
+    {
+        using var pump = new AgentChatForegroundContextTests.SingleThreadPump(installSynchronizationContext: true);
+        await pump.PostAsync(async () =>
+        {
+            var store = new SpyAgentPersistenceStore
+            {
+                AfterStore = (_, token) =>
+                {
+                    Assert.Null(SynchronizationContext.Current);
+                    Assert.False(token.CanBeCanceled);
+                },
+            };
+            var (middleware, _) = CreateMiddleware(store,
+                [MakeUpdate("accepted"), MakeUpdate("must not pull", "stop")]);
+            using var cts = new CancellationTokenSource();
+            await using (var reader = middleware.GetStreamingResponseAsync([], cancellationToken: cts.Token).GetAsyncEnumerator())
+            {
+                Assert.True(await reader.MoveNextAsync());
+                Assert.Empty(store.StoredMessages);
+                if (cancel) await cts.CancelAsync();
+            }
+            Assert.Equal("accepted", GetText(Assert.Single(store.StoredMessages)));
+            Assert.Equal(1, middleware.AcceptedUpdates);
+            return true;
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ProviderFault_FlushesAcceptedTailAndPreservesPrimaryFailure(bool committedThenFailed, bool disposeFails)
+    {
+        var providerFailure = new InvalidOperationException("provider");
+        var appendFailure = new IOException("append reported failure after commit");
+        var disposalFailure = new IOException("provider disposal");
+        var store = new SpyAgentPersistenceStore
+        {
+            AfterStore = (request, _) =>
+            {
+                if (committedThenFailed && GetText(Assert.Single(request.NewMessages!)) == "tail")
+                    throw appendFailure;
+            },
+        };
+        var provider = CreateProvider(store);
+        var inner = new FaultingTailChatClient(
+            [new() { MessageId = "stable", Contents = [new TextContent("stable")] },
+             new() { MessageId = "tail", Contents = [new TextContent("tail")] }], providerFailure,
+             disposeFails ? disposalFailure : null);
+        var middleware = new StreamingPersistenceMiddleware(inner, provider, store);
+        var session = CreateSession(provider);
+        middleware.SetCurrentSession(session);
+
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => ConsumeAsync(middleware, session));
+        Assert.Same(providerFailure, thrown);
+        var cleanup = thrown.Data[StreamingPersistenceMiddleware.SecondaryCleanupExceptionDataKey];
+        if (committedThenFailed && disposeFails)
+            Assert.Equal<Exception>([appendFailure, disposalFailure], Assert.IsType<AggregateException>(cleanup).InnerExceptions);
+        else
+            Assert.Same(committedThenFailed ? appendFailure : disposeFails ? disposalFailure : null, cleanup);
+        Assert.Equal(["stable", "tail"], store.StoredMessages.Select(GetText));
+        Assert.Equal(2, store.StoreCallCount);
+    }
+
+    [Fact]
+    public async Task FailedBoundaryAppend_IsNotRetriedAndLaterMessageIsNotWrittenOutOfOrder()
+    {
+        var failure = new IOException("uncertain append");
+        var store = new SpyAgentPersistenceStore { AfterStore = (_, _) => throw failure };
+        var (middleware, session) = CreateMiddleware(store,
+            [new() { MessageId = "one", Contents = [new TextContent("first")] },
+             new() { MessageId = "two", Contents = [new TextContent("second")] }]);
+
+        Assert.Same(failure, await Assert.ThrowsAsync<IOException>(() => ConsumeAsync(middleware, session)));
+        Assert.Equal("first", GetText(Assert.Single(store.StoredMessages)));
+        Assert.Equal(1, store.StoreCallCount);
+    }
+
+    [Fact]
+    public async Task EarlyDisposal_AfterTerminalReopen_WritesOnlyTheUncommittedSuffix()
+    {
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, _) = CreateMiddleware(store,
+            [new() { Role = ChatRole.Tool, MessageId = "tool", Contents = [new TextContent("first")], FinishReason = ChatFinishReason.Stop },
+             new() { Contents = [new TextContent(" suffix")] }]);
+        await using (var reader = middleware.GetStreamingResponseAsync([]).GetAsyncEnumerator())
+        {
+            Assert.True(await reader.MoveNextAsync());
+            Assert.True(await reader.MoveNextAsync());
+            Assert.Single(store.StoredMessages);
+        }
+        Assert.Equal(["first", " suffix"], store.StoredMessages.Select(GetText));
+        Assert.All(store.StoredMessages, message =>
+        {
+            Assert.Equal("tool", message.MessageId);
+            Assert.Equal(ChatRole.Tool, message.Role);
+        });
     }
 
     [Fact]
@@ -767,6 +870,7 @@ public class StreamingPersistenceMiddlewareTests
         private readonly List<PersistedAgent> storedAgents = [];
 
         public int StoreCallCount { get; private set; }
+        public Action<StoreRequestAgent, CancellationToken>? AfterStore { get; init; }
 
         public IReadOnlyList<ChatMessage> StoredMessages => this.storedMessages;
 
@@ -781,6 +885,7 @@ public class StreamingPersistenceMiddlewareTests
                 this.storedMessages.AddRange(request.NewMessages);
             }
 
+            this.AfterStore?.Invoke(request, cancellationToken);
             return ValueTask.CompletedTask;
         }
 
@@ -824,6 +929,24 @@ public class StreamingPersistenceMiddlewareTests
         public object? GetService(Type serviceType, object? serviceKey = null)
             => serviceType == typeof(IChatClient) ? this : null;
 
+        public void Dispose() { }
+    }
+
+    private sealed class FaultingTailChatClient(ChatResponseUpdate[] updates, Exception failure, Exception? disposalFailure)
+        : IChatClient, IAsyncEnumerable<ChatResponseUpdate>, IAsyncEnumerator<ChatResponseUpdate>
+    {
+        private int index = -1;
+        public ChatResponseUpdate Current => updates[this.index];
+        public ValueTask<bool> MoveNextAsync() => ++this.index < updates.Length
+            ? ValueTask.FromResult(true) : ValueTask.FromException<bool>(failure);
+        public ValueTask DisposeAsync() => disposalFailure is null ? ValueTask.CompletedTask : ValueTask.FromException(disposalFailure);
+        public IAsyncEnumerator<ChatResponseUpdate> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) => this;
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
     }
 
