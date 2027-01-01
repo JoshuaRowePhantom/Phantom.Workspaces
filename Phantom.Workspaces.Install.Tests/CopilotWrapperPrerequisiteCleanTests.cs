@@ -428,6 +428,7 @@ internal sealed class CacheCleanFixture : IDisposable
                 Path.Combine("Phantom.Workspaces.Install.Tests",
                     "Phantom.Workspaces.Install.Tests.csproj"),
                 "-target:PrepareCopilotWrapperTestPrerequisite", "-nologo", "/nodeReuse:false",
+                $"-p:TestStorageHostBinaryLocation={typeof(CacheCleanFixture).Assembly.Location}",
                 $"-p:BaseIntermediateOutputPath=obj\\{name}\\",
                 $"-p:BaseOutputPath=bin\\{name}\\"
             ]);
