@@ -3378,15 +3378,24 @@ public sealed class ChatOutputHtmlModelTests
             DisplayNameOverride = "test",
         });
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void CheckCompletion()
+        var runningItems = (System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems;
+        void OnRunningItemsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
         {
-            if (chat.History.Count >= 6 && chat.RunningItems.Count == 0) completed.TrySetResult();
+            if (chat.RunningItems.Count == 0) completed.TrySetResult();
         }
-        ((System.Collections.Specialized.INotifyCollectionChanged)chat.History).CollectionChanged += (_, _) => CheckCompletion();
-        ((System.Collections.Specialized.INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, _) => CheckCompletion();
-        chat.EnqueueUserMessage("run two tools");
-        CheckCompletion();
-        await completed.Task;
+        runningItems.CollectionChanged += OnRunningItemsChanged;
+        try
+        {
+            chat.EnqueueUserMessage("run two tools");
+            await completed.Task;
+        }
+        finally
+        {
+            runningItems.CollectionChanged -= OnRunningItemsChanged;
+        }
+        // The waiting assistant placeholder belongs only to the running view, not history.
+        Assert.Equal([ChatRole.User, ChatRole.Assistant, ChatRole.Tool, ChatRole.Assistant, ChatRole.Tool],
+            chat.History.Select(item => item.Role));
 
         var liveSink = new RecordingSink();
         using var live = new ChatOutputHtmlModel(new ObservableCollection<AgentChatHistoryItem>(chat.History),

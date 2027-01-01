@@ -116,7 +116,7 @@ public class AgentChatPersistenceIntegrationTests
             new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new FunctionCallContent("c0", "tool", null)] });
         stream.EnqueueUpdate(
             new ChatResponseUpdate { Role = ChatRole.Tool, Contents = [new FunctionResultContent("c0", "r0")] });
-        stream.EnqueueUpdate(
+        var blocked = stream.EnqueueUpdate(
             new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new TextContent("after")], FinishReason = ChatFinishReason.Stop },
             isReady: false);
         stream.Complete(isReady: false);
@@ -131,8 +131,8 @@ public class AgentChatPersistenceIntegrationTests
 
         chat.EnqueueUserMessage("hi");
 
-        // Wait until FC and FR are both promoted to History (user + FC + FR = 3 items).
-        await WaitForHistoryCountAsync(chat.History, 3, "user + FC + FR promoted");
+        await blocked.WaitForClaimedAsync();
+        await WaitForHistoryCountAsync(chat.History, 2, "user + stable function call");
 
         await chat.InterruptAsync(CancellationToken.None);
 
@@ -179,7 +179,7 @@ public class AgentChatPersistenceIntegrationTests
             isReady: false);
         stream.Complete();
 
-        var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
+        await using var chat = await AgentChat.CreateAsync(new InternalCreateAgentChatRequest
         {
             AgentDefinition = AgentDefinitionLoader.LoadAgentFromJson(DefaultAgentDefinitionJson),
             ConfiguredStore = store,
@@ -188,13 +188,22 @@ public class AgentChatPersistenceIntegrationTests
             TimeProvider = frozenDomainTime,
             DisposalTimeProvider = frozenDisposalTime,
         });
-        chat.EnqueueUserMessage("hi");
-        await terminal.WaitForClaimedAsync();
-        await WaitForHistoryCountAsync(chat.History, 3, "user + function call + function result");
-
-        var disposal = chat.DisposeAsync().AsTask();
-        Assert.False(disposal.IsCompleted);
-        terminal.MarkReady();
+        Task disposal;
+        try
+        {
+            chat.EnqueueUserMessage("hi");
+            await terminal.WaitForClaimedAsync();
+            // The pending result is still open. The durable-before-yield call is the checkpoint.
+            await WaitForHistoryCountAsync(chat.History, 2, "user + stable function call");
+            Assert.DoesNotContain(chat.History, item => item.Role == ChatRole.Tool);
+            disposal = chat.DisposeAsync().AsTask();
+            Assert.False(disposal.IsCompleted);
+        }
+        finally
+        {
+            // Never leave disposal waiting on the provider gate with the drain clock frozen.
+            terminal.MarkReady();
+        }
         await disposal;
 
         var messages = await store.ReadMessagesAsync(

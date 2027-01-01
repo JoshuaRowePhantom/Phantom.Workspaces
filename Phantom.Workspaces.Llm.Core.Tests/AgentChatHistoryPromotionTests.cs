@@ -7,6 +7,162 @@ namespace Phantom.Workspaces.Llm.Tests;
 
 public class AgentChatHistoryPromotionTests
 {
+    [Theory]
+    [InlineData(64)]
+    [InlineData(128)]
+    public async Task ProviderPull_GrowingMessageVisitsEachInputOnceAndKeepsPublishedSnapshots(int count)
+    {
+        using var pump = new SingleThreadPump(installSynchronizationContext: true);
+        await pump.PostAsync(async () =>
+        {
+            var client = new DeterministicTestChatClient();
+            var stream = client.EnqueueStreamingResponse(isReady: false);
+            await using var chat = await CreateChatAsync(client,
+                new SynchronizationContextTaskScheduler(SynchronizationContext.Current!));
+            var observed = Enumerable.Range(0, count).Select(_ =>
+                new TaskCompletionSource<AgentChatHistoryItem>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+            ((INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, change) =>
+            {
+                if (change.NewItems is null) return;
+                foreach (AgentChatRunningItem run in change.NewItems)
+                    run.Items.CollectionChanged += (_, _) =>
+                    {
+                        if (run.Items.Count == 1 && run.Items[0].Contents.Count is > 0 and var size && size <= count)
+                            observed[size - 1].TrySetResult(run.Items[0]);
+                    };
+            };
+            var args = Enumerable.Range(0, count).Select(index =>
+                new Dictionary<string, object?> { ["index"] = index }).ToArray();
+            var updates = args.Select((value, index) => stream.EnqueueUpdate(new ChatResponseUpdate
+            {
+                Role = ChatRole.Assistant,
+                MessageId = "growing",
+                Contents = [new FunctionCallContent($"call-{index}", "tool", value)],
+            }, isReady: false)).ToArray();
+            var eof = stream.Complete(isReady: false);
+            chat.EnqueueUserMessage("hi");
+            stream.MarkReady();
+            for (var i = 0; i < count; i++)
+            {
+                updates[i].MarkReady();
+                await observed[i].Task.WaitAsync(TimeSpan.FromSeconds(10));
+                args[i]["index"] = -1;
+            }
+            Assert.Single(chat.History);
+            Assert.Equal(count, chat.StreamingAcceptedUpdates);
+            Assert.Equal(count, chat.StreamingContentVisits);
+            Assert.Equal(0, Assert.IsType<FunctionCallContent>(Assert.Single((await observed[0].Task).Contents)).Arguments!["index"]);
+            eof.MarkReady();
+            await WaitForRunningItemsEmptyAsync(chat.RunningItems);
+            Assert.Equal(2, chat.History.Count);
+            var calls = chat.History[1].Contents.Cast<FunctionCallContent>().ToArray();
+            Assert.Equal(Enumerable.Range(0, count).Select(i => $"call-{i}"), calls.Select(call => call.CallId));
+            Assert.Equal(Enumerable.Range(0, count).Cast<object>(), calls.Select(call => call.Arguments!["index"]));
+            return true;
+        });
+    }
+
+    [Fact]
+    public async Task ProviderPull_ReusePlaceholderWithoutPromotingAnOpenResult_ThenDrainInOrder()
+    {
+        using var pump = new SingleThreadPump(installSynchronizationContext: true);
+        await pump.PostAsync(async () =>
+        {
+            var client = new DeterministicTestChatClient();
+            var stream = client.EnqueueStreamingResponse(isReady: false);
+            await using var chat = await CreateChatAsync(client,
+                new SynchronizationContextTaskScheduler(SynchronizationContext.Current!));
+            stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, [new FunctionCallContent("a", "tool")]));
+            stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Tool, [new FunctionResultContent("b", "B")])
+                { MessageId = "results" });
+            var second = stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Tool, [new FunctionResultContent("a", "A")])
+                { MessageId = "results" }, isReady: false);
+            var finish = stream.EnqueueUpdate(new ChatResponseUpdate { FinishReason = ChatFinishReason.Stop }, isReady: false);
+            var eof = stream.Complete(isReady: false);
+            chat.EnqueueUserMessage("hi");
+            stream.MarkReady();
+            await WaitForRunningItemCountAsync(chat.RunningItems, 1, "active run");
+            var running = chat.RunningItems[0].Items;
+            await WaitForRunningItemCountAsync(running, 3, "tool result and placeholder");
+            var originalResult = running[1];
+            var placeholder = running[2];
+            var extended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            running.CollectionChanged += (_, _) =>
+            {
+                if (running.Count == 3 && running[1].Contents.Count == 2) extended.TrySetResult();
+            };
+            second.MarkReady();
+            await extended.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Same(placeholder, running[2]);
+            Assert.Empty(placeholder.Contents);
+            Assert.Single(originalResult.Contents);
+            Assert.Equal(2, chat.History.Count);
+            Assert.Same(running[0], chat.History[1]);
+            finish.MarkReady();
+            await WaitForRunningItemCountAsync(running, 2, "metadata-only terminal retires placeholder");
+            eof.MarkReady();
+            await WaitForRunningItemsEmptyAsync(chat.RunningItems);
+            Assert.Equal([ChatRole.User, ChatRole.Assistant, ChatRole.Tool], chat.History.Select(item => item.Role));
+            Assert.Equal(["b", "a"], chat.History[2].Contents.Cast<FunctionResultContent>().Select(result => result.CallId));
+            Assert.Equal(4, chat.StreamingAcceptedUpdates);
+            Assert.Equal(3, chat.StreamingContentVisits);
+            return true;
+        });
+    }
+
+    [Fact]
+    public async Task ProviderPull_SteeringSplitsOtherwiseMatchingUpdatesInHistoryOrder()
+    {
+        using var pump = new SingleThreadPump(installSynchronizationContext: true);
+        await pump.PostAsync(async () =>
+        {
+            var client = new DeterministicTestChatClient();
+            var queue = new AgentInputQueueManager();
+            var middleware = new ToolResultSteeringMiddleware(client, queue);
+            var stream = client.EnqueueStreamingResponse(isReady: false);
+            await using var chat = await CreateChatAsync(middleware,
+                new SynchronizationContextTaskScheduler(SynchronizationContext.Current!));
+            var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<ChatResponse>? lateSteering = null;
+            ((INotifyCollectionChanged)chat.RunningItems).CollectionChanged += (_, change) =>
+            {
+                if (change.NewItems is null) return;
+                foreach (AgentChatRunningItem run in change.NewItems)
+                    run.Items.CollectionChanged += (_, _) =>
+                    {
+                        if (run.Items.Count == 1 && GetText(run.Items[0]) == "before") first.TrySetResult();
+                        if (run.Items.Count == 0 && lateSteering is null)
+                        {
+                            queue.Enqueue(queue.ImmediateQueue,
+                                [new AgentInputItem { Messages = [new ChatMessage(ChatRole.User, "late")] }]);
+                            client.EnqueueResponse(new ChatResponse());
+                            lateSteering = middleware.GetResponseAsync(
+                                [new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call", "result")])]);
+                        }
+                    };
+            };
+            stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "before") { MessageId = "same" });
+            var second = stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "after")
+                { MessageId = "same", FinishReason = ChatFinishReason.Stop }, isReady: false);
+            var eof = stream.Complete(isReady: false);
+            chat.EnqueueUserMessage("hi");
+            stream.MarkReady();
+            await first.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            queue.Enqueue(queue.ImmediateQueue,
+                [new AgentInputItem { Messages = [new ChatMessage(ChatRole.User, "steer")] }]);
+            client.EnqueueResponse(new ChatResponse());
+            await middleware.GetResponseAsync(
+                [new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call", "result")])]);
+            second.MarkReady();
+            eof.MarkReady();
+            await WaitForRunningItemsEmptyAsync(chat.RunningItems);
+            Assert.NotNull(lateSteering);
+            await lateSteering;
+            Assert.Equal(["hi", "before", "steer", "after", "late"], chat.History.Select(GetText));
+            return true;
+        });
+    }
+
     private const string DefaultAgentDefinitionJson =
         """
         {
@@ -63,11 +219,7 @@ public class AgentChatHistoryPromotionTests
         //   update[1]: tool FunctionResultContent  → message[1]   (creates role boundary)
         //   update[2]: assistant text "msg-two"    → message[2]   (finish reason, GATED)
         //
-        // After update[0]+update[1] arrive (both ready), CoalesceAsync sees a tool-result as the
-        // last update, so it appends a blank assistant placeholder. This produces three items:
-        //   [assistant "msg-one", tool-result, blank-placeholder]
-        //   stableCount = max(0, 3-1) = 2 → both message[0] and message[1] are promoted to History
-        //   while the blank placeholder remains the active tail in the running item.
+        // The assistant message is stable when the result arrives; the open result is not.
         var client = new DeterministicTestChatClient();
         var stream = client.EnqueueStreamingResponse(isReady: false);
 
@@ -88,15 +240,11 @@ public class AgentChatHistoryPromotionTests
         stream.MarkReady();
         chat.EnqueueUserMessage("hi");
 
-        // Wait for user + "msg-one" + tool-result to appear in History.
-        // Both are stable (the blank placeholder is the active tail), so they are promoted
-        // together mid-stream before update[2] (gated) has arrived.
-        await WaitForHistoryCountAsync(chat.History, 3, "user + first two messages in history");
+        await WaitForHistoryCountAsync(chat.History, 2, "user + first stable message in history");
 
-        Assert.Equal(3, chat.History.Count);
+        Assert.Equal(2, chat.History.Count);
         Assert.Equal(ChatRole.Assistant, chat.History[1].Role);
         Assert.Equal("msg-one", GetText(chat.History[1]));
-        Assert.Equal(ChatRole.Tool, chat.History[2].Role);
 
         // Now let the second and third messages arrive and complete.
         update3.MarkReady();
@@ -178,13 +326,11 @@ public class AgentChatHistoryPromotionTests
         //
         // Pair 1 (u0+u1 immediately ready):
         //   u0: assistant FC("c0"), u1: tool FR("c0")
-        //   → CoalesceAsync produces [FC, FR, blank] (3 items), stableCount=2
-        //   → FC and FR promoted to History → History: user + FC + FR = 3
+        //   → FC is sealed and promoted; FR stays open → History: user + FC = 2
         //
         // Pair 2 (u2+u3 released after step-1 verified):
         //   u2: assistant FC("c1"), u3: tool FR("c1")
-        //   → CoalesceAsync produces [FC, FR, FC2, FR2, blank], stableCount=4
-        //   → FC2 and FR2 also promoted → History: user + FC + FR + FC2 + FR2 = 5
+        //   → FR and FC2 are sealed and promoted → History: user + FC + FR + FC2 = 4
         //
         // Final (u4 released after step-2 verified):
         //   u4: assistant "done" (finishReason=stop)
@@ -216,16 +362,14 @@ public class AgentChatHistoryPromotionTests
         stream.MarkReady();
         chat.EnqueueUserMessage("hi");
 
-        // Step 1: user + FC + FR = 3 items after pair 1 is promoted mid-stream.
-        await WaitForHistoryCountAsync(chat.History, 3, "step 1: user + FC + FR promoted");
-        Assert.Equal(3, chat.History.Count);
+        await WaitForHistoryCountAsync(chat.History, 2, "step 1: user + FC promoted");
+        Assert.Equal(2, chat.History.Count);
 
         u2.MarkReady();
         u3.MarkReady();
 
-        // Step 2: + FC2 + FR2 = 5 items after pair 2 is promoted mid-stream.
-        await WaitForHistoryCountAsync(chat.History, 5, "step 2: + FC2 + FR2 promoted");
-        Assert.Equal(5, chat.History.Count);
+        await WaitForHistoryCountAsync(chat.History, 4, "step 2: + FR + FC2 promoted");
+        Assert.Equal(4, chat.History.Count);
 
         u4.MarkReady();
         terminal.MarkReady();
@@ -261,10 +405,10 @@ public class AgentChatHistoryPromotionTests
     [Fact]
     public async Task RunningItem_RetainsPromotedRunForGrouping_AfterPromotion()
     {
-        // After the first two updates arrive (func-call and tool-result), CoalesceAsync appends a
+        // After the first two updates arrive (func-call and tool-result), the accumulator exposes a
         // blank assistant placeholder because the snapshot ends with a tool result. This produces:
         //   [assistant(func-call), tool-result, blank-placeholder]
-        //   stableCount = 2 → [assistant, tool] are promoted to History
+        //   the assistant is promoted; the unsealed tool result remains in the running item
         //   running item retains the whole run for a single visible tool group
         //
         // While the third update (assistant text) is still gated, the running item must expose
@@ -298,9 +442,7 @@ public class AgentChatHistoryPromotionTests
             stream.MarkReady();
             chat.EnqueueUserMessage("hi");
 
-            // Wait until assistant(func-call) and tool-result have been promoted to History
-            // (user + func-call + tool-result = 3 items).
-            await WaitForHistoryCountAsync(chat.History, 3, "stable items promoted");
+            await WaitForHistoryCountAsync(chat.History, 2, "stable call promoted");
 
             // Wait for the ExclusiveScheduler's UpdateRunningItem task (Step B) to complete.
             await WaitForRunningItemCountAsync(chat.RunningItems, 1, "active run");

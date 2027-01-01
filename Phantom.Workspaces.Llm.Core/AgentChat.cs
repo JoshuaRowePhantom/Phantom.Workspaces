@@ -1676,23 +1676,10 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
             conflator = this.activeConflator;
         }
 
-        if (conflator is not null)
-        {
-            // Active run: inject into the conflator at the current update-count boundary so the
-            // steering message appears at the tool-result boundary where it was sent to the agent.
-            foreach (var item in items)
-            {
-                conflator.InjectInterstitialAfterCurrentUpdates(item);
-            }
-        }
-        else
-        {
-            // No active run — add directly to history.
-            foreach (var item in items)
-            {
-                this.AddHistoryItem(item);
-            }
-        }
+        if (conflator?.TryInjectInterstitialAfterCurrentUpdates(items) == true)
+            return;
+        foreach (var item in items)
+            this.AddHistoryItem(item);
     }
 
     public void RegisterOwnedResource(IAsyncDisposable resource)
@@ -2332,34 +2319,30 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
         }
     }
 
-    // Conflates streaming partial-response updates. Every update is appended to the accumulating
-    // list so the accumulator is always complete, but at most one coalesce runs at a time. When a
-    // coalesce finishes, the next one reads the latest accumulated state, so intermediate frames are
-    // skipped while the final frame is always processed. Coalescing the accumulated updates into chat
-    // messages is inherently O(n) per update (O(n^2) over a run), so the list is built on a background
-    // task; the running-item population then runs as a separate task on the captured foreground
-    // scheduler (the UI thread in production), so the UI-bound collections are only mutated there.
-    // To minimise downstream collection churn, CoalesceAsync re-uses the cached AgentChatHistoryItem
-    // reference from the previous frame whenever an item's content is structurally unchanged.  This
-    // lets SyncItems' reference-equality guard suppress Replace notifications (and the HTML re-render
-    // work they would trigger) for every item that did not actually change in this streaming tick.
+    private long streamingAcceptedUpdates;
+    private long streamingContentVisits;
+    internal long StreamingAcceptedUpdates => Interlocked.Read(ref this.streamingAcceptedUpdates);
+    internal long StreamingContentVisits => Interlocked.Read(ref this.streamingContentVisits);
+
+    // Own inputs at pull time; one worker advances only the pending tail. Publication still
+    // uses the existing foreground snapshot collections, with settled item references intact.
     private sealed class PartialResponseConflator
     {
         private readonly AgentChat owner;
         private readonly AgentChatRunningItem runningItem;
         private readonly string assistantRunId;
         private readonly TaskScheduler foregroundScheduler;
-        private readonly List<AgentResponseUpdate> updates = new();
-        private readonly List<(int AfterUpdateCount, AgentChatHistoryItem Item)> interstitials = new();
-        private readonly object gate = new();
-        private long version;
-        private long processedVersion;
-        private bool workerRunning;
-        private Task worker = Task.CompletedTask;
-        private AgentChatHistoryItem[] cachedItems = [];
-        private int promotedCount;
-
+        private readonly Queue<(AgentResponseUpdate? Update, AgentChatHistoryItem? Interstitial)> pending = new();
+        private readonly Queue<AgentChatHistoryItem> afterDrain = new();
+        private readonly AgentResponseUpdateCoalescer.Accumulator accumulator;
         private readonly AgentDocumentOrigin documentOrigin;
+        private readonly object gate = new();
+        private bool workerRunning;
+        private bool draining;
+        private bool drained;
+        private Task worker = Task.CompletedTask;
+        private AgentChatHistoryItem? placeholder;
+        private int promotedCount;
 
         public PartialResponseConflator(AgentChat owner, AgentChatRunningItem runningItem, string assistantRunId)
         {
@@ -2370,53 +2353,60 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
             runningItem.AssistantRunId = this.assistantRunId;
             this.documentOrigin = new AgentDocumentOrigin(owner.DocumentWorkingDirectory, owner.IsLocalDocumentFileSystem,
                 owner.DocumentOwnerProfileId, Environment.MachineName);
+            this.accumulator = new(owner.timeProvider, item => item.AssistantRunId is null && item.Role != ChatRole.User
+                ? item with { AssistantRunId = this.assistantRunId, DocumentOrigin = this.documentOrigin }
+                : item);
+            this.placeholder = runningItem.Items.Count == 1 && runningItem.Items[0] is
+                { Role: var role, Contents.Count: 0 } initial && role == ChatRole.Assistant ? initial : null;
             (owner.client as StreamingPersistenceMiddleware)?.SetAssistantRunId(this.assistantRunId, this.documentOrigin);
         }
 
         public void Notify(AgentResponseUpdate update)
         {
-            bool startWorker = false;
             lock (this.gate)
             {
-                this.updates.Add(update);
-                this.version++;
-                if (!this.workerRunning)
+                this.pending.Enqueue((new AgentResponseUpdate
                 {
-                    this.workerRunning = true;
-                    startWorker = true;
-                }
-            }
-
-            if (startWorker)
-            {
-                this.worker = this.RunWorkerAsync();
+                    Role = update.Role,
+                    AuthorName = update.AuthorName,
+                    AgentId = update.AgentId,
+                    MessageId = update.MessageId,
+                    CreatedAt = update.CreatedAt,
+                    FinishReason = update.FinishReason,
+                    Contents = update.Contents is { Count: > 0 } contents
+                        ? AgentChatPayloadCapture.Capture(contents.ToArray()) : [],
+                }, null));
+                this.StartWorkerUnderLock();
             }
         }
 
         /// <summary>
-        /// Records a steering message to appear at the current update-count boundary in the
-        /// running item. Steering injected at update N will appear after the items coalesced
-        /// from updates 0..N-1 and before those from N onwards — i.e. at the tool-result boundary
-        /// where it was sent to the agent.
+        /// Inserts steering in FIFO order at the current provider-update boundary.
         /// </summary>
-        internal void InjectInterstitialAfterCurrentUpdates(AgentChatHistoryItem item)
+        internal bool TryInjectInterstitialAfterCurrentUpdates(IReadOnlyList<AgentChatHistoryItem> items)
         {
-            bool startWorker = false;
             lock (this.gate)
             {
-                this.interstitials.Add((this.updates.Count, item));
-                this.version++;
-                if (!this.workerRunning)
+                if (this.drained) return false;
+                if (this.draining)
                 {
-                    this.workerRunning = true;
-                    startWorker = true;
+                    foreach (var item in items)
+                        this.afterDrain.Enqueue(item);
+                    return true;
                 }
-            }
 
-            if (startWorker)
-            {
-                this.worker = this.RunWorkerAsync();
+                foreach (var item in items)
+                    this.pending.Enqueue((null, item));
+                this.StartWorkerUnderLock();
+                return true;
             }
+        }
+
+        private void StartWorkerUnderLock()
+        {
+            if (this.workerRunning) return;
+            this.workerRunning = true;
+            this.worker = Task.Run(this.RunWorkerAsync);
         }
 
         // Awaited after the producer loop ends. Processes any final stable items that were not yet
@@ -2427,72 +2417,95 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
             Task workerTask;
             lock (this.gate)
             {
+                this.draining = true;
                 workerTask = this.worker;
             }
 
-            await workerTask;
-
-            // After the worker finishes all queued versions, the last active item (if any) is now
-            // stable. Promote remaining items and clear the running item.
-            var finalItems = this.cachedItems;
-            if (this.promotedCount < finalItems.Length)
+            try
             {
-                var toPromote = finalItems[this.promotedCount..];
+                await workerTask;
+                var toPromote = this.accumulator.Items.Skip(this.promotedCount).ToArray();
                 await Task.Factory.StartNew(
                     () =>
                     {
                         this.owner.UpdateRunningItem(this.runningItem, []);
-                        this.owner.PromoteItemsToHistory(this.runningItem, toPromote);
+                        if (toPromote.Length != 0)
+                            this.owner.PromoteItemsToHistory(this.runningItem, toPromote);
                     },
                     CancellationToken.None,
                     TaskCreationOptions.DenyChildAttach,
                     this.foregroundScheduler);
-                this.promotedCount = finalItems.Length;
+                this.promotedCount += toPromote.Length;
             }
-
-            await Task.Factory.StartNew(
-                () => this.owner.UpdateRunningItem(this.runningItem, []),
-                CancellationToken.None,
-                TaskCreationOptions.DenyChildAttach,
-                this.foregroundScheduler);
+            finally
+            {
+                // Steering received after the producer cutoff belongs after the last response,
+                // not to a worker that can republish the cleared running collection.
+                while (true)
+                {
+                    AgentChatHistoryItem item;
+                    lock (this.gate)
+                    {
+                        if (!this.afterDrain.TryDequeue(out item!))
+                        {
+                            this.drained = true;
+                            break;
+                        }
+                    }
+                    this.owner.AddHistoryItem(item);
+                }
+            }
         }
 
         private async Task RunWorkerAsync()
         {
             while (true)
             {
-                AgentResponseUpdate[] snapshot;
-                (int AfterUpdateCount, AgentChatHistoryItem Item)[] interstitialSnapshot;
-                long targetVersion;
+                (AgentResponseUpdate? Update, AgentChatHistoryItem? Interstitial)[] inputs;
                 lock (this.gate)
                 {
-                    if (this.processedVersion == this.version)
+                    if (this.pending.Count == 0)
                     {
                         this.workerRunning = false;
                         return;
                     }
 
-                    targetVersion = this.version;
-                    snapshot = this.updates.ToArray();
-                    interstitialSnapshot = [..this.interstitials];
+                    inputs = this.pending.ToArray();
+                    this.pending.Clear();
                 }
 
-                // Capture the current cached items before the background task so that the
-                // background work does not race with a foreground assignment to cachedItems.
-                var previousItems = this.cachedItems;
+                var initialVisitCount = this.accumulator.ContentVisits;
+                var initialUpdateCount = this.accumulator.AcceptedUpdates;
+                foreach (var (update, interstitial) in inputs)
+                {
+                    var previousCount = this.accumulator.Items.Count;
+                    if (update is not null) this.accumulator.Append(update);
+                    else this.accumulator.AppendInterstitial(interstitial!);
+                    if (this.accumulator.Items.Count != previousCount)
+                        this.placeholder = null;
+                }
+                Interlocked.Add(ref this.owner.streamingAcceptedUpdates, this.accumulator.AcceptedUpdates - initialUpdateCount);
+                Interlocked.Add(ref this.owner.streamingContentVisits, this.accumulator.ContentVisits - initialVisitCount);
 
-                // Build the chat history items on a background task (does not touch the foreground).
-                var chatHistoryItems = await Task.Run(() => CoalesceAsync(snapshot, previousItems, interstitialSnapshot, this.owner.timeProvider, this.assistantRunId, this.documentOrigin));
+                if (this.accumulator.LastWasToolResult)
+                    this.placeholder ??= new AgentChatHistoryItem
+                    {
+                        Role = ChatRole.Assistant,
+                        AssistantRunId = this.assistantRunId,
+                        DocumentOrigin = this.documentOrigin,
+                        Timestamp = this.owner.timeProvider.GetUtcNow(),
+                    };
+                else if (this.accumulator.Items.Count > 0)
+                    this.placeholder = null;
 
-                // Store the newly-coalesced result so the next cycle can reuse stable references.
-                this.cachedItems = chatHistoryItems;
-
-                // Items 0..stableCount-1 are stable (the last item is still receiving tokens).
-                // Promote any not yet promoted to History.
-                var stableCount = chatHistoryItems.Length > 1 ? chatHistoryItems.Length - 1 : 0;
+                // A visible placeholder does not seal an open result message. Keep the
+                // final real row for drain unless a sealed result precedes the placeholder.
+                var items = this.accumulator.Items;
+                var stableCount = Math.Min(this.accumulator.StableCount,
+                    this.placeholder is null ? Math.Max(0, items.Count - 1) : items.Count);
                 if (stableCount > this.promotedCount)
                 {
-                    var toPromote = chatHistoryItems[this.promotedCount..stableCount];
+                    var toPromote = items.Skip(this.promotedCount).Take(stableCount - this.promotedCount).ToArray();
                     await Task.Factory.StartNew(
                         () => this.owner.PromoteItemsToHistory(this.runningItem, toPromote),
                         CancellationToken.None,
@@ -2504,150 +2517,13 @@ public sealed class AgentChat : IAgentChat, IAgentDocumentContext, IAgentChatRun
                 // Keep the full assistant run visible in the running region even when its stable
                 // prefix is already in History. The HTML projection suppresses that prefix in
                 // History until the run ends, so tool groups never split across DOM containers.
+                var snapshot = this.placeholder is null ? items.ToArray() : [.. items, this.placeholder];
                 await Task.Factory.StartNew(
-                    () => this.owner.UpdateRunningItem(this.runningItem, chatHistoryItems),
+                    () => this.owner.UpdateRunningItem(this.runningItem, snapshot),
                     CancellationToken.None,
                     TaskCreationOptions.DenyChildAttach,
                     this.foregroundScheduler);
-
-                lock (this.gate)
-                {
-                    this.processedVersion = targetVersion;
-                }
             }
-        }
-
-        private static async Task<AgentChatHistoryItem[]> CoalesceAsync(
-            AgentResponseUpdate[] snapshot,
-            AgentChatHistoryItem[] previous,
-            (int AfterUpdateCount, AgentChatHistoryItem Item)[] interstitials,
-            TimeProvider timeProvider,
-            string assistantRunId,
-            AgentDocumentOrigin documentOrigin)
-        {
-            AgentChatHistoryItem[] newItems;
-
-            if (interstitials.Length == 0)
-            {
-                // Fast path: no interstitials, single pass.
-                newItems = await CoalesceSegmentAsync(snapshot, timeProvider);
-            }
-            else
-            {
-                // Interstitials mark "inject this item after the first N streaming updates."
-                // Split the snapshot at each boundary, coalesce each segment independently,
-                // then interleave the injected items so they appear at the right position.
-                var result = new List<AgentChatHistoryItem>();
-                int segStart = 0;
-
-                foreach (var (afterCount, item) in interstitials.OrderBy(static x => x.AfterUpdateCount))
-                {
-                    int segEnd = Math.Min(afterCount, snapshot.Length);
-                    if (segEnd > segStart)
-                    {
-                        result.AddRange(await CoalesceSegmentAsync(snapshot[segStart..segEnd], timeProvider));
-                    }
-
-                    result.Add(item);
-                    segStart = segEnd;
-                }
-
-                // Tail: remaining updates after the last interstitial.
-                if (segStart < snapshot.Length)
-                {
-                    result.AddRange(await CoalesceSegmentAsync(snapshot[segStart..], timeProvider));
-                }
-
-                newItems = result.ToArray();
-            }
-
-            // Add a blank assistant placeholder if the full snapshot ends with a tool result,
-            // indicating the agent is still waiting to respond to the tool output.
-            var lastIsToolResult = snapshot.Length > 0
-                && snapshot[^1].Contents.OfType<ToolResultContent>().Any();
-            if (lastIsToolResult)
-            {
-                newItems = [..newItems, new AgentChatHistoryItem { Role = ChatRole.Assistant, Timestamp = timeProvider.GetUtcNow() }];
-            }
-
-            newItems = newItems.Select(item => item.AssistantRunId is null && item.Role != ChatRole.User
-                ? item with { AssistantRunId = assistantRunId, DocumentOrigin = documentOrigin }
-                : item).ToArray();
-            // Re-use the cached reference for each item whose content is structurally unchanged.
-            // This lets AgentRunningItems.SyncItems' ReferenceEquals guard suppress unnecessary
-            // Replace notifications (and their downstream HTML re-render work) for stable items.
-            ReuseUnchangedItemReferences(previous, newItems);
-            return newItems;
-        }
-
-        // Converts a slice of streaming updates into AgentChatHistoryItems. An empty slice
-        // returns an empty array; no assistant placeholder is added here (that is handled by the
-        // caller on the full snapshot).
-        private static Task<AgentChatHistoryItem[]> CoalesceSegmentAsync(AgentResponseUpdate[] updates, TimeProvider timeProvider)
-            => Task.FromResult(AgentResponseUpdateCoalescer.Coalesce(updates, timeProvider));
-
-        /// <summary>
-        /// For each position where the new item is structurally identical to the cached previous
-        /// item, replaces the new instance with the cached one so callers can use reference
-        /// equality to detect unchanged items cheaply.
-        /// </summary>
-        private static void ReuseUnchangedItemReferences(
-            AgentChatHistoryItem[] previous,
-            AgentChatHistoryItem[] current)
-        {
-            var reuseCount = Math.Min(previous.Length, current.Length);
-            for (var i = 0; i < reuseCount; i++)
-            {
-                if (AreStructurallyEqual(previous[i], current[i]))
-                {
-                    current[i] = previous[i];
-                }
-            }
-        }
-
-        internal static bool AreStructurallyEqual(AgentChatHistoryItem a, AgentChatHistoryItem b)
-        {
-            if (!string.Equals(a.Role.Value, b.Role.Value, StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            var ac = a.Contents;
-            var bc = b.Contents;
-            if (ac.Count != bc.Count)
-            {
-                return false;
-            }
-
-            for (var i = 0; i < ac.Count; i++)
-            {
-                if (!AreContentsEqual(ac[i], bc[i]))
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        private static bool AreContentsEqual(AIContent a, AIContent b)
-        {
-            if (a.GetType() != b.GetType())
-            {
-                return false;
-            }
-
-            return (a, b) switch
-            {
-                (TextContent ta, TextContent tb) => ta.Text == tb.Text,
-                (TextReasoningContent ra, TextReasoningContent rb) => ra.Text == rb.Text,
-                // Coalescing retains the original tool contents for stable updates. IDs/names
-                // are not payload versions: a new tool content must reach the renderer.
-                (FunctionCallContent, FunctionCallContent) => ReferenceEquals(a, b),
-                (FunctionResultContent, FunctionResultContent) => ReferenceEquals(a, b),
-                (ErrorContent ea, ErrorContent eb) => ea.Message == eb.Message,
-                _ => false,
-            };
         }
     }
 
