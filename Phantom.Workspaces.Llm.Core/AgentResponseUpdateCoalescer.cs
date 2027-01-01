@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 
@@ -16,54 +17,56 @@ internal static class AgentResponseUpdateCoalescer
         ArgumentNullException.ThrowIfNull(updates);
         ArgumentNullException.ThrowIfNull(timeProvider);
 
-        if (updates.Length == 0)
+        var accumulator = new Accumulator(timeProvider);
+        foreach (var update in updates)
+            accumulator.Append(update);
+        return accumulator.Items.ToArray();
+    }
+
+    internal sealed class Accumulator(TimeProvider timeProvider,
+        Func<AgentChatHistoryItem, AgentChatHistoryItem>? decorate = null)
+    {
+        private readonly List<AgentChatHistoryItem> items = [];
+        private MessageAccumulator? current;
+
+        internal IReadOnlyList<AgentChatHistoryItem> Items => this.items;
+        internal int StableCount => this.items.Count - (this.current is null ? 0 : 1);
+        internal long AcceptedUpdates { get; private set; }
+        internal long ContentVisits { get; private set; }
+        internal bool LastWasToolResult { get; private set; }
+
+        internal void AppendInterstitial(AgentChatHistoryItem item)
         {
-            return [];
+            this.current = null;
+            this.items.Add(decorate?.Invoke(item) ?? item);
         }
 
-        var result = new List<AgentChatHistoryItem>();
-        MessageAccumulator? current = null;
-
-        foreach (var update in updates)
+        internal void Append(AgentResponseUpdate update)
         {
+            this.AcceptedUpdates++;
+            this.LastWasToolResult = false;
             var contents = update.Contents;
             if (contents is null || contents.Count == 0)
             {
-                // Terminal / metadata-only update (e.g. FinishReason = Stop).
-                if (update.FinishReason is not null && current is not null)
-                {
-                    result.Add(current.Build(timeProvider));
-                    current = null;
-                }
-
-                continue;
+                if (update.FinishReason is not null)
+                    this.current = null;
+                return;
             }
 
-            if (current is null || !current.CanAccept(update))
-            {
-                if (current is not null)
-                {
-                    result.Add(current.Build(timeProvider));
-                }
-
-                current = new MessageAccumulator(update);
-            }
-
-            current.Append(contents);
-
+            var startsMessage = this.current is null || !this.current.CanAccept(update);
+            if (startsMessage)
+                this.current = new MessageAccumulator(update, timeProvider);
+            this.ContentVisits += contents.Count;
+            this.LastWasToolResult = this.current!.Append(contents);
+            var item = this.current.Build();
+            item = decorate?.Invoke(item) ?? item;
+            if (startsMessage)
+                this.items.Add(item);
+            else
+                this.items[^1] = item;
             if (update.FinishReason is not null)
-            {
-                result.Add(current.Build(timeProvider));
-                current = null;
-            }
+                this.current = null;
         }
-
-        if (current is not null)
-        {
-            result.Add(current.Build(timeProvider));
-        }
-
-        return result.ToArray();
     }
 
     private sealed class MessageAccumulator
@@ -72,16 +75,16 @@ internal static class AgentResponseUpdateCoalescer
         private readonly string? authorName;
         private readonly string? agentId;
         private readonly string? messageId;
-        private readonly DateTimeOffset? earliestCreatedAt;
-        private readonly List<AIContent> contents = new();
+        private readonly DateTimeOffset timestamp;
+        private ImmutableList<AIContent> contents = [];
 
-        public MessageAccumulator(AgentResponseUpdate first)
+        public MessageAccumulator(AgentResponseUpdate first, TimeProvider timeProvider)
         {
             this.role = first.Role ?? ChatRole.Assistant;
             this.authorName = first.AuthorName;
             this.agentId = first.AgentId;
             this.messageId = first.MessageId;
-            this.earliestCreatedAt = first.CreatedAt;
+            this.timestamp = first.CreatedAt ?? timeProvider.GetUtcNow();
         }
 
         // Two updates belong to the same message iff their Role, AuthorName, AgentId, and
@@ -112,32 +115,33 @@ internal static class AgentResponseUpdateCoalescer
             return true;
         }
 
-        public void Append(IList<AIContent> incoming)
+        public bool Append(IList<AIContent> incoming)
         {
+            var hasToolResult = false;
             foreach (var item in incoming)
             {
+                hasToolResult |= item is ToolResultContent;
                 // Fold consecutive TextContent so History items stay compact.
                 if (item is TextContent text
                     && this.contents.Count > 0
                     && this.contents[^1] is TextContent tail)
                 {
-                    this.contents[^1] = new TextContent(tail.Text + text.Text)
-                    {
-                        AdditionalProperties = tail.AdditionalProperties,
-                    };
+                    this.contents = this.contents.SetItem(this.contents.Count - 1,
+                        new TextContent(tail.Text + text.Text) { AdditionalProperties = tail.AdditionalProperties });
                     continue;
                 }
 
-                this.contents.Add(item);
+                this.contents = this.contents.Add(item);
             }
+            return hasToolResult;
         }
 
-        public AgentChatHistoryItem Build(TimeProvider timeProvider)
+        public AgentChatHistoryItem Build()
             => new()
             {
                 Role = this.role,
-                Contents = this.contents.ToArray(),
-                Timestamp = this.earliestCreatedAt ?? timeProvider.GetUtcNow(),
+                Contents = this.contents,
+                Timestamp = this.timestamp,
             };
     }
 }

@@ -856,13 +856,8 @@ public sealed class AgentChatTests
     [Fact]
     public async Task StreamingInProgress_SurfacesToolCallAndResultInHistoryBeforeCompletion()
     {
-        // Mid-turn promotion (fix #305) promotes stable items to History as soon as a role
-        // boundary makes them stable. Once the tool result arrives, CoalesceAsync appends a blank
-        // assistant placeholder, making both the FunctionCallContent turn and the tool-result turn
-        // stable (stableCount = 2). Both are promoted to History immediately, while only the blank
-        // placeholder remains as the active tail in RunningItems.
-        // This test verifies that both items are observable in History before the final "Done."
-        // update is released, i.e. while the run is still in progress.
+        // A role boundary seals the call; an explicit finish marker seals the result. Both can
+        // be promoted before the next assistant update, while the placeholder remains visible.
         var client = new DeterministicTestChatClient();
         var stream = client.EnqueueStreamingResponse();
         stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Assistant, "Let me check. "));
@@ -871,7 +866,7 @@ public sealed class AgentChatTests
         ]));
         stream.EnqueueUpdate(new ChatResponseUpdate(ChatRole.Tool, [
             new FunctionResultContent("call-1", "found 3 widgets"),
-        ]));
+        ]) { FinishReason = ChatFinishReason.Stop });
         var blockedFinal = stream.EnqueueUpdate(
             new ChatResponseUpdate(ChatRole.Assistant, "Done.")
             {
@@ -895,7 +890,7 @@ public sealed class AgentChatTests
             "tool call and result to be promoted to history before final update is released",
             cts.Token);
 
-        // The running item should hold only the blank assistant placeholder (the active tail).
+        // The running item remains visible while the final assistant update is held.
         Assert.Single(chat.RunningItems);
 
         blockedFinal.MarkReady();
