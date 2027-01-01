@@ -8,9 +8,11 @@ namespace Phantom.Workspaces.Install.Tests;
 public sealed class HelperOutputCopyTests
 {
     [Fact]
-    public async Task CopyHelper_BuiltInCommandRoute_ReceivesFreshOwnedSdkHomeAndOptOut()
+    public Task CopyHelper_BuiltInCommandRoute_ReceivesFreshOwnedSdkHomeAndOptOut() =>
+        WithBuildFixtureAsync(VerifyBuiltInCommandRouteAsync);
+
+    private static async Task VerifyBuiltInCommandRouteAsync(MxcRepositoryTestSupport.TestDirectory fixture)
     {
-        await using var fixture = new MxcRepositoryTestSupport.TestDirectory(compact: true);
         var project = Path.Combine(fixture.Path, "recorder.proj");
         var receipt = Path.Combine(fixture.Path, "recording.txt");
         var cliHome = Path.Combine(fixture.Path, "cli");
@@ -29,6 +31,32 @@ public sealed class HelperOutputCopyTests
 
         Assert.True(result.ExitCode == 0, result.StandardOutput + result.StandardError);
         Assert.Equal(["false", cliHome], await File.ReadAllLinesAsync(receipt));
+    }
+
+    [Fact]
+    public async Task BuildFixture_CleansOnSuccessAndRetainsFailedBuildEvidence()
+    {
+        var successfulPath = "";
+        await WithBuildFixtureAsync(async fixture =>
+        {
+            successfulPath = fixture.Path;
+            await File.WriteAllTextAsync(Path.Combine(fixture.Path, "build.log"), "succeeded");
+        });
+        Assert.False(Directory.Exists(successfulPath));
+
+        MxcRepositoryTestSupport.TestDirectory? failedFixture = null;
+        var failure = new InvalidOperationException("Synthetic helper build failed");
+        var actual = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            WithBuildFixtureAsync(async fixture =>
+            {
+                failedFixture = fixture;
+                await File.WriteAllTextAsync(Path.Combine(fixture.Path, "build.log"), failure.Message);
+                throw failure;
+            }));
+        Assert.Same(failure, actual);
+        Assert.NotNull(failedFixture);
+        Assert.Equal(failure.Message, await File.ReadAllTextAsync(Path.Combine(failedFixture.Path, "build.log")));
+        await failedFixture.DisposeAsync();
     }
 
     [Fact]
@@ -117,7 +145,7 @@ public sealed class HelperOutputCopyTests
 
     [Theory]
     [MemberData(nameof(Consumers))]
-    public async Task CopyHelper_UsesEvaluatedProducerAndCompleteRelativePayload(
+    public Task CopyHelper_UsesEvaluatedProducerAndCompleteRelativePayload(
         string consumer,
         bool redirected,
         int checkoutLength)
@@ -126,9 +154,13 @@ public sealed class HelperOutputCopyTests
             "The supported Windows checkout path budget is 80 characters.");
         // Padding the isolated allocation exercises the exact prefix length of a deeper
         // checkout without touching another worktree or sharing fixture payloads.
-        await using var fixture = new MxcRepositoryTestSupport.TestDirectory(
-            compact: true,
+        return WithBuildFixtureAsync(fixture => VerifyHelperPayloadAsync(fixture, consumer, redirected),
             compactPathPadding: Math.Max(0, checkoutLength - MxcRepositoryTestSupport.Root.FullName.Length));
+    }
+
+    private static async Task VerifyHelperPayloadAsync(
+        MxcRepositoryTestSupport.TestDirectory fixture, string consumer, bool redirected)
+    {
         var source = XDocument.Parse(MxcRepositoryTestSupport.Read(consumer, consumer + ".csproj"));
         var reference = Assert.Single(source.Descendants("ProjectReference"),
             element => (string?)element.Attribute("CopyTestHelper") == "true");
@@ -243,11 +275,16 @@ public sealed class HelperOutputCopyTests
     [Theory]
     [InlineData("Debug", "")]
     [InlineData("Release", "win-x64")]
-    public async Task ArtifactsLayout_IsProjectSpecificAndKeepsRestoredIntermediates(
+    public Task ArtifactsLayout_IsProjectSpecificAndKeepsRestoredIntermediates(
+        string configuration,
+        string runtimeIdentifier) =>
+        WithBuildFixtureAsync(fixture => VerifyArtifactsLayoutAsync(fixture, configuration, runtimeIdentifier));
+
+    private static async Task VerifyArtifactsLayoutAsync(
+        MxcRepositoryTestSupport.TestDirectory fixture,
         string configuration,
         string runtimeIdentifier)
     {
-        await using var fixture = new MxcRepositoryTestSupport.TestDirectory(compact: true);
         var projects = new[]
         {
             @"Phantom.Workspaces.Transport.Tests\Phantom.Workspaces.Transport.Tests.csproj",
@@ -287,6 +324,25 @@ public sealed class HelperOutputCopyTests
             Assert.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar,
                 ordinary.GetProperty("TargetDir").GetString()!);
         }
+    }
+
+    private static async Task WithBuildFixtureAsync(
+        Func<MxcRepositoryTestSupport.TestDirectory, Task> body,
+        int compactPathPadding = 0)
+    {
+        // Keep the exact compact prefix used by the Windows path matrix; only
+        // retire it after the awaited commands and fixture assertions succeed.
+        var fixture = new MxcRepositoryTestSupport.TestDirectory(compact: true, compactPathPadding: compactPathPadding);
+        try
+        {
+            await body(fixture);
+        }
+        catch
+        {
+            Console.Error.WriteLine($"Helper build fixture preserved for inspection: {fixture.Path}");
+            throw;
+        }
+        await fixture.DisposeAsync();
     }
 
     private static MxcRepositoryTestSupport.InvocationOptions CopySdkOptions(string cliHome) =>
