@@ -144,17 +144,23 @@ For the script to run safely it must **not** write to the real per-user install 
 These overrides are development- and test-only and default to the production values, so shipping
 behavior is unchanged.
 
-#### Parameters (sketch)
+#### Parameters
 
 ```
 scripts\test-install.ps1
   [-RuntimeIdentifier win-x64]   # publish runtime identifier
   [-FastPublish]                 # skip ReadyToRun and compression for speed
-  [-Sandbox <path>]              # install root; default: a new temporary directory
-  [-SkipUpdate]                  # stop after install
-  [-KeepSandbox]                 # don't clean up (for inspection)
-  [-Serve]                       # run the local fake-release HTTP server
+  [-Sandbox <name>]              # directory name within broker storage; default: install
+  [-SkipUpdate]                  # skip update, still verify uninstall
+  [-KeepSandbox]                 # retain standalone working files after uninstall
+  [-HostBinaryLocation <path>]   # existing product or installer test binary
 ```
+
+With no explicit binary or inherited broker identity, build
+`Phantom.Workspaces.Install.Tests` in Debug before running the script. `-Sandbox`
+no longer accepts a path: the script won't install to or purge caller-selected
+directories. Successful runs clean their own storage; failures report the retained
+location. Retained runs are not reused by later invocations.
 
 #### Relationship to other tests
 

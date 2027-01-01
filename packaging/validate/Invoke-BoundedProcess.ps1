@@ -5,7 +5,7 @@ param(
     [Parameter()]
     [string[]] $ProcessArguments = @(),
     [Parameter(Mandatory)]
-    [ValidateRange(1, 600)]
+    [ValidateRange(1, 2520)]
     [int] $TimeoutSeconds,
     [Parameter()]
     [System.Collections.IDictionary] $EnvironmentVariables = @{},
