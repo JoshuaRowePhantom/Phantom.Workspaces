@@ -1089,7 +1089,8 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             options.AgentChat is RemoteAgentChat
                 ? (parent, agentId, ct) => this.AttachRemoteChildAsync(
                     options.MainWindowViewModel, parent, agentId, options.ForegroundScheduler, ct)
-                : null);
+                : null,
+            options.Tab.State == AgentTabState.Loading ? options.Tab.StartupProgress : null);
 
         var trustedExecutorIdentifier = ResolveTrustedExecutorIdentifier(options.MainWindowViewModel, options.AgentSessionEntity);
 
@@ -1215,7 +1216,8 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
         string title,
         string agentSessionTabId,
         TaskScheduler foregroundScheduler,
-        Func<IAgentChat, string, CancellationToken, Task<IAgentChat>>? remoteChildResolver = null)
+        Func<IAgentChat, string, CancellationToken, Task<IAgentChat>>? remoteChildResolver = null,
+        AgentStartupProgress? startupProgress = null)
     {
         // #1122: foregroundScheduler is a required constructor parameter on AgentViewModel so
         // sub-agent restore continuations run on the UI thread. Callers capture the scheduler
@@ -1228,6 +1230,7 @@ public sealed class OpenAgentSessionShortcutHandler : ShortcutHandler, IAsyncDis
             LoggerFactory = loggerFactory,
             ForegroundScheduler = foregroundScheduler,
             RemoteChildResolver = remoteChildResolver,
+            StartupProgress = startupProgress,
         })
         {
             OpenDocumentLinkHandler = async (origin, reference, recorded) =>

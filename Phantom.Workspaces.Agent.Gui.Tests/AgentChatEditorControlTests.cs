@@ -153,7 +153,7 @@ public sealed class AgentChatEditorControlTests
             StringComparison.Ordinal);
 
         Assert.Contains(
-            "Layout=\"{Binding DetailLayout}\"",
+            "Layout=\"{Binding DetailLayout, ElementName=Editor}\"",
             axamlContent,
             StringComparison.Ordinal);
 
@@ -1021,7 +1021,7 @@ public sealed class AgentChatEditorControlTests
 
         // The three flags live on the same DockControl declaration — locate the detail dock by
         // its Layout binding then assert its opening element contains all three attributes.
-        var detailStart = axaml.IndexOf("Layout=\"{Binding DetailLayout}\"", StringComparison.Ordinal);
+        var detailStart = axaml.IndexOf("Layout=\"{Binding DetailLayout, ElementName=Editor}\"", StringComparison.Ordinal);
         Assert.True(detailStart >= 0, "Expected detail DockControl to bind Layout=DetailLayout.");
         var openTagEnd = axaml.IndexOf('>', detailStart);
         Assert.True(openTagEnd > detailStart);

@@ -119,15 +119,9 @@
 
     <DataTemplate DataType="vm:AgentSessionWorkspaceTabViewModel">
         <Panel>
-            <!-- Loading state -->
-            <Panel IsVisible="{Binding State, Converter={x:Static ObjectConverters.Equal}, ConverterParameter={x:Static vm:AgentTabState.Loading}}">
-                <agentControls:AgentChatOutputControl DataContext="{Binding StartupProgress}" />
-            </Panel>
-
-            <!-- Ready state: wrap in Panel so IsVisible binds to AgentSessionWorkspaceTabViewModel,
-                 not to the AgentViewModel set as DataContext on the inner control -->
-            <Panel IsVisible="{Binding State, Converter={x:Static ObjectConverters.Equal}, ConverterParameter={x:Static vm:AgentTabState.Ready}}">
-                <agentControls:AgentChatEditorControl DataContext="{Binding Agent}" />
+            <Panel IsVisible="{Binding State, Converter={x:Static ObjectConverters.NotEqual}, ConverterParameter={x:Static vm:AgentTabState.Failed}}">
+                <agentControls:AgentChatEditorControl DataContext="{Binding Agent}"
+                                                    StartupProgress="{Binding $parent[Panel].((vm:AgentSessionWorkspaceTabViewModel)DataContext).StartupProgress}" />
             </Panel>
 
             <!-- Failed state -->

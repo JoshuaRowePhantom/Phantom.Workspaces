@@ -112,11 +112,12 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             options.LoggerFactory,
             options.ForegroundScheduler,
             options.ParentAgentViewModel,
-            options.RemoteChildResolver)
+            options.RemoteChildResolver,
+            options.StartupProgress)
     {
     }
 
-    internal AgentViewModel(IAgentChat agentChat, string displayName, string description, ObservableLoggerFactory loggerFactory, TaskScheduler foregroundScheduler, AgentViewModel? parentAgentViewModel = null, Func<IAgentChat, string, CancellationToken, Task<IAgentChat>>? remoteChildResolver = null)
+    internal AgentViewModel(IAgentChat agentChat, string displayName, string description, ObservableLoggerFactory loggerFactory, TaskScheduler foregroundScheduler, AgentViewModel? parentAgentViewModel = null, Func<IAgentChat, string, CancellationToken, Task<IAgentChat>>? remoteChildResolver = null, AgentStartupProgress? startupProgress = null)
     {
         ArgumentNullException.ThrowIfNull(agentChat);
         ArgumentNullException.ThrowIfNull(loggerFactory);
@@ -138,7 +139,12 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             : null;
         this.DisplayName = displayName;
         this.Description = description;
-        this.conversationDetail = new AgentChatConversationDetailViewModel(this);
+        this.conversationDetail = startupProgress?.Conversation ?? new AgentChatConversationDetailViewModel(this);
+        if (startupProgress is not null)
+        {
+            this.detailKeyPrefix = startupProgress.DetailKeyPrefix;
+            this.allDetailContents = startupProgress.DetailContents;
+        }
         this.chatDetailsDetail = new AgentChatDetailsViewModel(this);
         this.toolsDetail = new AgentChatToolsDetailViewModel();
         this.logsDetail = new AgentChatLogsDetailViewModel(loggerFactory, foregroundScheduler);
@@ -184,13 +190,14 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         // locked, tab-strip-less DocumentDock that hosts them (issue #1035). Every node — including
         // each sub-agent child — contributes a first-class cached document, so no detail panel is
         // ever blank. Sub-agents append their own items recursively (see AddSubAgentSlotEager).
-        this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/conversation", "Chat", this.conversationDetail));
+        if (startupProgress is null)
+            this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/conversation", "Chat", this.conversationDetail));
         this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/chat-details", "Chat details", this.chatDetailsDetail));
         this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/chat-tools", "Tools", this.toolsDetail));
         this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/chat-sub-agents", "Sub-agents", this.subAgentsContainerDetail));
         this.allDetailContents.Add(new AgentDetailDocumentItem($"{this.detailKeyPrefix}/chat-logs", "Logs", this.logsDetail));
         this.AllDetailContents = new ReadOnlyObservableCollection<AgentDetailDocumentItem>(this.allDetailContents);
-        this.detailDockFactory = new AgentDetailDockFactory(this.allDetailContents);
+        this.detailDockFactory = startupProgress?.DetailDockFactory ?? new AgentDetailDockFactory(this.allDetailContents);
 
         // Build fixed navigation items once.
         this.chatDetailsNavItem = new AgentEditorNavigationItemViewModel(
@@ -279,6 +286,7 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
             this.agentChat.ToolsChanged -= this.OnToolsChanged;
             throw;
         }
+        if (startupProgress is not null) this.conversationDetail.Attach(this);
     }
 
     public string DisplayName { get; }
@@ -577,7 +585,8 @@ public sealed class AgentViewModel : ViewModelBase, IAutoScrollViewModel, IAsync
         }
     }
 
-    public IAgentStatusSink StatusSink => this.conversationDetail.StatusLine;
+    public IAgentStatusSink StatusSink => this.conversationDetail.StatusLine
+        ?? throw new InvalidOperationException("The conversation status owner has not been attached.");
 
     public Task RespondToModalAsync(string modalId, JsonElement response, CancellationToken ct = default)
     {

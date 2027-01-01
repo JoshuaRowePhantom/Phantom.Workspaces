@@ -84,7 +84,7 @@ public sealed class MainWindowAxamlTests
             editorControlContent,
             StringComparison.Ordinal);
         Assert.Contains(
-            "Layout=\"{Binding DetailLayout}\"",
+            "Layout=\"{Binding DetailLayout, ElementName=Editor}\"",
             editorControlContent,
             StringComparison.Ordinal);
 
@@ -644,7 +644,7 @@ public sealed class MainWindowAxamlTests
             editorControlContent,
             StringComparison.Ordinal);
         Assert.Contains(
-            "<controls:AgentChatOutputControl DataContext=\"{Binding Agent}\"/>",
+            "<controls:AgentChatOutputControl DataContext=\"{Binding OutputContext}\"/>",
             editorControlContent,
             StringComparison.Ordinal);
         Assert.Contains(
@@ -1234,4 +1234,3 @@ public sealed class MainWindowAxamlTests
     }
 
 }
-

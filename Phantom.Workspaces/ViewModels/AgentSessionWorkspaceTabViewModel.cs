@@ -54,6 +54,7 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
     internal CancellationToken StartupCancellation => this.startupCancellation.Token;
     internal void CancelStartup()
     {
+        if (this.State != AgentTabState.Loading) return;
         this.startupCancellation.Cancel();
         this.StartupProgress.Dispose();
         if (this.State == AgentTabState.Loading)
@@ -283,7 +284,6 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
 
         // Publish the ready surface as one coherent state transition. Consumers never observe a
         // Ready tab whose Agent and remote metadata describe different sessions.
-        this.StartupProgress.Dispose();
         this.loggerFactory = factory;
         this.agent = agentViewModel;
         this.isRemote = agentViewModel.AgentChat is RemoteAgentChat or RemoteAgentChatProxy;
@@ -316,6 +316,8 @@ public sealed class AgentSessionWorkspaceTabViewModel : WorkspaceTabViewModel
         header.Items.Add(notificationIndicator);
         this.TabHeader = header;
 
+        if (!this.StartupProgress.TryCompleteReady(agentViewModel))
+            this.StartupProgress.Dispose();
         this.State = AgentTabState.Ready;
         this.RaisePropertyChanged(nameof(this.Agent));
         this.RaisePropertyChanged(nameof(this.LoggerFactory));
