@@ -3,6 +3,7 @@ using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Phantom.Workspaces.Llm.Interfaces;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 
 namespace Phantom.Workspaces.Llm;
 
@@ -38,6 +39,7 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
     internal long MessageMaterializations => Interlocked.Read(ref this.messageMaterializations);
 
     internal event Action<ChatMessage>? MessagePersisted;
+    internal const string SecondaryCleanupExceptionDataKey = "StreamingPersistenceMiddleware.SecondaryCleanupException";
 
     public StreamingPersistenceMiddleware(
         IChatClient inner,
@@ -77,15 +79,31 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
         // one provider pull per consumer pull and persistence completed before its triggering yield.
         var pending = new PersistenceMessage();
         var assistantRunId = this.currentAssistantRunId ?? Guid.NewGuid().ToString("n");
+        var origin = this.documentOrigin;
+        AgentSession? session = null;
+        var sessionCaptured = false;
+        Exception? primaryFailure = null;
+        var completed = false;
 
         var enumerator = this.inner
             .GetStreamingResponseAsync(messages, options, cancellationToken)
             .GetAsyncEnumerator(cancellationToken);
+
+        async Task<T> ObservePrimaryAsync<T>(Task<T> operation)
+        {
+            try { return await operation.ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                primaryFailure = error;
+                throw;
+            }
+        }
+
         try
         {
             while (true)
             {
-                var step = await Task.Run(
+                var step = await ObservePrimaryAsync(Task.Run(
                     async () =>
                     {
                         if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
@@ -94,21 +112,27 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
                         }
 
                         var update = enumerator.Current;
-                        Interlocked.Increment(ref this.acceptedUpdates);
-                        Interlocked.Add(ref this.inputContents, update.Contents.Count);
+                        // InvocationStarting can supply the session during the first provider pull.
+                        if (!sessionCaptured)
+                        {
+                            session = this.currentSession;
+                            sessionCaptured = true;
+                        }
                         if (pending.StartsNewMessage(update))
                         {
-                            await this.PersistPendingAsync(pending, assistantRunId).ConfigureAwait(false);
+                            await this.PersistPendingAsync(pending, session, assistantRunId, origin).ConfigureAwait(false);
                             pending = new PersistenceMessage();
                         }
 
                         pending.Append(update);
+                        Interlocked.Increment(ref this.acceptedUpdates);
+                        Interlocked.Add(ref this.inputContents, update.Contents.Count);
                         if (update.FinishReason is not null)
-                            await this.PersistPendingAsync(pending, assistantRunId).ConfigureAwait(false);
+                            await this.PersistPendingAsync(pending, session, assistantRunId, origin).ConfigureAwait(false);
 
                         return (HasUpdate: true, Update: (ChatResponseUpdate?)update);
                     },
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken)).ConfigureAwait(false);
 
                 if (!step.HasUpdate)
                 {
@@ -120,13 +144,40 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
 
             // A provider may end normally without a terminal FinishReason. Its final message is
             // stable once enumeration ends and must be durable along with its matching tool call.
-            await Task.Run(async () =>
-                await this.PersistPendingAsync(pending, assistantRunId).ConfigureAwait(false),
-                cancellationToken).ConfigureAwait(false);
+            await ObservePrimaryAsync(Task.Run(async () =>
+            {
+                await this.PersistPendingAsync(pending, session, assistantRunId, origin).ConfigureAwait(false);
+                return true;
+            }, cancellationToken)).ConfigureAwait(false);
+            completed = true;
         }
         finally
         {
-            await enumerator.DisposeAsync().ConfigureAwait(false);
+            Exception? flushFailure = null;
+            if (!completed && pending.NeedsWrite)
+            {
+                try
+                {
+                    await Task.Run(async () => await this.PersistPendingAsync(pending, session,
+                        assistantRunId, origin, tailOnly: true).ConfigureAwait(false)).ConfigureAwait(false);
+                }
+                catch (Exception error) { flushFailure = error; }
+            }
+
+            Exception? disposalFailure = null;
+            try { await enumerator.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) { disposalFailure = error; }
+
+            var cleanupFailure = flushFailure is not null && disposalFailure is not null
+                ? new AggregateException("Streaming persistence cleanup failed.", flushFailure, disposalFailure)
+                : flushFailure ?? disposalFailure;
+            if (cleanupFailure is not null)
+            {
+                if (primaryFailure is not null)
+                    primaryFailure.Data[SecondaryCleanupExceptionDataKey] = cleanupFailure;
+                else
+                    ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
+            }
         }
     }
 
@@ -153,17 +204,33 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
 
     internal const string AssistantRunIdProperty = "phantomAssistantRunId";
 
-    private async ValueTask PersistPendingAsync(PersistenceMessage pending, string assistantRunId)
+    private async ValueTask PersistPendingAsync(PersistenceMessage pending, AgentSession? session,
+        string assistantRunId, AgentDocumentOrigin? origin, bool tailOnly = false)
     {
-        if (pending.Updates.Count == 0 || pending.Persisted)
+        if (!pending.NeedsWrite)
             return;
 
-        Interlocked.Add(ref this.coalescedUpdates, pending.Updates.Count);
-        Interlocked.Add(ref this.coalescedContents, pending.ContentCount);
-        var response = pending.Updates.ToChatResponse();
+        // A store or observer can fail after committing. Never retry an attempted write.
+        pending.WriteAttempted = true;
+        // A reopened message can already have a durable prefix. Cleanup only appends its
+        // unwritten suffix; normal completion retains the existing SDK coalescing cadence.
+        var updates = tailOnly && pending.PersistedCount != 0
+            ? pending.Updates.GetRange(pending.PersistedCount, pending.Updates.Count - pending.PersistedCount)
+            : pending.Updates;
+        if (tailOnly && !updates.Any(static update => update.Contents.Count != 0))
+            return;
+        Interlocked.Add(ref this.coalescedUpdates, updates.Count);
+        Interlocked.Add(ref this.coalescedContents, ReferenceEquals(updates, pending.Updates)
+            ? pending.ContentCount : updates.Sum(static update => (long)update.Contents.Count));
+        var response = updates.ToChatResponse();
+        var message = response.Messages.Single();
+        if (!ReferenceEquals(updates, pending.Updates))
+            pending.ApplyIdentity(message);
         Interlocked.Increment(ref this.messageMaterializations);
-        await this.PersistMessageAsync(response.Messages.Single(), assistantRunId).ConfigureAwait(false);
+        await this.PersistMessageAsync(message, session, assistantRunId, origin).ConfigureAwait(false);
+        pending.PersistedCount = pending.Updates.Count;
         pending.Persisted = true;
+        pending.WriteAttempted = false;
     }
 
     private sealed class PersistenceMessage
@@ -175,6 +242,16 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
         internal List<ChatResponseUpdate> Updates { get; } = [];
         internal long ContentCount { get; private set; }
         internal bool Persisted { get; set; }
+        internal int PersistedCount { get; set; }
+        internal bool WriteAttempted { get; set; }
+        internal bool NeedsWrite => this.Updates.Count > 0 && !this.Persisted && !this.WriteAttempted;
+
+        internal void ApplyIdentity(ChatMessage message)
+        {
+            message.Role = this.role;
+            message.MessageId = this.messageId;
+            message.AuthorName = this.authorName;
+        }
 
         // Match Microsoft.Extensions.AI.Abstractions 10.9.0 ToChatResponse. AuthorName's
         // setter normalizes blanks to null; MessageId accepts whitespace but ignores empty
@@ -201,9 +278,9 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
         }
     }
 
-    private async ValueTask PersistMessageAsync(ChatMessage message, string assistantRunId)
+    private async ValueTask PersistMessageAsync(ChatMessage message, AgentSession? session,
+        string assistantRunId, AgentDocumentOrigin? origin)
     {
-        var session = this.currentSession;
         if (session is null)
         {
             return;
@@ -216,7 +293,7 @@ internal sealed class StreamingPersistenceMiddleware : IChatClient
 
         message.AdditionalProperties ??= [];
         message.AdditionalProperties[AssistantRunIdProperty] = assistantRunId;
-        if (this.documentOrigin is { } origin)
+        if (origin is not null)
             message.AdditionalProperties[AgentDocumentOrigin.PropertyName] = origin;
         var agent = this.provider.BuildPersistedAgent(session);
         await this.store.StoreAsync(
