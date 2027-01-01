@@ -254,65 +254,114 @@ public sealed class CopilotWrapperPackagingTests
     [Fact]
     public async Task RuntimePayload_SdkStartupDeadline_TerminatesHungProbe()
     {
-        await using var scripts = new MxcRepositoryTestSupport.TestDirectory();
-        var runner = Path.Combine(MxcRepositoryTestSupport.Root.FullName, "packaging",
-            "validate", "Invoke-BoundedProcess.ps1");
-        var script = Path.Combine(scripts.Path, "hung-probe.ps1");
-        var childIdPath = Path.Combine(scripts.Path, "child.pid");
-        var blockedScript = Path.Combine(scripts.Path, "blocked.ps1");
-        await File.WriteAllTextAsync(blockedScript,
-            $$"""
+        await RunBoundedFixtureAsync("""
+            $blocked = $storage.GetPath('blocked.ps1')
+            Set-Content -LiteralPath $blocked -Value @'
+            param($childIdPath)
             $child = Start-Process pwsh -ArgumentList '-NoProfile -NonInteractive -Command Wait-Event' -PassThru
-            [IO.File]::WriteAllText('{{EscapePowerShellLiteral(childIdPath)}}', $child.Id.ToString())
+            [IO.File]::WriteAllText($childIdPath, $child.Id.ToString())
             Wait-Event
-            """);
-        await File.WriteAllTextAsync(script,
-            $$"""
-            $ErrorActionPreference = 'Stop'
-            & '{{EscapePowerShellLiteral(runner)}}' -FileName 'pwsh' `
-                -ProcessArguments @('-NoProfile', '-NonInteractive', '-File',
-                    '{{EscapePowerShellLiteral(blockedScript)}}') `
-                -TimeoutSeconds 3 | Out-Null
-            """);
-
-        var result = await MxcRepositoryTestSupport.InvokeAsync(
-            "pwsh", MxcRepositoryTestSupport.CreateValidatorInvocationOptions(),
-            "-NoProfile", "-NonInteractive", "-File", script);
-        Assert.NotEqual(0, result.ExitCode);
-        Assert.Contains("exceeded its 3-second end-to-end deadline",
-            result.StandardError + result.StandardOutput);
-        Assert.True(File.Exists(childIdPath), "The blocked probe did not start its child process.");
-        Assert.False(MxcRepositoryTestSupport.IsProcessRunning(int.Parse(
-            await File.ReadAllTextAsync(childIdPath))));
-        Assert.True(result.DirectProcessInJob);
-        Assert.Equal(0U, result.ActiveJobProcessesAfterCleanup);
+            '@
+            $childIdPath = $storage.GetPath('child.pid')
+            try {
+                & $runner -FileName 'pwsh' -StorageScope $storage -TimeoutSeconds 3 `
+                    -ProcessArguments @('-NoProfile', '-NonInteractive', '-File', $blocked, $childIdPath) | Out-Null
+                throw 'Bounded launcher unexpectedly returned for the blocked probe'
+            }
+            catch {
+                if ($_.Exception.Message -notlike '*exceeded its 3-second end-to-end deadline*') { throw }
+            }
+            if (!(Test-Path -LiteralPath $childIdPath)) { throw 'The blocked probe did not start its child process' }
+            $childId = [int][IO.File]::ReadAllText($childIdPath)
+            if (Get-Process -Id $childId -ErrorAction SilentlyContinue) { throw "Probe child $childId survived its deadline" }
+            [Console]::WriteLine($childId)
+            """, result =>
+        {
+            Assert.False(MxcRepositoryTestSupport.IsProcessRunning(int.Parse(result.StandardOutput.Trim())));
+            Assert.True(result.DirectProcessInJob);
+            Assert.Equal(0U, result.ActiveJobProcessesAfterCleanup);
+        });
     }
 
-    [Fact]
-    public async Task RuntimePayload_BoundedRunner_ReturnsSingleProcessResult()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RuntimePayload_BoundedRunner_ReturnsSingleProcessResult(bool retainEvidence)
     {
-        await using var scripts = new MxcRepositoryTestSupport.TestDirectory();
-        var runner = Path.Combine(MxcRepositoryTestSupport.Root.FullName, "packaging",
-            "validate", "Invoke-BoundedProcess.ps1");
-        var script = Path.Combine(scripts.Path, "bounded-success.ps1");
-        await File.WriteAllTextAsync(script,
-            $$"""
-            $ErrorActionPreference = 'Stop'
-            $results = @(& '{{EscapePowerShellLiteral(runner)}}' -FileName 'pwsh' `
-                -ProcessArguments @('-NoProfile', '-NonInteractive', '-Command', 'Write-Output SDK_READY') `
+        await RunBoundedFixtureAsync($$"""
+            $results = @(& $runner -FileName 'pwsh' -StorageScope $storage `
+                -ProcessArguments @('-NoProfile', '-NonInteractive', '-Command',
+                    'if ($env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH -ne "false") { exit 1 }; Write-Output SDK_READY') `
                 -TimeoutSeconds 15)
             if ($results.Count -ne 1 -or $results[0].ExitCode -ne 0 -or
                 $results[0].StandardOutput.Trim() -ne 'SDK_READY') {
                 throw "Bounded runner returned unexpected process results: $($results.Count)"
             }
-            Write-Output 'Bounded runner result verified'
-            """);
+            Set-Content -LiteralPath $storage.GetPath('result.txt') -Value SDK_READY
+            {{(retainEvidence ? "throw 'Synthetic fixture assertion failed'" : "")}}
+            """, retainEvidence: retainEvidence);
+    }
 
+    private static async Task RunBoundedFixtureAsync(
+        string body,
+        Action<MxcRepositoryTestSupport.ProcessResult>? verify = null,
+        bool retainEvidence = false)
+    {
+        var repository = MxcRepositoryTestSupport.Root.FullName;
+        var fixture = Path.Combine(repository, "artifacts", $"bounded-fixture-{Guid.NewGuid():N}");
+        var checkout = Path.Combine(fixture, "checkout");
+        var scratch = Path.Combine(fixture, "scratch");
+        Directory.CreateDirectory(scratch);
+        // Only the broker inputs are mirrored: fixture scratch is outside that checkout,
+        // and the harness still calls the real packaging launcher.
+        foreach (var file in new[]
+        {
+            "Phantom.Workspaces.slnx",
+            Path.Combine("Phantom.Workspaces.Testing.Storage", "TestStorageBroker.cs"),
+            Path.Combine("scripts", "Import-TestStorageBroker.ps1"),
+            Path.Combine("scripts", "Invoke-TestStorageScenario.ps1"),
+        })
+        {
+            var destination = Path.Combine(checkout, file);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(Path.Combine(repository, file), destination);
+        }
+        var script = Path.Combine(fixture, "harness.ps1");
+        await File.WriteAllTextAsync(script, $$"""
+            param($repository, $binary)
+            $ErrorActionPreference = 'Stop'
+            $env:TEMP = $env:TMP = $env:TMPDIR = Join-Path $PSScriptRoot 'scratch'
+            Get-ChildItem Env:PHANTOM_TEST_STORAGE_* | Remove-Item
+            Set-Location (Join-Path $PSScriptRoot 'checkout')
+            $runner = Join-Path $repository 'packaging\validate\Invoke-BoundedProcess.ps1'
+            $ownedPath = & '.\scripts\Invoke-TestStorageScenario.ps1' -Scenario bounded -HostBinaryLocation $binary -Body {
+            param($storage)
+            {{body}}
+            $storage.Path
+            }
+            if ($ownedPath -isnot [string] -or !$ownedPath -or (Test-Path -LiteralPath $ownedPath)) {
+                throw 'Successful fixture did not retire'
+            }
+            """);
         var result = await MxcRepositoryTestSupport.InvokeAsync(
             "pwsh", MxcRepositoryTestSupport.CreateValidatorInvocationOptions(),
-            "-NoProfile", "-NonInteractive", "-File", script);
-        Assert.Equal(0, result.ExitCode);
-        Assert.Contains("Bounded runner result verified", result.StandardOutput);
+            "-NoProfile", "-NonInteractive", "-File", script, repository,
+            typeof(CopilotWrapperPackagingTests).Assembly.Location);
+        var diagnostic = $"Fixture: '{fixture}'.\n{result.StandardOutput}\n{result.StandardError}";
+        if (retainEvidence)
+        {
+            Assert.True(result.ExitCode != 0 &&
+                result.StandardError.Contains("Synthetic fixture assertion failed", StringComparison.Ordinal), diagnostic);
+            Assert.Contains("Test storage preserved for inspection:", result.StandardError);
+            var evidence = Assert.Single(Directory.EnumerateFiles(scratch, "result.txt", SearchOption.AllDirectories));
+            Assert.Equal("SDK_READY", (await File.ReadAllTextAsync(evidence)).Trim());
+        }
+        else
+        {
+            Assert.True(result.ExitCode == 0, diagnostic);
+            verify?.Invoke(result);
+        }
+        Directory.Delete(fixture, recursive: true);
     }
 
     [Theory]

@@ -1,3 +1,5 @@
+using System.Xml.Linq;
+
 namespace Phantom.Workspaces.Install.Tests;
 
 public sealed partial class CopilotWrapperNestedPublishTests
@@ -80,12 +82,18 @@ public sealed partial class CopilotWrapperNestedPublishTests
         var result = await MxcRepositoryTestSupport.InvokeAsync(
             "cmd", "/c", "mklink", "/J", junction, fixture.BaseDirectory);
         Assert.True(result.ExitCode == 0, result.StandardOutput + result.StandardError);
-        var clean = await fixture.CleanProjectAsync();
-        Assert.NotEqual(0, clean.ExitCode);
-        Assert.True(File.Exists(fixture.PointerFile));
-        Assert.True(File.Exists(fixture.OutsideFile));
-        fixture.AssertEntriesPresent();
-        Directory.Delete(junction);
+        try
+        {
+            var clean = await fixture.CleanProjectAsync();
+            Assert.NotEqual(0, clean.ExitCode);
+            Assert.True(File.Exists(fixture.PointerFile));
+            Assert.True(File.Exists(fixture.OutsideFile));
+            fixture.AssertEntriesPresent();
+        }
+        finally
+        {
+            Directory.Delete(junction);
+        }
     }
 
     [Fact]
@@ -213,6 +221,7 @@ public sealed partial class CopilotWrapperNestedPublishTests
         using var external = new MxcRepositoryTestSupport.TestDirectory();
         var result = await fixture.CleanWithOutDirAsync(external.Path);
         Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("outside the Install.Tests project", result.StandardOutput + result.StandardError);
         Assert.True(Directory.Exists(fixture.CacheRoot));
         Assert.True(File.Exists(fixture.PointerFile));
         Assert.True(File.Exists(fixture.OutsideFile));
@@ -224,27 +233,15 @@ public sealed partial class CopilotWrapperNestedPublishTests
     {
         using var fixture = new CacheCleanFixture();
         fixture.AddEntries();
-        var externalBase = Path.Combine(
-            MxcRepositoryTestSupport.Root.FullName, "TestResults",
-            $"external clean {Guid.NewGuid():N}");
+        using var external = new MxcRepositoryTestSupport.TestDirectory();
+        var externalBase = Path.Combine(external.Path, "external clean");
         Directory.CreateDirectory(externalBase);
-        try
-        {
-            var result = await MxcRepositoryTestSupport.InvokeAsync(
-                "dotnet", "clean",
-                Path.Combine("Phantom.Workspaces.Install.Tests",
-                    "Phantom.Workspaces.Install.Tests.csproj"),
-                "--nologo", "/nodeReuse:false",
-                $"-p:BaseIntermediateOutputPath={externalBase}{Path.DirectorySeparatorChar}");
-            Assert.NotEqual(0, result.ExitCode);
-            Assert.True(File.Exists(fixture.PointerFile));
-            Assert.True(File.Exists(fixture.OutsideFile));
-            fixture.AssertEntriesPresent();
-        }
-        finally
-        {
-            Directory.Delete(externalBase, true);
-        }
+        var result = await fixture.CleanWithIntermediateRootAsync(externalBase);
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("outside the Install.Tests project", result.StandardOutput + result.StandardError);
+        Assert.True(File.Exists(fixture.PointerFile));
+        Assert.True(File.Exists(fixture.OutsideFile));
+        fixture.AssertEntriesPresent();
     }
 
     [Fact]
@@ -289,7 +286,7 @@ public sealed partial class CopilotWrapperNestedPublishTests
                         cancellation)
             };
         }
-        using var fixture = new CacheCleanFixture();
+        using var fixture = new CacheCleanFixture(useProductProject: true);
         fixture.AddEntries();
         Assert.Equal(0, (await fixture.CleanProjectAsync(Stage("initial clean", "CleanSeconds"))).ExitCode);
         var result = await fixture.PrepareAsync(Stage("cold production preparation", "PrepareSeconds"));
@@ -335,7 +332,7 @@ public sealed partial class BuildIntegrationTests
     [Fact]
     public async Task CopilotWrapperPrerequisite_SolutionClean_RemovesInstallTestCache()
     {
-        using var fixture = new CacheCleanFixture();
+        using var fixture = new CacheCleanFixture(useProductProject: true);
         fixture.AddEntries();
         var result = await fixture.CleanSolutionAsync();
         Assert.True(result.ExitCode == 0, result.StandardOutput + result.StandardError);
@@ -345,13 +342,53 @@ public sealed partial class BuildIntegrationTests
 
 internal sealed class CacheCleanFixture : IDisposable
 {
-    private readonly string projectDirectory = Path.Combine(
-        MxcRepositoryTestSupport.Root.FullName, "Phantom.Workspaces.Install.Tests");
-    private readonly string name = "c s" + Guid.NewGuid().ToString("N")[..6];
+    private readonly MxcRepositoryTestSupport.TestDirectory? owner;
+    private readonly string projectPath;
+    private readonly string name;
     private readonly string outputDirectory;
 
-    internal CacheCleanFixture()
+    internal CacheCleanFixture(bool useProductProject = false)
     {
+        const string projectName = "Phantom.Workspaces.Install.Tests";
+        var repository = MxcRepositoryTestSupport.Root.FullName;
+        string projectDirectory;
+        if (useProductProject)
+        {
+            projectDirectory = Path.Combine(repository, projectName);
+            name = "c s" + Guid.NewGuid().ToString("N")[..6];
+        }
+        else
+        {
+            owner = new MxcRepositoryTestSupport.TestDirectory(compact: true);
+            projectDirectory = owner.Path;
+            name = "c s";
+        }
+        projectPath = Path.Combine(projectDirectory, projectName + ".csproj");
+        if (owner is not null)
+        {
+            try
+            {
+                // Exercise the evaluated production target without placing synthetic
+                // cache entries or junctions in the product project's obj tree.
+                var source = XDocument.Load(Path.Combine(repository, projectName, projectName + ".csproj"));
+                var target = Assert.Single(source.Root!.Elements("Target"),
+                    item => (string?)item.Attribute("Name") == "CleanCopilotWrapperTestPrerequisite");
+                var command = Assert.Single(target.Elements("Exec")).Attribute("Command")!;
+                const string relativeScript = @"$(MSBuildProjectDirectory)\..\scripts\clean-copilot-wrapper-test-prerequisite.ps1";
+                Assert.Contains(relativeScript, command.Value);
+                command.Value = command.Value.Replace(relativeScript,
+                    Path.Combine(repository, "scripts", "clean-copilot-wrapper-test-prerequisite.ps1"),
+                    StringComparison.Ordinal);
+                new XDocument(new XElement("Project", new XAttribute("Sdk", "Microsoft.NET.Sdk"),
+                    new XElement("PropertyGroup", new XElement("TargetFramework", "net10.0")),
+                    target)).Save(projectPath);
+            }
+            catch
+            {
+                owner.Dispose();
+                throw;
+            }
+        }
         BaseDirectory = Path.Combine(projectDirectory, "obj", name);
         outputDirectory = Path.Combine(projectDirectory, "bin", name);
         CacheRoot = Path.Combine(BaseDirectory, "mxcw");
@@ -389,35 +426,32 @@ internal sealed class CacheCleanFixture : IDisposable
         File.WriteAllText(LockFile, string.Empty);
     }
 
-    private string[] Arguments(string entryPoint) =>
+    private string[] Arguments(string entryPoint, string? intermediateRoot = null, string? outDir = null) =>
     [
         "clean", entryPoint, "--nologo", "/nodeReuse:false",
-        $"-p:BaseIntermediateOutputPath=obj\\{name}\\",
-        $"-p:BaseOutputPath=bin\\{name}\\"
+        $"-p:BaseIntermediateOutputPath={intermediateRoot ?? Path.Combine("obj", name)}{Path.DirectorySeparatorChar}",
+        outDir is null
+            ? $"-p:BaseOutputPath={Path.Combine("bin", name)}{Path.DirectorySeparatorChar}"
+            : $"-p:OutDir={outDir}{Path.DirectorySeparatorChar}",
+        .. (owner is not null ? ["-p:DesignTimeBuild=false"] : Array.Empty<string>())
     ];
 
     internal Task<MxcRepositoryTestSupport.ProcessResult> CleanProjectAsync() =>
-        MxcRepositoryTestSupport.InvokeAsync(
-            "dotnet", Arguments(Path.Combine("Phantom.Workspaces.Install.Tests",
-                "Phantom.Workspaces.Install.Tests.csproj")));
+        MxcRepositoryTestSupport.InvokeAsync("dotnet", Arguments(projectPath));
 
     internal Task<MxcRepositoryTestSupport.ProcessResult> CleanProjectAsync(
         MxcRepositoryTestSupport.InvocationOptions options) =>
-        MxcRepositoryTestSupport.InvokeAsync(
-            "dotnet", options, Arguments(Path.Combine("Phantom.Workspaces.Install.Tests",
-                "Phantom.Workspaces.Install.Tests.csproj")));
+        MxcRepositoryTestSupport.InvokeAsync("dotnet", options, Arguments(projectPath));
 
     internal Task<MxcRepositoryTestSupport.ProcessResult> CleanSolutionAsync() =>
         MxcRepositoryTestSupport.InvokeAsync(
             "dotnet", Arguments("Phantom.Workspaces.slnx"));
 
     internal Task<MxcRepositoryTestSupport.ProcessResult> CleanWithOutDirAsync(string outDir) =>
-        MxcRepositoryTestSupport.InvokeAsync("dotnet",
-            "clean", Path.Combine("Phantom.Workspaces.Install.Tests",
-                "Phantom.Workspaces.Install.Tests.csproj"),
-            "--nologo", "/nodeReuse:false",
-            $"-p:BaseIntermediateOutputPath=obj\\{name}\\",
-            $"-p:OutDir={outDir}{Path.DirectorySeparatorChar}");
+        MxcRepositoryTestSupport.InvokeAsync("dotnet", Arguments(projectPath, outDir: outDir));
+
+    internal Task<MxcRepositoryTestSupport.ProcessResult> CleanWithIntermediateRootAsync(string intermediateRoot) =>
+        MxcRepositoryTestSupport.InvokeAsync("dotnet", Arguments(projectPath, intermediateRoot));
 
     internal Task<MxcRepositoryTestSupport.ProcessResult> PrepareAsync(
         MxcRepositoryTestSupport.InvocationOptions options) =>
@@ -454,6 +488,11 @@ internal sealed class CacheCleanFixture : IDisposable
 
     public void Dispose()
     {
+        if (owner is not null)
+        {
+            owner.Dispose();
+            return;
+        }
         if (Directory.Exists(BaseDirectory))
             Directory.Delete(BaseDirectory, true);
         if (Directory.Exists(outputDirectory))
