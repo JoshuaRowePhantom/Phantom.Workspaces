@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory)]
     [string] $ProjectDirectory,
     [Parameter(Mandatory)]
-    [string] $BaseIntermediateOutputPath
+    [string] $BaseIntermediateOutputPath,
+    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY
 )
 
 $ErrorActionPreference = 'Stop'
@@ -383,7 +384,9 @@ $mutex = [System.Threading.Mutex]::new(
     "Local\Phantom.Workspaces.CopilotWrapperPrerequisite.$rootIdentity")
 $ownsMutex = $false
 $stagingDirectory = $null
-$productionIntermediateDirectory = $null
+$workingStorage = $null
+$workingParent = $null
+$preparationFailure = $null
 try
 {
     try
@@ -422,6 +425,24 @@ try
 
     if ($null -eq $cacheDirectory)
     {
+        if (-not $HostBinaryLocation -or -not [IO.File]::Exists($HostBinaryLocation))
+        {
+            throw 'Cold prerequisite preparation requires the existing installer test target binary.'
+        }
+        $storageBinary = if ($env:PHANTOM_TEST_STORAGE_SCOPE) {
+            $env:PHANTOM_TEST_STORAGE_BINARY
+        } else { $HostBinaryLocation }
+        $broker = & (Join-Path $PSScriptRoot 'Import-TestStorageBroker.ps1') `
+            -RepositoryRoot $RepositoryRoot -HostBinaryLocation $storageBinary
+        $role = "cw-$($rootIdentity.Substring(0, 12))"
+        if ($env:PHANTOM_TEST_STORAGE_SCOPE)
+        {
+            $workingParent = [Phantom.Workspaces.Testing.Storage.TestStorageBroker]::BorrowIssuedScope()
+            $workingStorage = $workingParent.CreateChildScopeForParentOutcome($role)
+        }
+        else { $workingStorage = $broker.CreateScope($role) }
+        Write-Host "Prerequisite working storage: $($workingStorage.Path)"
+
         New-Item -ItemType Directory -Path $CacheRoot -Force | Out-Null
         Get-ChildItem `
                 -LiteralPath $CacheRoot `
@@ -432,9 +453,7 @@ try
         $stagingDirectory = Join-Path `
             $CacheRoot `
             "$($sourceFingerprint.Substring(0, 16)).staging-$PID"
-        $productionIntermediateDirectory = Join-Path `
-            $RepositoryRoot `
-            "artifacts\cw-$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+        $productionIntermediateDirectory = $workingStorage.Path
         $cargoTargetDirectory = Join-Path $productionIntermediateDirectory 'cargo'
         $dotnetArtifactsDirectory = Join-Path $productionIntermediateDirectory 'dotnet'
         $publishDirectory = Join-Path $productionIntermediateDirectory 'publish'
@@ -466,10 +485,13 @@ try
                 "-p:ArtifactsPath=$dotnetArtifactsDirectory"
                 "-p:CopilotWrapperPublishIntermediateRoot=$productionIntermediateDirectory\"
             )
+            # The stream pipeline must return before its storage use can retire.
+            $publishUse = $workingStorage.AcquireUse('Streaming publish exit and output drain')
             $publishResult = Invoke-WithDotNetPathOptOut {
                 & (Join-Path $PSScriptRoot 'Invoke-StreamingNativeProcess.ps1') `
                     -FileName dotnet -ProcessArguments $publishArguments
             }
+            $publishUse.Dispose()
             $publishLog = $publishResult.Output
             if ($publishResult.ExitCode -ne 0)
             {
@@ -540,7 +562,7 @@ try
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-CopilotRuntimePayload.ps1') `
                 -PayloadDirectory $publishDirectory `
                 -RuntimeIdentifier $runtimeIdentifier `
-                -HostBinaryLocation (Join-Path $publishDirectory 'Phantom.Workspaces.exe')
+                -ParentScope $workingStorage
             & (Join-Path $RepositoryRoot 'packaging\validate\Assert-MxcRuntimePayload.ps1') `
                 -PayloadDirectory $publishDirectory `
                 -RuntimeIdentifier $runtimeIdentifier `
@@ -550,7 +572,8 @@ try
                 -PublishDirectory $publishDirectory `
                 -ManagedOutputPath $dotnetArtifactsDirectory `
                 -Version $appReleaseVersion `
-                -RuntimeIdentifier $runtimeIdentifier
+                -RuntimeIdentifier $runtimeIdentifier `
+                -ParentScope $workingStorage
         }
         finally
         {
@@ -845,11 +868,6 @@ try
             -Value $cacheKey `
             -Encoding utf8NoBOM
 
-        Remove-Item -LiteralPath $cargoTargetDirectory -Recurse -Force
-        Remove-Item -LiteralPath $dotnetArtifactsDirectory -Recurse -Force
-        Remove-Item -LiteralPath $publishDirectory -Recurse -Force
-        Remove-Item -LiteralPath $productionIntermediateDirectory -Recurse -Force
-
         $cacheDirectory = Join-Path $CacheRoot $cacheKey.Substring(0, 16)
         if (Test-CompletedCache $cacheDirectory $CacheRoot $sourceFingerprint)
         {
@@ -880,17 +898,32 @@ try
     $temporaryPathOutput = "$PathOutputFile.$PID.$([Guid]::NewGuid().ToString('N'))"
     Set-Content -LiteralPath $temporaryPathOutput -Value $cacheDirectory -Encoding utf8NoBOM
     [IO.File]::Move($temporaryPathOutput, $PathOutputFile, $true)
+    if ($null -ne $workingStorage) { $workingStorage.Complete() }
+}
+catch
+{
+    $preparationFailure = $_.Exception
+    if ($null -ne $workingStorage)
+    {
+        [Console]::Error.WriteLine("Prerequisite working storage retained: $($workingStorage.Path)")
+    }
+    throw
 }
 finally
 {
-    if ($stagingDirectory -and (Test-Path -LiteralPath $stagingDirectory))
+    $retirementFailures = [Collections.Generic.List[Exception]]::new()
+    try
     {
-        Remove-Item -LiteralPath $stagingDirectory -Recurse -Force
+        if ($stagingDirectory -and (Test-Path -LiteralPath $stagingDirectory))
+        {
+            Remove-Item -LiteralPath $stagingDirectory -Recurse -Force
+        }
     }
-    if ($productionIntermediateDirectory -and
-        (Test-Path -LiteralPath $productionIntermediateDirectory))
+    catch { $retirementFailures.Add($_.Exception) }
+    foreach ($resource in @($workingStorage, $workingParent))
     {
-        Remove-Item -LiteralPath $productionIntermediateDirectory -Recurse -Force
+        if ($null -eq $resource) { continue }
+        try { $resource.Dispose() } catch { $retirementFailures.Add($_.Exception) }
     }
     if ($ownsMutex)
     {
@@ -898,4 +931,9 @@ finally
     }
     $mutex.Dispose()
     $rootLease.Dispose()
+    if ($retirementFailures.Count)
+    {
+        if ($null -ne $preparationFailure) { $retirementFailures.Insert(0, $preparationFailure) }
+        throw [AggregateException]::new('Prerequisite preparation and/or retirement failed.', $retirementFailures)
+    }
 }

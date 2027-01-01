@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory)]
     [string] $Version,
     [Parameter(Mandatory)]
-    [string] $RuntimeIdentifier
+    [string] $RuntimeIdentifier,
+    [object] $ParentScope
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,7 @@ $binary = if ($env:PHANTOM_TEST_STORAGE_SCOPE) {
 
 # This archive is only a validation input, not a release asset or cache transaction.
 & (Join-Path $PSScriptRoot 'Invoke-TestStorageScenario.ps1') `
-    -RepositoryRoot $RepositoryRoot -HostBinaryLocation $binary -Scenario 'cw-zip' -Body {
+    -RepositoryRoot $RepositoryRoot -HostBinaryLocation $binary -ParentScope $ParentScope -Scenario 'cw-zip' -Body {
     param($storage)
     $archive = & (Join-Path $RepositoryRoot 'packaging\zip\New-ReleaseZip.ps1') `
         -PublishDirectory $PublishDirectory -Version $Version `
