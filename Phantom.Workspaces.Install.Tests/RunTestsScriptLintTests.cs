@@ -61,60 +61,116 @@ public sealed class RunTestsScriptLintTests
         string outcome, int executed, int passed, int failed, int nativeExit,
         bool benignEmptyMatch, bool buildError, int expectedExit, bool stopOnFirstFailure)
     {
-        await using var fixture = new MxcRepositoryTestSupport.TestDirectory();
-        string Trx(string result, int count, int successes, int failures) =>
-            $"""
-            <TestRun><Results><UnitTestResult testName="synthetic" outcome="{(failures == 0 ? "Passed" : "Failed")}" /></Results>
-            <ResultSummary outcome="{result}"><Counters total="{count}" executed="{count}" passed="{successes}" failed="{failures}" /></ResultSummary></TestRun>
-            """;
-        var ordinary = Path.Combine(fixture.Path, "ordinary.trx");
-        var cold = Path.Combine(fixture.Path, "cold.trx");
-        var archive = Path.Combine(fixture.Path, "archival-copy.trx");
-        var dump = Path.Combine(fixture.Path, "diagnostic-sentinel.dmp");
-        File.WriteAllText(ordinary, Trx(outcome, executed, passed, failed));
-        File.WriteAllText(cold, Trx("Completed", 1, 1, 0));
-        File.WriteAllText(archive, Trx("Completed", 999, 999, 0));
-        File.SetLastWriteTimeUtc(archive, DateTime.UtcNow.AddDays(1));
-        File.WriteAllText(dump, "synthetic preservation sentinel, not a native dump");
-        var log = Path.Combine(fixture.Path, "synthetic-runner.log");
-        var script = Path.Combine(FindRepositoryRoot().FullName, "scripts", "run-tests.ps1");
-        var target = Path.Combine(FindRepositoryRoot().FullName,
-            "Phantom.Workspaces.Install.Tests", "Phantom.Workspaces.Install.Tests.csproj");
-        var harness = Path.Combine(fixture.Path, "synthetic-dotnet-harness.ps1");
-        File.WriteAllText(harness, $$"""
-            # Synthetic native output for behavioral tests; not an acceptance run.
-            function global:dotnet {
-                if ($args -contains 'xUnit.StopOnFail=true') { 'synthetic fail-fast enabled' }
-                if (($args -join ' ') -like '*FullyQualifiedName!=*') {
-                    'Results File: {{ordinary}}'
-                    'Results File: {{ordinary}}'
-                    {{(benignEmptyMatch ? "'Could not find files for the given pattern'" : "")}}
-                    {{(buildError ? "'synthetic.cs: error CS0000: synthetic build error'" : "")}}
-                    $global:LASTEXITCODE = {{nativeExit}}
-                } else {
-                    'Results File: {{cold}}'
-                    $global:LASTEXITCODE = 0
-                }
-            }
-            & '{{script}}' -NoBuild -Mode full -TestProject '{{target}}' -TestResultsPath '{{log}}' {{(stopOnFirstFailure ? "-StopOnFirstFailure" : "")}}
-            exit $LASTEXITCODE
-            """);
-        var result = await MxcRepositoryTestSupport.InvokeAsync(
-            "pwsh", "-NoProfile", "-NonInteractive", "-File", harness);
-        Assert.True(expectedExit == result.ExitCode,
-            $"Expected synthetic runner exit {expectedExit}; actual {result.ExitCode}.\n{result.StandardOutput}\n{result.StandardError}");
-        var output = File.ReadAllText(log);
+        var repository = FindRepositoryRoot().FullName;
+        var fixture = Path.Combine(repository, "artifacts", $"synthetic-runner-{Guid.NewGuid():N}");
+        var checkout = Path.Combine(fixture, "checkout");
+        var scratch = Path.Combine(fixture, "scratch");
+        Directory.CreateDirectory(scratch);
+        // The broker rejects scratch inside its checkout. Mirror just its inputs so this
+        // synthetic child can put scratch beside the mirror without changing the test host.
+        foreach (var file in new[]
+        {
+            "Phantom.Workspaces.slnx",
+            Path.Combine("Phantom.Workspaces.Testing.Storage", "TestStorageBroker.cs"),
+            Path.Combine("scripts", "Import-TestStorageBroker.ps1"),
+            Path.Combine("scripts", "Invoke-TestStorageScenario.ps1"),
+        })
+        {
+            var destination = Path.Combine(checkout, file);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(Path.Combine(repository, file), destination);
+        }
         var skippedColdPartition = stopOnFirstFailure && nativeExit != 0;
         var coldCount = skippedColdPartition ? 0 : 1;
-        Assert.Equal(stopOnFirstFailure, output.Contains("synthetic fail-fast enabled", StringComparison.Ordinal));
-        Assert.Equal(skippedColdPartition, output.Contains("later partitions were not started", StringComparison.Ordinal));
-        Assert.Equal(!skippedColdPartition, output.Contains($"Results File: {cold}", StringComparison.Ordinal));
-        Assert.Contains($"Executed : {executed + coldCount}", output);
-        Assert.Contains($"Passed   : {passed + coldCount}", output);
-        Assert.Contains($"Failed   : {failed}", output);
-        Assert.True(File.Exists(dump));
-        if (benignEmptyMatch)
-            Assert.Contains("dotnet test exited with code 1", result.StandardOutput);
+        var harness = Path.Combine(fixture, "synthetic-dotnet-harness.ps1");
+        File.WriteAllText(harness, $$"""
+            param($repository, $binary, [switch] $RetainEvidence)
+            $ErrorActionPreference = 'Stop'
+            $env:TEMP = $env:TMP = $env:TMPDIR = Join-Path $PSScriptRoot 'scratch'
+            Get-ChildItem Env:PHANTOM_TEST_STORAGE_* | Remove-Item
+            Set-Location (Join-Path $PSScriptRoot 'checkout')
+            $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = 'true'
+            function Write-Trx($path, $outcome, $executed, $passed, $failed) {
+                $result = if ($failed -eq 0) { 'Passed' } else { 'Failed' }
+                Set-Content -LiteralPath $path -Value (
+                    "<TestRun><Results><UnitTestResult testName=`"synthetic`" outcome=`"$result`" /></Results>" +
+                    "<ResultSummary outcome=`"$outcome`"><Counters total=`"$executed`" executed=`"$executed`" passed=`"$passed`" failed=`"$failed`" /></ResultSummary></TestRun>")
+            }
+            function Invoke-RunnerFixture($storage) {
+                $ordinary = $storage.GetPath('ordinary.trx')
+                $cold = $storage.GetPath('cold.trx')
+                $archive = $storage.GetPath('archival-copy.trx')
+                $dump = $storage.GetPath('diagnostic-sentinel.dmp')
+                $log = $storage.GetPath('synthetic-runner.log')
+                Write-Trx $ordinary '{{outcome}}' {{executed}} {{passed}} {{failed}}
+                Write-Trx $cold 'Completed' 1 1 0
+                Write-Trx $archive 'Completed' 999 999 0
+                (Get-Item -LiteralPath $archive).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(1)
+                Set-Content -LiteralPath $dump -Value 'synthetic preservation sentinel, not a native dump'
+                function global:dotnet {
+                    if ($env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH -ne 'false') { throw 'Runner lost PATH opt-out' }
+                    if ($args -contains 'xUnit.StopOnFail=true') { 'synthetic fail-fast enabled' }
+                    if (($args -join ' ') -like '*FullyQualifiedName!=*') {
+                        "Results File: $ordinary"
+                        "Results File: $ordinary"
+                        {{(benignEmptyMatch ? "'Could not find files for the given pattern'" : "")}}
+                        {{(buildError ? "'synthetic.cs: error CS0000: synthetic build error'" : "")}}
+                        $global:LASTEXITCODE = {{nativeExit}}
+                    } else {
+                        "Results File: $cold"
+                        $global:LASTEXITCODE = 0
+                    }
+                }
+                $script = Join-Path $repository 'scripts\run-tests.ps1'
+                $target = Join-Path $repository 'Phantom.Workspaces.Install.Tests\Phantom.Workspaces.Install.Tests.csproj'
+                $runnerOutput = & $script -NoBuild -Mode full -TestProject $target -TestResultsPath $log {{(stopOnFirstFailure ? "-StopOnFirstFailure" : "")}} 6>&1
+                if ($LASTEXITCODE -ne {{expectedExit}}) { throw "Unexpected runner exit: $LASTEXITCODE; $runnerOutput" }
+                $output = Get-Content -LiteralPath $log -Raw
+                if ($output.Contains('synthetic fail-fast enabled') -ne ${{stopOnFirstFailure.ToString().ToLowerInvariant()}} -or
+                    $output.Contains('later partitions were not started') -ne ${{skippedColdPartition.ToString().ToLowerInvariant()}} -or
+                    $output.Contains("Results File: $cold") -eq ${{skippedColdPartition.ToString().ToLowerInvariant()}}) {
+                    throw "Incorrect partition accounting: $output"
+                }
+                foreach ($line in 'Executed : {{executed + coldCount}}', 'Passed   : {{passed + coldCount}}', 'Failed   : {{failed}}') {
+                    if ($line -notin ($output -split '\r?\n')) { throw "Missing count '$line': $output" }
+                }
+                if (!(Test-Path -LiteralPath $dump)) { throw 'Runner deleted the diagnostic sentinel' }
+                if (${{benignEmptyMatch.ToString().ToLowerInvariant()}} -and
+                    ($runnerOutput | Out-String) -notlike '*dotnet test exited with code 1*') {
+                    throw 'Runner did not report the nonzero result'
+                }
+                if ($env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH -ne 'true') { throw 'Runner changed the parent environment' }
+                if ($RetainEvidence) { throw 'Synthetic fixture assertion failed' }
+                $storage.Path
+            }
+            $ownedPath = & '.\scripts\Invoke-TestStorageScenario.ps1' -Scenario runner -HostBinaryLocation $binary -Body {
+                param($storage)
+                Invoke-RunnerFixture $storage
+            }
+            if ($ownedPath -isnot [string] -or !$ownedPath -or (Test-Path -LiteralPath $ownedPath)) {
+                throw 'Successful fixture did not retire'
+            }
+            """);
+        var binary = typeof(RunTestsScriptLintTests).Assembly.Location;
+        var result = await MxcRepositoryTestSupport.InvokeAsync(
+            "pwsh", "-NoProfile", "-NonInteractive", "-File", harness, repository, binary);
+        Assert.True(result.ExitCode == 0,
+            $"Synthetic runner fixture failed: '{fixture}'.\n{result.StandardOutput}\n{result.StandardError}");
+        if (skippedColdPartition)
+        {
+            // An expected runner failure is a passing case above. A fixture assertion
+            // failure after that same run must retain the log, TRX, and sentinel.
+            var retained = await MxcRepositoryTestSupport.InvokeAsync(
+                "pwsh", "-NoProfile", "-NonInteractive", "-File", harness, repository, binary, "-RetainEvidence");
+            Assert.True(retained.ExitCode != 0 &&
+                retained.StandardError.Contains("Synthetic fixture assertion failed", StringComparison.Ordinal),
+                $"Fixture retention control did not reach the injected failure: '{fixture}'.\n{retained.StandardOutput}\n{retained.StandardError}");
+            Assert.Contains("Test storage preserved for inspection:", retained.StandardError);
+            var log = Assert.Single(Directory.EnumerateFiles(scratch, "synthetic-runner.log", SearchOption.AllDirectories));
+            Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName(log)!, "ordinary.trx")));
+            Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName(log)!, "diagnostic-sentinel.dmp")));
+        }
+        Directory.Delete(fixture, recursive: true);
     }
 
     [Theory]
