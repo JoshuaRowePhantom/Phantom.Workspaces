@@ -12,6 +12,90 @@ namespace Phantom.Workspaces.Tests;
 
 public sealed class EntityCardViewModelTests : IAsyncDisposable
 {
+    [AvaloniaFact]
+    public async Task EntityCardViewModel_ShortcutsMaterialized_PreservesPresentationMetadata()
+    {
+        var entity = CreateEntity("entity");
+        var manager = new ShortcutManager();
+        manager.AddShortcutHandler(new TestShortcutHandler(Shortcut.VsCode.Name));
+        manager.AddShortcutHandler(new TestShortcutHandler(Shortcut.VsCodeWeb.Name));
+        var card = new EntityCardViewModel(entity);
+        card.SetShortcutContext(this.mainWindowViewModel, manager);
+        await card.ResolveShortcutsAsync();
+        AssertMetadata(card.Shortcuts);
+        AssertMetadata(await EntityShortcutViewModel.PopulateShortcutsAsync(this.mainWindowViewModel, entity, manager));
+        entity.UpdateSnapshot(CreateSnapshot("note"));
+        await card.ResolveShortcutsAsync();
+        AssertMetadata(card.Shortcuts);
+
+        void AssertMetadata(System.Collections.Generic.IReadOnlyCollection<EntityShortcutViewModel> shortcuts)
+        {
+            Assert.Equal(2, shortcuts.Count);
+            foreach (var shortcut in shortcuts)
+            {
+                var definition = shortcut.Shortcut.Name == "VsCode" ? Shortcut.VsCode : Shortcut.VsCodeWeb;
+                Assert.Same(definition, shortcut.Shortcut);
+                Assert.Same(definition.Content, shortcut.Shortcut.Content);
+                Assert.Same(entity, shortcut.Entity);
+                Assert.Same(manager, shortcut.ShortcutManager);
+            }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task EntityCardViewModel_ExternalAndNote_SnapshotUpdateRefreshesLinksAndContent()
+    {
+        var broker = await EntityBroker.CreateInitializedAsync(
+            new UnknownRepositorySource(), TestContext.Current.CancellationToken);
+        var catalog = await EntityTypeViewCatalog.CreateAsync(broker);
+        var entity = new SubscribedEntityViewModel(ExternalEntityCardViewModelTests.MixedExternalNoteTestData.CreateSnapshot());
+        var card = new EntityCardViewModel(entity,
+            fieldEditorFactory: new FieldEditorFactory(broker, catalog),
+            autoResolveCardView: true);
+        Assert.Empty(card.FieldEditors);
+        card.EnsureFieldEditorsBuilt();
+        await card.FieldEditorsBuildTask;
+        Assert.Equal("content", Assert.Single(card.FieldEditors).FieldName);
+
+        entity.UpdateSnapshot(ExternalEntityCardViewModelTests.MixedExternalNoteTestData.CreateSnapshot(
+            url: "https://example.com/second", body: "# Second note"));
+        await card.FieldEditorsBuildTask;
+
+        Assert.Equal("external-note", card.CardViewName);
+        Assert.True(card.ShowFieldEditors);
+        Assert.Equal("https://example.com/second", Assert.Single(card.ExternalCard!.Urls).Url);
+        var editor = Assert.IsType<LocalizedMimeAttachmentFieldEditorViewModel>(Assert.Single(card.FieldEditors));
+        Assert.Equal("# Second note",
+            Assert.IsType<MarkdownMimeAttachmentFieldEditorViewModel>(editor.ActiveEditor).TextContent);
+
+        entity.UpdateSnapshot(ExternalEntityCardViewModelTests.MixedExternalNoteTestData.CreateSnapshot(
+            types: "\"entity\", \"note\""));
+        await card.FieldEditorsBuildTask;
+        Assert.Equal("raw", card.CardViewName);
+        Assert.Null(card.ExternalCard);
+        Assert.True(card.ShowFieldEditors);
+
+        entity.UpdateSnapshot(ExternalEntityCardViewModelTests.MixedExternalNoteTestData.CreateSnapshot());
+        await card.FieldEditorsBuildTask;
+        Assert.Equal("external-note", card.CardViewName);
+        Assert.NotNull(card.ExternalCard);
+        Assert.Equal("content", Assert.Single(card.FieldEditors).FieldName);
+    }
+
+    [AvaloniaFact]
+    public void EntityCardViewModel_ExplicitRaw_RemainsRawAfterTypeChange()
+    {
+        var entity = new SubscribedEntityViewModel(
+            ExternalEntityCardViewModelTests.MixedExternalNoteTestData.CreateSnapshot(
+                types: "\"entity\", \"note\""));
+        var card = new EntityCardViewModel(entity, cardViewName: EntityCardViewResolver.RawViewName);
+
+        entity.UpdateSnapshot(ExternalEntityCardViewModelTests.MixedExternalNoteTestData.CreateSnapshot());
+
+        Assert.Equal(EntityCardViewResolver.RawViewName, card.CardViewName);
+        Assert.Null(card.ExternalCard);
+    }
+
     private readonly MainWindowViewModel mainWindowViewModel;
 
     public EntityCardViewModelTests()
@@ -119,7 +203,8 @@ public sealed class EntityCardViewModelTests : IAsyncDisposable
         public override ValueTask<bool> ShouldApplyTo(
             MainWindowViewModel mainWindowViewModel,
             Shortcut shortcut,
-            SubscribedEntityViewModel entityViewModel)
+            SubscribedEntityViewModel entityViewModel,
+            CancellationToken cancellationToken = default)
             => ValueTask.FromResult(string.Equals(shortcut.Name, this.shortcutName, StringComparison.Ordinal));
 
         public override Task<bool> Handle(
@@ -143,7 +228,8 @@ public sealed class EntityCardViewModelTests : IAsyncDisposable
         public override ValueTask<bool> ShouldApplyTo(
             MainWindowViewModel mainWindowViewModel,
             Shortcut shortcut,
-            SubscribedEntityViewModel entityViewModel)
+            SubscribedEntityViewModel entityViewModel,
+            CancellationToken cancellationToken = default)
             => ValueTask.FromResult(
                 string.Equals(shortcut.Name, this.shortcutName, StringComparison.Ordinal)
                 && entityViewModel.IsEntityType(this.entityType));
@@ -229,7 +315,8 @@ public sealed class EntityCardViewModelTests : IAsyncDisposable
         // its assignment and leave Shortcuts unchanged.
         using var staleCts = new CancellationTokenSource();
         staleCts.Cancel();
-        await card.ResolveShortcutsAsync(staleCts.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => card.ResolveShortcutsAsync(staleCts.Token));
 
         Assert.Same(expected, card.Shortcuts);
     }

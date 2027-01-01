@@ -8,18 +8,22 @@ using Phantom.Workspaces.Data;
 
 namespace Phantom.Workspaces.Data.Web.Client;
 
+/// <summary>
+/// An <see cref="IDataAccessLayer"/> over the remote web data endpoint. It consumes an already-
+/// authenticated <see cref="HttpClient"/> and knows nothing about dev tunnels or tokens: attaching the
+/// <c>X-Tunnel-Authorization</c> header and retrying on a relay <c>401</c> are owned by the shared
+/// <c>DevTunnelAuthenticationHandler</c> in the client's pipeline (issue #1456).
+/// </summary>
 public sealed class WebClientDataAccessLayer : IDataAccessLayer, IDisposable
 {
     private readonly HttpClient httpClient;
     private readonly bool ownsHttpClient;
-    private readonly Func<string?>? devTunnelAccessTokenResolver;
     private static readonly JsonSerializerOptions JsonSerializerOptions = WebDataAccessJsonSerialization.Options;
 
     public WebClientDataAccessLayer(
         string endpoint,
-        string? devTunnelAccessToken = null,
-        Func<string?>? devTunnelAccessTokenResolver = null,
-        HttpClient? httpClient = null)
+        HttpClient? httpClient = null,
+        bool ownsHttpClient = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpoint);
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri))
@@ -31,18 +35,11 @@ public sealed class WebClientDataAccessLayer : IDataAccessLayer, IDisposable
         {
             BaseAddress = endpointUri,
         };
-        this.ownsHttpClient = httpClient is null;
-        this.devTunnelAccessTokenResolver = devTunnelAccessTokenResolver;
+        this.ownsHttpClient = httpClient is null || ownsHttpClient;
 
         if (this.httpClient.BaseAddress is null)
         {
             this.httpClient.BaseAddress = endpointUri;
-        }
-
-        if (!string.IsNullOrWhiteSpace(devTunnelAccessToken)
-            && !this.httpClient.DefaultRequestHeaders.Contains("X-Tunnel-Authorization"))
-        {
-            this.httpClient.DefaultRequestHeaders.Add("X-Tunnel-Authorization", $"tunnel {devTunnelAccessToken}");
         }
     }
 
@@ -99,36 +96,6 @@ public sealed class WebClientDataAccessLayer : IDataAccessLayer, IDisposable
                 $"Web data access call to '{relativeUri}' timed out.",
                 statusCode: null,
                 exception);
-        }
-
-        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized && this.devTunnelAccessTokenResolver is not null)
-        {
-            response.Dispose();
-            var freshToken = this.devTunnelAccessTokenResolver();
-            if (!string.IsNullOrWhiteSpace(freshToken))
-            {
-                this.httpClient.DefaultRequestHeaders.Remove("X-Tunnel-Authorization");
-                this.httpClient.DefaultRequestHeaders.Add("X-Tunnel-Authorization", $"tunnel {freshToken}");
-            }
-
-            try
-            {
-                response = await this.httpClient.PostAsJsonAsync(relativeUri, request, JsonSerializerOptions, cancellationToken).ConfigureAwait(false);
-            }
-            catch (HttpRequestException exception)
-            {
-                throw new WebDataAccessRequestException(
-                    $"Web data access call to '{relativeUri}' could not reach the server: {exception.Message}",
-                    exception.StatusCode,
-                    exception);
-            }
-            catch (TaskCanceledException exception) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new WebDataAccessRequestException(
-                    $"Web data access call to '{relativeUri}' timed out.",
-                    statusCode: null,
-                    exception);
-            }
         }
 
         using (response)

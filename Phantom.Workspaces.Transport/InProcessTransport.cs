@@ -54,6 +54,7 @@ public static class InProcessTransport
                 throw new InvalidOperationException("Peer transport not set.");
             }
 
+            request = request.Clone();
             var channelId = Guid.NewGuid().ToString();
             
             var localChannel = new InProcessMessageChannel(channelId, this);
@@ -88,13 +89,19 @@ public static class InProcessTransport
                 {
                     try
                     {
-                        await _peer._registry.OnChannelOpenAsync(request, remoteChannel, ct);
+                        var owner = await _peer._registry.OnChannelOpenAsync(request, remoteChannel, ct);
+                        if (owner is null)
+                            localChannel.Complete(ChannelOpenRejectedException.Create(channelId,
+                                ChannelOpenRejectedException.ReadCorrelation(request), "no-listener",
+                                "No in-process listener handled the channel request."));
                     }
-                    catch
+                    catch (Exception error)
                     {
+                        localChannel.Complete(error);
                     }
                 });
             }
+            else localChannel.Complete(new TransportException("The peer has no channel registry."));
 
             return localChannel;
         }
@@ -109,19 +116,25 @@ public static class InProcessTransport
             if (_disposed) return;
             _disposed = true;
 
+            InProcessMessageChannel[] channels;
             await _lock.WaitAsync();
             try
             {
-                foreach (var channel in _channels.Values)
-                {
-                    await channel.DisposeAsync();
-                }
+                channels = _channels.Values.ToArray();
                 _channels.Clear();
             }
             finally
             {
                 _lock.Release();
             }
+            foreach (var channel in channels) await channel.DisposeAsync();
+        }
+
+        internal async Task RemoveChannelAsync(string id)
+        {
+            await this._lock.WaitAsync();
+            try { this._channels.Remove(id); }
+            finally { this._lock.Release(); }
         }
     }
 
@@ -147,6 +160,7 @@ public static class InProcessTransport
         public ChannelWriter<JsonElement> Writer => new ForwardingChannelWriter(this);
 
         public ChannelReader<JsonElement> Reader => _inbound.Reader;
+        internal void Complete(Exception error) => this._inbound.Writer.TryComplete(error);
 
         private sealed class ForwardingChannelWriter : ChannelWriter<JsonElement>
         {
@@ -199,7 +213,8 @@ public static class InProcessTransport
                 {
                 }
             }
+            await this._owner.RemoveChannelAsync(this._channelId);
+            if (this._peer is { } peer) await peer._owner.RemoveChannelAsync(this._channelId);
         }
     }
 }
-

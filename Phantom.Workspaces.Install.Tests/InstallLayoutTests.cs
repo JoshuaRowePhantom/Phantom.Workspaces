@@ -97,6 +97,33 @@ public sealed class InstallLayoutTests
         Assert.False(layout.IsManagedExecutable(@"X:\downloads\extracted\Phantom.Workspaces.exe"));
     }
 
+    [Theory]
+    [InlineData("copilot.exe")]
+    [InlineData("copilot-runtime.exe")]
+    [InlineData("runtime.node")]
+    [InlineData("phantom-copilot-wrapper.exe")]
+    [InlineData("mxc_ffi.dll")]
+    [InlineData("plm.exe")]
+    [InlineData("MXC-LICENSE.md")]
+    public void Bootstrap_InstalledPayload_PreservesRuntimeNestedPath(string fileName)
+    {
+        var fileSystem = new InMemoryFileSystem();
+        var layout = new InstallLayout(fileSystem, AppRoot);
+        const string payloadDirectory = @"X:\downloads\extracted";
+        const string rid = "win-x64";
+        SeedPayload(fileSystem, payloadDirectory);
+        var payloadRuntime = Path.Combine(payloadDirectory, "runtimes", rid, "native", fileName);
+        fileSystem.WriteAllText(payloadRuntime, "fixture-bytes");
+
+        layout.Bootstrap(payloadDirectory, "0.1.0", FixedInstant);
+
+        var installedRuntime = Path.Combine(
+            layout.GetVersionDirectory("0.1.0"), "runtimes", rid, "native", fileName);
+        Assert.True(
+            fileSystem.FileExists(installedRuntime),
+            $"Expected installed nested runtime path to survive Bootstrap: {installedRuntime}");
+    }
+
     private static string SeedPayload(InMemoryFileSystem fileSystem, string payloadDirectory)
     {
         fileSystem.CreateDirectory(payloadDirectory);

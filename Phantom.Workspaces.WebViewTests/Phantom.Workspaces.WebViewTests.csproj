@@ -20,5 +20,14 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Phantom.Workspaces\Phantom.Workspaces.csproj" />
+    <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Phantom.Workspaces.Testing\Xunit3StorageTestFramework.cs" Link="Infrastructure\StorageTestFramework.cs" />
+    <Compile Include="..\Phantom.Workspaces.Testing\NativeWebViewTestHost.cs" Link="Infrastructure\NativeWebViewTestHost.cs" />
+    <Compile Include="..\Phantom.Workspaces.Testing\NativeWebViewTestHost.Interop.cs" Link="Infrastructure\NativeWebViewTestHost.Interop.cs" />
+    <Compile Include="..\Phantom.Workspaces.Tests\MainGuiTest.cs" Link="Infrastructure\MainGuiTest.cs" />
+    <Compile Include="..\Phantom.Workspaces.Tests\MainGuiTestServices.cs" Link="Infrastructure\MainGuiTestServices.cs" />
+    <Compile Include="..\Phantom.Workspaces.Tests\MainTestStorage.cs" Link="Infrastructure\MainTestStorage.cs" />
   </ItemGroup>
 </Project>

@@ -1,9 +1,14 @@
 using System;
-using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Configuration;
+using Phantom.Workspaces.Services;
+using Phantom.Workspaces.Tests;
+using Phantom.Workspaces.ViewModels;
+using Phantom.Workspaces.Gui.Shared.Controls;
 
 namespace Phantom.Workspaces.WebViewTests;
 
@@ -15,61 +20,39 @@ namespace Phantom.Workspaces.WebViewTests;
 /// <c>app.manifest</c>). All UI work runs through <see cref="InvokeAsync"/>; tests synchronize on
 /// WebView events (no timing waits).
 /// </summary>
-public sealed class MainWindowWebViewFixture : IDisposable
+public sealed class MainWindowWebViewFixture : IAsyncLifetime
 {
-    private readonly Thread thread;
-    private readonly CancellationTokenSource cancellation = new();
+    internal NativeWebViewTestHost Host { get; } = new(MainWindowWebViewTestCollection.Name,
+        options => AppBuilder.Configure(() => new MainWindowTestApplication(options)));
 
-    public MainWindowWebViewFixture()
-    {
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        this.thread = new Thread(() =>
-        {
-            AppBuilder.Configure<MainWindowTestApplication>()
-                .UsePlatformDetect()
-                .UseSkia()
-                .SetupWithoutStarting();
-            started.SetResult();
-            Dispatcher.UIThread.MainLoop(this.cancellation.Token);
-        })
-        {
-            IsBackground = true,
-            Name = "MainWindowWebViewTestUIThread",
-        };
-        this.thread.SetApartmentState(ApartmentState.STA);
-        this.thread.Start();
-        started.Task.Wait(TimeSpan.FromSeconds(60));
-    }
+    public ValueTask InitializeAsync() => this.Host.InitializeAsync();
 
     /// <summary>Runs <paramref name="action"/> on the Avalonia UI thread and awaits its completion.</summary>
     public Task InvokeAsync(Func<Task> action)
+        => this.Host.InvokeAsync(action);
+
+    public ValueTask DisposeAsync() => this.Host.DisposeAsync();
+
+    internal MainWindowViewModel CreateViewModel(RepositorySource source, WorkspacesConfiguration configuration)
     {
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Dispatcher.UIThread.Post(async () =>
+        var services = new MainGuiTestServices();
+        MainGuiTest.CurrentOwner().Own(services);
+        var model = new MainWindowViewModel(source, configuration,
+            new ProfileStore(MainTestStorage.Path("profile", "profile.json")), services.Create());
+        services.Model = model;
+        return model;
+    }
+
+    private sealed class MainWindowTestApplication(NativeWebViewHostOptions options) : Application, INativeWebViewHost
+    {
+        public NativeWebViewHostOptions NativeWebViewOptions => options;
+
+        public override void Initialize()
         {
-            try
-            {
-                await action();
-                completion.SetResult();
-            }
-            catch (Exception exception)
-            {
-                completion.SetException(exception);
-            }
-        });
-        return completion.Task;
-    }
-
-    public void Dispose()
-    {
-        this.cancellation.Cancel();
-        this.thread.Join(TimeSpan.FromSeconds(5));
-        this.cancellation.Dispose();
-    }
-
-    private sealed class MainWindowTestApplication : Application
-    {
-        public override void Initialize() => this.Styles.Add(new FluentTheme());
+            this.Styles.Add(new FluentTheme());
+            this.Styles.Add(new global::Dock.Avalonia.Themes.Fluent.DockFluentTheme { CacheDocumentTabContent = true });
+            this.Styles.Add(new global::Phantom.Dock.Avalonia.TabSwitching.DockTabSwitchTheme());
+        }
     }
 }
 

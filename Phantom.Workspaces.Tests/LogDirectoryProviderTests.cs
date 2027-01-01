@@ -46,13 +46,13 @@ public sealed class LogDirectoryProviderTests
     }
 
     private static string CreateTempDirectoryPath()
-        => Path.Combine(Path.GetTempPath(), $"phantom-logdir-{System.Guid.NewGuid():N}");
+        => MainTestStorage.Path("phantom-logdir");
 
     private static void DeleteDirectory(string directory)
     {
         if (Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 }

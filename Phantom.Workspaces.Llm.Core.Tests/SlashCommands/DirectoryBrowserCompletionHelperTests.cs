@@ -28,7 +28,8 @@ public sealed class DirectoryBrowserCompletionHelperTests
     public void GetCompletions_FiltersOnPrefix()
     {
         // Use a known directory where we control subdirectory names
-        var root = Path.Combine(Path.GetTempPath(), $"dcbh_test_{System.Guid.NewGuid():N}");
+        using var directory = Phantom.Workspaces.Testing.TempDirectory.ForTest("completion");
+        var root = directory.Path;
         Directory.CreateDirectory(Path.Combine(root, "Alpha"));
         Directory.CreateDirectory(Path.Combine(root, "Beta"));
         Directory.CreateDirectory(Path.Combine(root, "Gamma"));
@@ -43,14 +44,15 @@ public sealed class DirectoryBrowserCompletionHelperTests
         }
         finally
         {
-            Directory.Delete(root, recursive: true);
+            directory.Dispose();
         }
     }
 
     [Fact]
     public void GetCompletions_CompletionTextEndsWithSeparator()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dcbh_sep_{System.Guid.NewGuid():N}");
+        using var directory = Phantom.Workspaces.Testing.TempDirectory.ForTest("completion");
+        var root = directory.Path;
         Directory.CreateDirectory(Path.Combine(root, "Sub"));
 
         try
@@ -61,7 +63,7 @@ public sealed class DirectoryBrowserCompletionHelperTests
         }
         finally
         {
-            Directory.Delete(root, recursive: true);
+            directory.Dispose();
         }
     }
 
@@ -77,7 +79,8 @@ public sealed class DirectoryBrowserCompletionHelperTests
     [Fact]
     public void GetCompletions_CapsAt20()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dcbh_cap_{System.Guid.NewGuid():N}");
+        using var directory = Phantom.Workspaces.Testing.TempDirectory.ForTest("completion");
+        var root = directory.Path;
         for (int i = 0; i < 25; i++)
         {
             Directory.CreateDirectory(Path.Combine(root, $"Dir{i:D2}"));
@@ -90,7 +93,7 @@ public sealed class DirectoryBrowserCompletionHelperTests
         }
         finally
         {
-            Directory.Delete(root, recursive: true);
+            directory.Dispose();
         }
     }
 
@@ -124,7 +127,8 @@ public sealed class WorkingDirectorySlashCommandHandlerCompletionTests
     [Fact]
     public async Task GetCompletionsAsync_DelegatesToHelper()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"wdsch_{System.Guid.NewGuid():N}");
+        using var directory = Phantom.Workspaces.Testing.TempDirectory.ForTest("completion");
+        var root = directory.Path;
         Directory.CreateDirectory(Path.Combine(root, "ProjectA"));
         Directory.CreateDirectory(Path.Combine(root, "ProjectB"));
 
@@ -145,7 +149,7 @@ public sealed class WorkingDirectorySlashCommandHandlerCompletionTests
         }
         finally
         {
-            Directory.Delete(root, recursive: true);
+            directory.Dispose();
         }
     }
 }

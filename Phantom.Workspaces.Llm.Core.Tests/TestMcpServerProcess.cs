@@ -1,22 +1,35 @@
 using System.Diagnostics;
 using System.Text;
+using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
 internal sealed class TestMcpServerProcess : IAsyncDisposable
 {
     private readonly Process process;
+    private readonly IDisposable storageUse;
+    private readonly Task outputPump;
+    private readonly Task<string> errorPump;
+    private readonly TaskCompletionSource<string> ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool disposed;
 
-    private TestMcpServerProcess(Process process, string boundUrl)
+    private TestMcpServerProcess(Process process, IDisposable storageUse)
     {
         this.process = process;
-        this.BoundUrl = boundUrl;
+        this.storageUse = storageUse;
+        this.outputPump = this.ReadOutputAsync();
+        this.errorPump = process.StandardError.ReadToEndAsync(CancellationToken.None);
     }
 
-    public string BoundUrl { get; }
+    public string BoundUrl { get; private set; } = "";
 
-    public static async Task<TestMcpServerProcess> StartAsync(params string[] extraArgs)
+    public static Task<TestMcpServerProcess> StartAsync(params string[] extraArgs) =>
+        StartAsync(CancellationToken.None, extraArgs);
+
+    internal static async Task<TestMcpServerProcess> StartAsync(CancellationToken cancellationToken, params string[] extraArgs)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var executablePath = GetMcpExecutablePath();
         var startInfo = new ProcessStartInfo
         {
@@ -34,75 +47,73 @@ internal sealed class TestMcpServerProcess : IAsyncDisposable
             startInfo.ArgumentList.Add(extraArg);
         }
 
-        var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start MCP test server process.");
-
-        var stderrBuilder = new StringBuilder();
-        process.ErrorDataReceived += (_, eventArgs) =>
-        {
-            if (eventArgs.Data is { Length: > 0 })
-            {
-                lock (stderrBuilder)
-                {
-                    stderrBuilder.AppendLine(eventArgs.Data);
-                }
-            }
-        };
-        process.BeginErrorReadLine();
-
-        string? boundUrl;
+        var storage = TempDirectory.ForTest("mcp-server");
+        var scope = TestStorageBroker.GetOwnedScope(storage.Path);
+        scope.ConfigureChildProcess(startInfo);
+        var use = scope.AcquireUse("MCP HTTP server exit and stdout/stderr drains");
+        Process process;
         try
         {
-            boundUrl = await ReadHttpUrlLineAsync(process, TimeSpan.FromSeconds(20));
+            process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("Failed to start MCP test server process.");
         }
-        catch (OperationCanceledException ex)
+        catch
         {
-            throw new TimeoutException($"Timed out waiting for MCP server URL. Stderr:{Environment.NewLine}{stderrBuilder}", ex);
+            use.Dispose();
+            throw;
         }
-
-        if (string.IsNullOrWhiteSpace(boundUrl))
+        var owner = new TestMcpServerProcess(process, use);
+        try
         {
-            throw new InvalidOperationException($"MCP server did not emit a URL. Stderr:{Environment.NewLine}{stderrBuilder}");
+            owner.BoundUrl = await owner.ready.Task.WaitAsync(TimeSpan.FromSeconds(20), cancellationToken);
+            return owner;
         }
-
-        if (!Uri.TryCreate(boundUrl, UriKind.Absolute, out var url) || !string.Equals(url.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+        catch (Exception startupFailure)
         {
-            throw new InvalidOperationException($"MCP server emitted invalid URL '{boundUrl}'. Stderr:{Environment.NewLine}{stderrBuilder}");
+            try { await owner.DisposeAsync(); }
+            catch (Exception cleanupFailure)
+            {
+                throw new AggregateException("MCP startup and retirement failed.", startupFailure, cleanupFailure);
+            }
+            if (startupFailure is TimeoutException)
+                throw new TimeoutException($"Timed out waiting for MCP server URL. Stderr:{Environment.NewLine}{await owner.errorPump}", startupFailure);
+            throw;
         }
-
-        return new TestMcpServerProcess(process, boundUrl);
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (!this.process.HasExited)
+        if (this.disposed) return;
+        try
         {
-            this.process.Kill(entireProcessTree: true);
+            if (!this.process.HasExited)
+            {
+                try { this.process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (this.process.HasExited) { }
+            }
             await this.process.WaitForExitAsync();
+            await Task.WhenAll(this.outputPump, this.errorPump);
         }
-
-        this.process.Dispose();
+        finally
+        {
+            if (this.process.HasExited && this.outputPump.IsCompleted && this.errorPump.IsCompleted)
+            {
+                this.process.Dispose();
+                this.storageUse.Dispose();
+                this.disposed = true;
+            }
+        }
     }
 
-    private static async Task<string?> ReadHttpUrlLineAsync(Process process, TimeSpan timeout)
+    private async Task ReadOutputAsync()
     {
-        using var cts = new CancellationTokenSource(timeout);
-        while (!cts.IsCancellationRequested)
+        while (await this.process.StandardOutput.ReadLineAsync() is { } line)
         {
-            var line = await process.StandardOutput.ReadLineAsync().WaitAsync(cts.Token);
-            if (line is null)
-            {
-                return null;
-            }
-
             if (Uri.TryCreate(line, UriKind.Absolute, out var uri)
                 && string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase))
-            {
-                return line;
-            }
+                this.ready.TrySetResult(line);
         }
-
-        return null;
+        this.ready.TrySetException(new InvalidOperationException("MCP server did not emit a URL."));
     }
 
     internal static string GetMcpExecutablePath()

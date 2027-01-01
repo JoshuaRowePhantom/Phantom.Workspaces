@@ -10,12 +10,14 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.Extensions.AI;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Dock.Avalonia.Controls;
 using global::Dock.Model.Controls;
@@ -24,15 +26,18 @@ using Dock.Serializer.SystemTextJson;
 using Phantom.Workspaces.Agent.Gui;
 using Phantom.Workspaces.Configuration;
 using Phantom.Workspaces.Data;
+using Phantom.Workspaces.Gui.Shared.Utilities;
 using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Interfaces;
+using Phantom.Workspaces.Llm.Remote;
 using Phantom.Workspaces.Llm.Shell;
 using Phantom.Workspaces.Llm.Secrets;
 using Phantom.Workspaces.Llm.Trust;
 using Phantom.Workspaces.Services;
 using Phantom.Workspaces.Services.Notifications;
-using Phantom.Workspaces.Services.Secrets;
+using Phantom.Workspaces.Services.Navigation;
 using Phantom.Workspaces.Trust;
+using Phantom.Workspaces.Transport;
 using Phantom.Workspaces.ViewModels;
 using AgentViewModel = Phantom.Workspaces.Agent.Gui.ViewModels.AgentViewModel;
 
@@ -40,8 +45,199 @@ using Phantom.Workspaces.Testing.Gui;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class MainWindowIntegrationTests
+public sealed class MainWindowIntegrationTests : MainGuiTest
 {
+    [AvaloniaTheory(Timeout = 30_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AuthorizationHost_PendingSavedInventory_CallerOrOwnerCancellationCompletes(bool callerCancels)
+    {
+        var store = new PendingSavedStore { BlockInventory = true };
+        await using var services = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = store, Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "release-memory.json"),
+        });
+        await using var host = new AccessAdministrationWindow(services);
+        using var caller = new CancellationTokenSource();
+        var refresh = host.RefreshAsync(caller.Token);
+        await store.InventoryEntered.Task;
+        if (callerCancels)
+        {
+            caller.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refresh);
+            await host.DisposeAsync();
+        }
+        else
+        {
+            await host.DisposeAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refresh);
+        }
+        Assert.True(store.InventoryCancelled);
+        Assert.True(host.IsDisposed);
+        Assert.Equal(0, store.Reads);
+        Assert.Same(services.AuthorizationRows, host.RequestRows);
+    }
+
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task AuthorizationHost_SensitiveReadCloseAndReopen_ObservesOwnerAndRetainsSharedServices()
+    {
+        var store = new PendingSavedStore();
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = store, Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "release-memory.json"),
+        });
+        var application = new ApplicationServices(CreateTestRunningAgentChatTable(), new AgentPersistenceStoreCache(),
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, accessBroker: access.Broker);
+        await using var viewModel = CreateTestMainWindowViewModel(applicationServices: application);
+        await viewModel.InitializeAsync();
+        var owner = new MainWindow(viewModel);
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        owner.AttachAccessHost(access, popup);
+        owner.Show();
+        try
+        {
+            var key = owner.FindControl<Button>("CredentialAccessKey")!;
+            key.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await owner.AccessAdministrationReady;
+            var host = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            host.SelectPage(CredentialAccessPage.CachedCredentials);
+            var editor = Assert.IsType<Controls.SavedCredentialsAdministrationControl>(((TabItem)host.Pages.Items[2]!).Content);
+            Assert.Single(editor.Items);
+            var read = editor.OpenEditAsync(Assert.Single(editor.Items));
+            await store.ReadEntered.Task;
+            host.Close();
+            var disposal = owner.DisposeClosedAccessAdministrationAsync();
+            Assert.Null(editor.ValueField.Text);
+            Assert.False(editor.IsEditorVisible);
+            Assert.False(disposal.IsCompleted);
+            Assert.True(owner.IsEnabled);
+            using var material = Access.SavedCredentialAdministrationTests.Secure("late-private-marker");
+            store.ReadCompletion.SetResult(material.Copy());
+            await read;
+            await disposal;
+            Assert.True(host.IsDisposed);
+            Assert.Null(editor.ValueField.Text);
+            key.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await owner.AccessAdministrationReady;
+            var reopened = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            Assert.NotSame(host, reopened);
+            Assert.Same(access.AuthorizationRows, reopened.RequestRows);
+            reopened.SelectPage(CredentialAccessPage.CachedCredentials);
+            var freshEditor = Assert.IsType<Controls.SavedCredentialsAdministrationControl>(((TabItem)reopened.Pages.Items[2]!).Content);
+            Assert.NotSame(editor, freshEditor);
+            Assert.False(freshEditor.IsEditorVisible);
+            Assert.Null(freshEditor.ValueField.Text);
+            Assert.Single(freshEditor.Items);
+            reopened.UpdateLayout();
+            var cacheControl = reopened.GetVisualDescendants().OfType<Controls.CredentialCacheAdministrationControl>().Single();
+            Assert.True(Assert.IsType<CredentialCacheAdministrationViewModel>(cacheControl.DataContext)
+                .RefreshCommand.CanExecute(null));
+            Assert.Equal(1, store.Reads);
+        }
+        finally { await CloseWindowAsync(owner); }
+    }
+
+    private sealed class PendingSavedStore : IPlatformSecretStore
+    {
+        public bool SupportsNamedCredentialManagement => true;
+        public bool BlockInventory { get; init; }
+        public bool InventoryCancelled { get; private set; }
+        public int Reads { get; private set; }
+        public TaskCompletionSource InventoryEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReadEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<System.Security.SecureString?> ReadCompletion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<IReadOnlyList<string>> EnumerateNamesAsync(string prefix, CancellationToken ct)
+        {
+            if (this.BlockInventory)
+            {
+                this.InventoryEntered.TrySetResult();
+                var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                try { await never.Task.WaitAsync(ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                { this.InventoryCancelled = true; throw; }
+            }
+            return ["SavedName"];
+        }
+        public Task<System.Security.SecureString?> ReadAsync(string name, CancellationToken ct)
+        {
+            this.Reads++;
+            this.ReadEntered.TrySetResult();
+            return this.ReadCompletion.Task;
+        }
+        public Task WriteAsync(string name, System.Security.SecureString value, CancellationToken ct) => throw new InvalidOperationException("No writes expected.");
+        public Task DeleteAsync(string name, CancellationToken ct) => throw new InvalidOperationException("No deletes expected.");
+    }
+
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task PrimaryViewTree_ActualPopulationBinding_CountsCollapsedDescendantsAndViewSwitch()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var window = new MainWindow(viewModel);
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var tree = window.GetVisualDescendants().OfType<TreeView>()
+                .Single(item => item.Classes.Contains("entity-card-tree-entity"));
+            var population = viewModel.CurrentViewPopulation;
+            population.Entities.Clear();
+            population.RootEntities.Clear();
+            Assert.IsType<StackPanel>(tree.ItemsPanelRoot);
+
+            ViewEntityViewModel CreateNode(int i) => new(
+                new SubscribedEntityViewModel(new EntitySnapshot
+                {
+                    EntityId = new EntityId(Guid.NewGuid().ToString()),
+                    ModifiedTime = new Timestamp(DateTimeOffset.UtcNow, i.ToString()),
+                    Data = JsonDocument.Parse("""{"display-name":"Node","entity-types":["entity"]}""").RootElement.Clone(),
+                    Relationships = [],
+                }),
+                viewModel, new ShortcutManager(), indentLevel: i == 0 ? 0 : 1);
+
+            var root = CreateNode(0);
+            population.RootEntities.Add(root);
+            population.RootEntities.Add(CreateNode(1));
+            population.Entities.Add(root);
+            population.Entities.Add(population.RootEntities[1]);
+            for (int i = 2; i < 99; i++)
+            {
+                var child = CreateNode(i);
+                root.AddChild(child);
+                population.Entities.Add(child);
+            }
+            Dispatcher.UIThread.RunJobs();
+            Assert.IsType<StackPanel>(tree.ItemsPanelRoot);
+            var lastChild = CreateNode(99);
+            root.AddChild(lastChild);
+            population.Entities.Add(lastChild);
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(2, population.RootEntities.Count);
+            Assert.IsType<VirtualizingStackPanel>(tree.ItemsPanelRoot);
+            Assert.Equal(100, Phantom.Workspaces.Controls.EntityTreePanel.GetNodeCount(tree));
+            population.ApplyFind("nonexistent", hideUnmatched: true);
+            Dispatcher.UIThread.RunJobs();
+            Assert.IsType<VirtualizingStackPanel>(tree.ItemsPanelRoot);
+            population.Entities.RemoveAt(99);
+            Dispatcher.UIThread.RunJobs();
+            Assert.IsType<StackPanel>(tree.ItemsPanelRoot);
+
+            var previousPopulation = viewModel.CurrentViewPopulation;
+            var alternative = viewModel.TopLevelViews.First(view => view != viewModel.SelectedTopLevelView);
+            viewModel.SelectedTopLevelView = alternative;
+            Dispatcher.UIThread.RunJobs();
+            Assert.NotSame(previousPopulation, viewModel.CurrentViewPopulation);
+            Assert.Equal(viewModel.CurrentViewPopulation.Entities.Count,
+                Phantom.Workspaces.Controls.EntityTreePanel.GetNodeCount(tree));
+        }
+        finally
+        {
+            await CloseWindowAsync(window);
+        }
+    }
+
     [AvaloniaFact(Timeout = 15_000)]
     public async Task TrustedExecutor_Production_UsesTransportFactoryRegistry()
     {
@@ -68,6 +264,66 @@ public sealed class MainWindowIntegrationTests
 
         Assert.True(Avalonia.Application.Current!.Resources.TryGetValue("Theme.FontFamily", out var fontFamilyResource));
         Assert.IsType<FontFamily>(fontFamilyResource);
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task OpenSettings_UsesStartupResolvedPersistenceService_NotDefaultPath()
+    {
+        var customPath = MainTestStorage.Path("custom-config", "custom-config.json");
+        var store = new ConfigurationPersistenceService(customPath);
+        var services = new ApplicationServices(
+            CreateTestRunningAgentChatTable(),
+            new AgentPersistenceStoreCache(),
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>(),
+            configurationPersistence: store,
+            updateUnavailableReason: "Installed update layout is broken; reinstall.");
+
+        try
+        {
+            await using var viewModel = CreateTestMainWindowViewModel(
+                applicationServices: services,
+                configuration: new WorkspacesConfiguration());
+
+            var settingsViewModel = await viewModel.CreateSettingsDialogViewModelAsync();
+            Assert.Same(settingsViewModel.Updates, Assert.Single(settingsViewModel.Sections,
+                section => section.Title == "Updates").Content);
+            Assert.False(settingsViewModel.Updates!.CheckForUpdatesNowCommand.CanExecute(null));
+            Assert.Contains("reinstall", settingsViewModel.Updates.StatusText, StringComparison.Ordinal);
+            settingsViewModel.RemoteAccess.HostingEnabled = true;
+            settingsViewModel.RemoteAccess.ListenUrl = "http://localhost:6012";
+            await settingsViewModel.SaveAsync(path: null);
+
+            var reloaded = await store.LoadAsync();
+            Assert.Equal("http://localhost:6012", reloaded.RemoteHosting.PrimaryListenUrl);
+            Assert.NotNull(viewModel.ConfigurationStore);
+            Assert.Equal(customPath, viewModel.ConfigurationStore!.ConfigurationPath);
+            Assert.True(File.Exists(customPath));
+        }
+        finally
+        {
+            var directory = Path.GetDirectoryName(customPath);
+            if (directory is not null && Directory.Exists(directory))
+            {
+                MainTestStorage.RequestCleanup(directory);
+            }
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task MainWindowViewModel_ListenUrlChanged_RebindsOrSignalsRestart()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel(
+            configuration: new WorkspacesConfiguration());
+
+        var changed = await viewModel.ApplyRemoteHostingChangeAsync(
+            new RemoteHostingSettings
+            {
+                Enabled = true,
+                ListenUrls = ["http://127.0.0.1:6000"],
+            });
+
+        Assert.False(changed);
     }
 
     // Regression tests for issue #1162: the top-right button cluster (network status,
@@ -252,26 +508,26 @@ public sealed class MainWindowIntegrationTests
     // in the TopRightBar (the earlier attempt in DockDataTemplates.axaml never rendered).
 
     [AvaloniaFact(Timeout = 15_000)]
-    public async Task MainWindow_ShushButton_OpensCredentialManagerDialog()
+    public async Task MainWindow_ShushButton_OpensRealAccessAdministration()
     {
-        // Issue #1267: clicking the 🤫 top-right button opens the credential-manager dialog. Wire
-        // hermetic secret services so LoadAsync never touches the real credential store / filesystem.
-        var tempAllowedPath = Path.Combine(
-            Path.GetTempPath(),
-            "Phantom.Workspaces.Tests",
-            Guid.NewGuid().ToString("N"),
-            "allowed-secrets.json");
+        await using var accessHost = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "release-memory.json"),
+        });
         var services = new ApplicationServices(
             CreateTestRunningAgentChatTable(),
             new AgentPersistenceStoreCache(),
-            credentialPicker: new NullCredentialPicker(),
-            allowedSecretsStore: new AllowedSecretsStore(new AllowedSecretsStoreConfiguration { Path = tempAllowedPath }),
-            platformSecretStore: new NullPlatformSecretStore());
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: accessHost.Broker);
 
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: services);
         await viewModel.InitializeAsync();
 
         var window = new MainWindow(viewModel);
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = accessHost.AuthorizationRows };
+        window.AttachAccessHost(accessHost, popup);
         window.Show();
         try
         {
@@ -283,22 +539,767 @@ public sealed class MainWindowIntegrationTests
 
             shushButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
-            for (var i = 0; i < 20 && window.LastCredentialManagerDialog is null; i++)
-            {
-                await Dispatcher.UIThread.InvokeAsync(() => { });
-                Dispatcher.UIThread.RunJobs();
-            }
+            await window.AccessAdministrationReady;
 
-            var dialog = window.LastCredentialManagerDialog;
+            var dialog = window.LastAccessAdministrationWindow;
             Assert.NotNull(dialog);
-            Assert.IsType<CredentialManagerDialogViewModel>(dialog!.DataContext);
+            Assert.IsType<Grid>(dialog!.Content);
+            Assert.True(dialog.IsVisible);
+            Assert.Same(window, dialog.Owner);
+            Assert.Same(accessHost.AuthorizationRows, dialog.RequestRows);
+            Assert.Equal(CredentialAccessPage.SavedApprovals, dialog.SelectedPage);
+            Assert.Equal(new[] { "Requests", "Saved approvals", "Saved Credentials", "Provider access" },
+                dialog.Pages.Items.Cast<TabItem>().Select(item => item.Header));
+            Assert.True(window.IsEnabled);
+            Assert.True(shushButton.Focus());
+            Assert.True(shushButton.IsFocused);
 
-            dialog.Close();
+            var authorizationKey = window.FindControl<Button>("CredentialAccessKey")!;
+            var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(accessHost.AuthorizationRegistry);
+            var snapshot = AuthorizationRequestRowsViewModelTests.Snapshot();
+            registry.Add(snapshot);
+            authorizationKey.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await window.AccessAdministrationReady;
+            Assert.Same(dialog, window.LastAccessAdministrationWindow);
+            Assert.Equal(CredentialAccessPage.Requests, dialog.SelectedPage);
+            dialog.UpdateLayout();
+            var requests = Assert.Single(dialog.GetVisualDescendants().OfType<Controls.AuthorizationRequestRowsControl>());
+            Assert.Same(accessHost.AuthorizationRows, requests.DataContext);
+
+            dialog.UpdateLayout();
+            var row = Assert.Single(accessHost.AuthorizationRows.Rows);
+            var selectedSource = row.SelectedSource;
+            var selectedMemory = row.SelectedMemory;
+            row.IsDetailsExpanded = true;
+            var source = requests.GetVisualDescendants().OfType<ComboBox>()
+                .Single(combo => Avalonia.Automation.AutomationProperties.GetName(combo) == "Credential source");
+            Assert.True(source.Focus());
+            Assert.True(registry.UpdateSources(snapshot.Identifier, snapshot.Revision,
+                snapshot.SourceOptions.Select(option => option with
+                {
+                    Usability = Llm.Interfaces.Access.CredentialSourceUsability.AcquisitionRequired,
+                }).ToArray()));
             Dispatcher.UIThread.RunJobs();
+            Assert.Same(row, Assert.Single(accessHost.AuthorizationRows.Rows));
+            Assert.Equal(selectedSource, row.SelectedSource);
+            Assert.Equal(selectedMemory, row.SelectedMemory);
+            Assert.True(row.IsDetailsExpanded);
+            Assert.True(source.IsFocused);
+            Assert.Equal(snapshot.Revision + 1, row.Revision);
+
+            Assert.True(shushButton.Focus());
+            registry.Add(snapshot with
+            {
+                Identifier = new() { Value = Guid.NewGuid() },
+            });
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(shushButton.IsFocused);
+            Assert.Equal(2, accessHost.AuthorizationRows.ActionableCount);
+
+            var escape = new KeyEventArgs { Key = Key.Escape, RoutedEvent = InputElement.KeyDownEvent };
+            dialog.RaiseEvent(escape);
+            Assert.True(escape.Handled);
+            Assert.True(authorizationKey.IsFocused);
+            await window.DisposeClosedAccessAdministrationAsync();
+            await dialog.DisposeAsync();
+            Assert.True(dialog.IsDisposed);
+            var disposedModel = Assert.IsType<ReleaseMemoryAdministrationViewModel>(
+                ((Controls.ReleaseMemoryAdministrationControl)((TabItem)dialog.Pages.Items[1]!).Content!).DataContext);
+            Assert.False(disposedModel.RefreshCommand.CanExecute(null));
+            Assert.Null(window.LastAccessAdministrationWindow);
+            await dialog.RefreshAsync(TestContext.Current.CancellationToken);
+            shushButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await window.AccessAdministrationReady;
+            var reopened = Assert.IsType<AccessAdministrationWindow>(window.LastAccessAdministrationWindow);
+            Assert.NotSame(dialog, reopened);
+            Assert.Same(accessHost.AuthorizationRows, reopened.RequestRows);
+            Assert.Same(row, reopened.RequestRows.Rows[0]);
+            Assert.False(reopened.IsDisposed);
+            var reopenedModel = Assert.IsType<ReleaseMemoryAdministrationViewModel>(
+                ((Controls.ReleaseMemoryAdministrationControl)((TabItem)reopened.Pages.Items[1]!).Content!).DataContext);
+            Assert.NotSame(disposedModel, reopenedModel);
+            Assert.True(reopenedModel.RefreshCommand.CanExecute(null));
+            await window.DisposeAccessAdministrationAsync();
+            Assert.True(reopened.IsDisposed);
+            Assert.Equal(2, accessHost.AuthorizationRows.Rows.Count);
         }
         finally
         {
+            await window.DisposeAccessAdministrationAsync();
             await CloseWindowAsync(window);
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task CredentialAccess_NewPromptWhileManagementFocused_ShowsExactRequestsBesideUnchangedPage()
+    {
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "management-focus.json"),
+        });
+        await using var model = CreateTestMainWindowViewModel();
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        var owner = new MainWindow(model);
+        owner.AttachAccessHost(access, popup);
+        owner.Show();
+        try
+        {
+            model.OpenAccessAdministrationCommand.Execute(null);
+            await owner.AccessAdministrationReady;
+            var host = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            host.UpdateLayout();
+            var management = Assert.Single(host.GetVisualDescendants().OfType<Controls.ReleaseMemoryAdministrationControl>());
+            var refresh = Assert.Single(management.GetVisualDescendants().OfType<Button>(), button => Equals(button.Content, "Refresh"));
+            Assert.True(refresh.Focus());
+            var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
+            registry.Add(AuthorizationRequestRowsViewModelTests.Snapshot());
+            await owner.AccessAdministrationReady;
+            host.UpdateLayout();
+            Assert.Same(host, owner.LastAccessAdministrationWindow);
+            Assert.True(refresh.IsFocused);
+            Assert.True(host.RequestsAlongsideManagement);
+            Assert.Equal(CredentialAccessPage.SavedApprovals, host.SelectedPage);
+            var requests = Assert.Single(host.GetVisualDescendants().OfType<Controls.AuthorizationRequestRowsControl>());
+            Assert.True(requests.IsEffectivelyVisible);
+            Assert.Same(access.AuthorizationRows, requests.DataContext);
+            var requestsHeader = (TabItem)host.Pages.Items[0]!;
+            var point = requestsHeader.TranslatePoint(new Point(12, 12), host)!.Value;
+            host.MouseDown(point, MouseButton.Left);
+            host.MouseUp(point, MouseButton.Left);
+            host.UpdateLayout();
+            Assert.Equal(CredentialAccessPage.Requests, host.SelectedPage);
+            Assert.False(host.RequestsAlongsideManagement);
+            Assert.Same(requests, Assert.Single(host.GetVisualDescendants().OfType<Controls.AuthorizationRequestRowsControl>()));
+        }
+        finally
+        {
+            await owner.DisposeAccessAdministrationAsync();
+            owner.Close();
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task CredentialAccess_AutomaticArrivalAndDismissal_PreservesTypingAndSingleLiveOwner()
+    {
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => Dispatcher.UIThread.Post(action),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "arrival.json"),
+        });
+        await using var model = CreateTestMainWindowViewModel();
+        await using var secondModel = CreateTestMainWindowViewModel();
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        await using var secondPopup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        var owner = new MainWindow(model);
+        var second = new MainWindow(secondModel) { ShowActivated = false };
+        owner.AttachAccessHost(access, popup);
+        second.AttachAccessHost(access, secondPopup);
+        owner.Show();
+        second.Show();
+        try
+        {
+            var input = new TextBox { Text = "continue typing", CaretIndex = 4, SelectionStart = 2, SelectionEnd = 4 };
+            ((Panel)owner.Content!).Children.Add(input);
+            owner.UpdateLayout();
+            // Finish headless window activation before establishing the user's typing focus.
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(input.Focus());
+            Assert.True(input.IsFocused);
+            var key = owner.FindControl<Button>("CredentialAccessKey")!;
+            Assert.Null(owner.FindControl<Button>("AuthorizationKey"));
+            var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
+            var snapshot = AuthorizationRequestRowsViewModelTests.Snapshot();
+            async Task PublishAsync(Action publish, Func<bool> accepted, Action? beforePresentation = null)
+            {
+                var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void Changed(object? sender, EventArgs arguments)
+                {
+                    if (accepted())
+                    {
+                        beforePresentation?.Invoke();
+                        changed.TrySetResult();
+                    }
+                }
+                access.AuthorizationRows.Changed += Changed;
+                try
+                {
+                    await Task.Run(publish, TestContext.Current.CancellationToken);
+                    await changed.Task.WaitAsync(TestContext.Current.CancellationToken);
+                    await owner.AccessAdministrationReady;
+                }
+                finally { access.AuthorizationRows.Changed -= Changed; }
+            }
+            await PublishAsync(() => registry.Add(snapshot), () => access.AuthorizationRows.Rows.Count == 1);
+            var host = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            Assert.True(host.IsVisible);
+            Assert.False(host.ShowActivated);
+            Assert.Equal(CredentialAccessPage.Requests, host.SelectedPage);
+            Assert.Same(access.AuthorizationRows, host.RequestRows);
+            Assert.Null(second.LastAccessAdministrationWindow);
+            Assert.True(input.IsFocused);
+            Assert.Equal(2, input.SelectionStart);
+            Assert.Equal(4, input.SelectionEnd);
+            Assert.Equal("🤫 1", key.Content);
+            Assert.Equal("Credential access — 1 requests need attention", Avalonia.Automation.AutomationProperties.GetName(key));
+            host.Close();
+            await owner.DisposeClosedAccessAdministrationAsync();
+            await PublishAsync(() => Assert.True(registry.UpdateSources(snapshot.Identifier, 1, snapshot.SourceOptions)),
+                () => access.AuthorizationRows.Rows[0].Revision == 2);
+            Assert.Null(owner.LastAccessAdministrationWindow);
+            await PublishAsync(() => registry.Add(snapshot with { Identifier = new() { Value = Guid.NewGuid() } }),
+                () => access.AuthorizationRows.Rows.Count == 2, () => Assert.True(input.Focus()));
+            Assert.True(owner.LastAccessAdministrationWindow!.IsVisible);
+            Assert.True(input.IsFocused, $"Focus moved to {owner.FocusManager?.GetFocusedElement()} / {owner.LastAccessAdministrationWindow.FocusManager?.GetFocusedElement()}");
+            await owner.DisposeAccessAdministrationAsync();
+            await PublishAsync(() => registry.Add(snapshot with { Identifier = new() { Value = Guid.NewGuid() } }),
+                () => access.AuthorizationRows.Rows.Count == 3);
+            await second.AccessAdministrationReady;
+            Assert.True(second.LastAccessAdministrationWindow!.IsVisible);
+            Assert.Null(owner.LastAccessAdministrationWindow);
+        }
+        finally
+        {
+            await owner.DisposeAccessAdministrationAsync();
+            await second.DisposeAccessAdministrationAsync();
+            owner.Close();
+            second.Close();
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task CredentialAccess_RelevantOwnerAndHiddenArrival_RoutesBrokerRequestAndReplaysOnlyUndeliveredPrompts()
+    {
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "owners.json"),
+        });
+        await using var firstModel = CreateTestMainWindowViewModel();
+        await using var secondModel = CreateTestMainWindowViewModel();
+        await using var firstPopup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        await using var secondPopup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        var first = new MainWindow(firstModel);
+        var second = new MainWindow(secondModel);
+        var secondIdentity = new Llm.Interfaces.Access.AccessPresentationOwnerIdentifier { Value = Guid.NewGuid() };
+        first.AttachAccessHost(access, firstPopup);
+        second.AttachAccessHost(access, secondPopup, secondIdentity);
+        first.Show();
+        second.Show();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        try
+        {
+            var request = Access.StoredSecretAccessExecutorTests.Request() with { PresentationOwner = secondIdentity };
+            var pending = access.Broker.AcquireAsync(request, cancellation.Token);
+            await second.AccessAdministrationReady;
+            var host = Assert.IsType<AccessAdministrationWindow>(second.LastAccessAdministrationWindow);
+            Assert.True(host.IsVisible);
+            Assert.False(host.ShowActivated);
+            Assert.Null(first.LastAccessAdministrationWindow);
+            Assert.Equal(secondIdentity, Assert.Single(access.AuthorizationRegistry.GetSnapshot()).PresentationOwner);
+            host.Close();
+            await second.DisposeClosedAccessAdministrationAsync();
+            second.Hide();
+            var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
+            var snapshot = Assert.Single(registry.GetSnapshot());
+            Assert.True(registry.UpdateSources(snapshot.Identifier, snapshot.Revision, snapshot.SourceOptions));
+            second.Show();
+            await second.AccessAdministrationReady;
+            Assert.Null(second.LastAccessAdministrationWindow);
+            second.Hide();
+            var next = access.Broker.AcquireAsync(request, cancellation.Token);
+            Assert.Null(first.LastAccessAdministrationWindow);
+            Assert.Null(second.LastAccessAdministrationWindow);
+            second.Show();
+            await second.AccessAdministrationReady;
+            var recovered = Assert.IsType<AccessAdministrationWindow>(second.LastAccessAdministrationWindow);
+            Assert.True(recovered.IsVisible);
+            Assert.False(recovered.ShowActivated);
+            Assert.Equal(2, recovered.RequestRows.Rows.Count);
+            Assert.Null(first.LastAccessAdministrationWindow);
+            second.Hide();
+            recovered.Hide();
+            var third = access.Broker.AcquireAsync(request, cancellation.Token);
+            Assert.False(recovered.IsVisible);
+            second.Show();
+            await second.AccessAdministrationReady;
+            Assert.Same(recovered, second.LastAccessAdministrationWindow);
+            Assert.True(recovered.IsVisible);
+            Assert.False(recovered.ShowActivated);
+            Assert.Equal(3, recovered.RequestRows.Rows.Count);
+            recovered.Close();
+            await second.DisposeClosedAccessAdministrationAsync();
+            second.Hide();
+            first.Hide();
+            // An unscoped process request is available to a live shell, not held by a hidden first attachment.
+            registry.Add(AuthorizationRequestRowsViewModelTests.Snapshot());
+            second.Show();
+            await second.AccessAdministrationReady;
+            Assert.True(second.LastAccessAdministrationWindow!.IsVisible);
+            Assert.Null(first.LastAccessAdministrationWindow);
+            cancellation.Cancel();
+            await Task.WhenAll(pending, next, third);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await first.DisposeAccessAdministrationAsync();
+            await second.DisposeAccessAdministrationAsync();
+            first.Close();
+            second.Close();
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task CredentialAccess_HiddenDefaultOwner_LiveScopePeerPresentsWithoutReplayingOnRestore()
+    {
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "live-owner.json"),
+        });
+        await using var firstModel = CreateTestMainWindowViewModel();
+        await using var secondModel = CreateTestMainWindowViewModel();
+        await using var firstPopup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        await using var secondPopup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        var first = new MainWindow(firstModel);
+        var second = new MainWindow(secondModel);
+        first.AttachAccessHost(access, firstPopup);
+        second.AttachAccessHost(access, secondPopup);
+        first.Show();
+        second.Show();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        try
+        {
+            first.Hide();
+            var pending = access.Broker.AcquireAsync(Access.StoredSecretAccessExecutorTests.Request(), cancellation.Token);
+            await second.AccessAdministrationReady;
+            await access.AuthorizationRows.PresentationReady;
+            var host = Assert.IsType<AccessAdministrationWindow>(second.LastAccessAdministrationWindow);
+            Assert.True(host.IsVisible);
+            Assert.False(host.ShowActivated);
+            Assert.Equal(access.PresentationOwner, Assert.Single(access.AuthorizationRegistry.GetSnapshot()).PresentationOwner);
+            Assert.Null(first.LastAccessAdministrationWindow);
+            host.Close();
+            await second.DisposeClosedAccessAdministrationAsync();
+            first.Show();
+            await first.AccessAdministrationReady;
+            Assert.Null(first.LastAccessAdministrationWindow);
+            Assert.Null(second.LastAccessAdministrationWindow);
+            cancellation.Cancel();
+            await pending;
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await first.DisposeAccessAdministrationAsync();
+            await second.DisposeAccessAdministrationAsync();
+            first.Close();
+            second.Close();
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task CredentialAccess_FailedNativeShow_RetriesPendingGenerationOnOwnerAvailability()
+    {
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "show-recovery.json"),
+        });
+        await using var model = CreateTestMainWindowViewModel();
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        var shows = 0;
+        var owner = new MainWindow(model)
+        {
+            AccessAdministrationWindowFactory = host =>
+            {
+                var window = new AccessAdministrationWindow(host);
+                window.Opened += (_, _) =>
+                {
+                    if (++shows == 1) { throw new InvalidOperationException("Native show did not complete."); }
+                };
+                return window;
+            },
+        };
+        owner.AttachAccessHost(access, popup);
+        owner.Show();
+        try
+        {
+            var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
+            registry.Add(AuthorizationRequestRowsViewModelTests.Snapshot());
+            await owner.AccessAdministrationReady;
+            Assert.Equal(1, shows);
+            Assert.Null(owner.LastAccessAdministrationWindow);
+            Assert.Equal(1, access.AuthorizationRows.ActionableCount);
+            owner.Hide();
+            owner.Show();
+            await owner.AccessAdministrationReady;
+            Assert.Equal(2, shows);
+            var recovered = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            Assert.True(recovered.IsVisible);
+            Assert.False(recovered.ShowActivated);
+            recovered.Close();
+            await owner.DisposeClosedAccessAdministrationAsync();
+            owner.Hide();
+            owner.Show();
+            await owner.AccessAdministrationReady;
+            Assert.Equal(2, shows);
+            Assert.Null(owner.LastAccessAdministrationWindow);
+        }
+        finally
+        {
+            await owner.DisposeAccessAdministrationAsync();
+            owner.Close();
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task CredentialAccess_ProductionProviderFlow_FreshArrivalRetainsExternalFocusRowsSelectionsAndScroll()
+    {
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "provider-focus.json"),
+        });
+        await using var model = CreateTestMainWindowViewModel();
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        var owner = new MainWindow(model);
+        owner.AttachAccessHost(access, popup);
+        owner.Show();
+        var externalInput = new TextBox { Text = "provider account", CaretIndex = 8, SelectionStart = 2, SelectionEnd = 8 };
+        var external = new Window { Content = externalInput };
+        try
+        {
+            var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
+            foreach (var index in Enumerable.Range(0, 30))
+            {
+                registry.Add(Access.UserAuthorizationRegistryTests.Snapshot());
+            }
+            await owner.AccessAdministrationReady;
+            var host = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            host.UpdateLayout();
+            var control = Assert.Single(host.GetVisualDescendants().OfType<Controls.AuthorizationRequestRowsControl>());
+            var row = access.AuthorizationRows.Rows[5];
+            row.IsDetailsExpanded = true;
+            var selectedSource = row.SelectedSource;
+            var selectedMemory = row.SelectedMemory;
+            var perform = control.GetVisualDescendants().OfType<Button>()
+                .Single(button => ReferenceEquals(button.DataContext, row) && Equals(button.Content, "Perform"));
+            perform.BringIntoView();
+            host.UpdateLayout();
+            var performPoint = perform.TranslatePoint(new Point(perform.Bounds.Width / 2, perform.Bounds.Height / 2), host)!.Value;
+            host.MouseDown(performPoint, MouseButton.Left);
+            host.MouseUp(performPoint, MouseButton.Left);
+            await Assert.IsAssignableFrom<Task>(row.ApplyCommand.ExecutionTask);
+            var decision = await registry.WaitForDecisionAsync(row.Identifier, TestContext.Current.CancellationToken);
+            Assert.Equal(Llm.Interfaces.Authorization.UserAuthorizationPrimaryActionKind.Perform, decision.PrimaryAction);
+            Assert.Equal(Llm.Interfaces.Authorization.UserAuthorizationState.Performing, row.State);
+            external.Show();
+            AuthorizationRequestsPopupViewModelTests.RaisePlatformCallback(owner, "Deactivated");
+            AuthorizationRequestsPopupViewModelTests.RaisePlatformCallback(host, "Deactivated");
+            AuthorizationRequestsPopupViewModelTests.RaisePlatformCallback(external, "Activated");
+            Assert.True(externalInput.Focus());
+            var activations = 0;
+            owner.Activated += (_, _) => activations++;
+            host.Activated += (_, _) => activations++;
+            var scroll = control.FindControl<ScrollViewer>("RowsScroller")!;
+            host.UpdateLayout();
+            scroll.Offset = new Vector(0, 180);
+            host.UpdateLayout();
+            var offset = scroll.Offset;
+            Assert.True(offset.Y > 0);
+            registry.Add(Access.UserAuthorizationRegistryTests.Snapshot());
+            await owner.AccessAdministrationReady;
+            host.UpdateLayout();
+            Assert.Same(host, owner.LastAccessAdministrationWindow);
+            Assert.Same(control, Assert.Single(host.GetVisualDescendants().OfType<Controls.AuthorizationRequestRowsControl>()));
+            Assert.Same(access.AuthorizationRows, control.DataContext);
+            Assert.Same(row, access.AuthorizationRows.Rows[5]);
+            Assert.Equal(offset, scroll.Offset);
+            Assert.Equal(selectedSource, row.SelectedSource);
+            Assert.Equal(selectedMemory, row.SelectedMemory);
+            Assert.True(row.IsDetailsExpanded);
+            Assert.True(host.IsVisible);
+            Assert.False(popup.IsOpen);
+            Assert.False(host.IsActive);
+            Assert.False(owner.IsActive);
+            Assert.True(external.IsActive);
+            Assert.True(externalInput.IsFocused);
+            Assert.Equal(2, externalInput.SelectionStart);
+            Assert.Equal(8, externalInput.SelectionEnd);
+            Assert.Equal(0, activations);
+            Assert.Single(registry.GetSnapshot(), snapshot => snapshot.State == Llm.Interfaces.Authorization.UserAuthorizationState.Performing);
+            Assert.Equal(30, access.AuthorizationRows.ActionableCount);
+            Assert.Equal(1, Assert.Single(registry.GetSnapshot(), snapshot => snapshot.Identifier == row.Identifier).PromptGeneration);
+        }
+        finally
+        {
+            external.Close();
+            await owner.DisposeAccessAdministrationAsync();
+            owner.Close();
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task CredentialAccess_RenderedBadge_LocalRejectionTerminalAndClosedUpdatesPreserveFocusAndDismissal()
+    {
+        var callbacks = new Queue<Action>();
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = callbacks.Enqueue,
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "badge.json"),
+        });
+        while (callbacks.TryDequeue(out var initialize)) { initialize(); }
+        await using var model = CreateTestMainWindowViewModel();
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        var owner = new MainWindow(model);
+        owner.AttachAccessHost(access, popup);
+        owner.Show();
+        try
+        {
+            var input = new TextBox { Text = "keep typing", SelectionStart = 1, SelectionEnd = 3 };
+            ((Panel)owner.Content!).Children.Add(input);
+            owner.UpdateLayout();
+            Assert.True(input.Focus());
+            var key = owner.FindControl<Button>("CredentialAccessKey")!;
+            var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
+            var snapshot = AuthorizationRequestRowsViewModelTests.Snapshot();
+            await Task.Run(() => registry.Add(snapshot), TestContext.Current.CancellationToken);
+            callbacks.Dequeue()();
+            await owner.AccessAdministrationReady;
+            var host = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            host.UpdateLayout();
+            var row = Assert.Single(access.AuthorizationRows.Rows);
+            var apply = host.GetVisualDescendants().OfType<Button>()
+                .Single(button => ReferenceEquals(button.DataContext, row) && Equals(button.Content, "Allow"));
+            var contents = new List<object?>();
+            var labels = new List<string?>();
+            key.PropertyChanged += (_, arguments) =>
+            {
+                if (arguments.Property == ContentControl.ContentProperty) { contents.Add(key.Content); }
+                if (arguments.Property == Avalonia.Automation.AutomationProperties.NameProperty)
+                {
+                    labels.Add(Avalonia.Automation.AutomationProperties.GetName(key));
+                }
+            };
+            // Hold the real source-update callback: the actual UI still submits revision one,
+            // so the registry rejects without publishing any revision during submission.
+            Assert.True(registry.UpdateSources(snapshot.Identifier, 1, snapshot.SourceOptions));
+            var before = Assert.Single(registry.GetSnapshot());
+            Assert.NotNull(apply.Command);
+            apply.Command.Execute(apply.CommandParameter);
+            await Assert.IsAssignableFrom<Task>(row.ApplyCommand.ExecutionTask);
+            Assert.Same(before, Assert.Single(registry.GetSnapshot()));
+            Assert.Equal(new object?[] { "🤫", "🤫 1" }, contents);
+            Assert.Equal(new[] { "Credential access", "Credential access — 1 requests need attention" }, labels);
+            Assert.True(input.IsFocused, $"Focus: owner={owner.FocusManager?.GetFocusedElement()}, host={host.FocusManager?.GetFocusedElement()}");
+            host.Close();
+            await owner.DisposeClosedAccessAdministrationAsync();
+            Assert.True(input.Focus());
+            callbacks.Dequeue()();
+            Assert.Equal("🤫 1", key.Content);
+            Assert.Null(owner.LastAccessAdministrationWindow);
+            Assert.True(input.IsFocused);
+            foreach (var state in new[]
+            {
+                Llm.Interfaces.Authorization.UserAuthorizationState.Completed,
+                Llm.Interfaces.Authorization.UserAuthorizationState.Denied,
+                Llm.Interfaces.Authorization.UserAuthorizationState.Cancelled,
+            })
+            {
+                var current = state == Llm.Interfaces.Authorization.UserAuthorizationState.Completed
+                    ? Assert.Single(registry.GetSnapshot())
+                    : snapshot with { Identifier = new() { Value = Guid.NewGuid() } };
+                if (current.Identifier != snapshot.Identifier)
+                {
+                    registry.Add(current);
+                    callbacks.Dequeue()();
+                    await owner.AccessAdministrationReady;
+                    owner.LastAccessAdministrationWindow!.Close();
+                    await owner.DisposeClosedAccessAdministrationAsync();
+                    Assert.True(input.Focus());
+                }
+                await Task.Run(() => Assert.True(registry.Complete(current.Identifier, current.Revision, state)),
+                    TestContext.Current.CancellationToken);
+                callbacks.Dequeue()();
+                Assert.Equal("🤫", key.Content);
+                Assert.Equal("Credential access", Avalonia.Automation.AutomationProperties.GetName(key));
+                Assert.Null(owner.LastAccessAdministrationWindow);
+                Assert.True(input.IsFocused);
+            }
+            await registry.DisposeAsync();
+            while (callbacks.TryDequeue(out var remove)) { remove(); }
+            Assert.Empty(access.AuthorizationRows.Rows);
+            Assert.Equal("🤫", key.Content);
+            Assert.Equal("Credential access", Avalonia.Automation.AutomationProperties.GetName(key));
+            Assert.Null(owner.LastAccessAdministrationWindow);
+            Assert.True(input.IsFocused);
+            Assert.Equal(1, input.SelectionStart);
+            Assert.Equal(3, input.SelectionEnd);
+        }
+        finally
+        {
+            await owner.DisposeAccessAdministrationAsync();
+            owner.Close();
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task AuthorizationHost_ScrollableRequests_PreservesScrollAcrossPagesRevisionsAndReopen()
+    {
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => action(),
+            ReleaseMemoryFilePath = MainTestStorage.Path("access-admin", "scroll.json"),
+        });
+        await using var model = CreateTestMainWindowViewModel();
+        await model.InitializeAsync();
+        var owner = new MainWindow(model);
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        owner.AttachAccessHost(access, popup);
+        owner.Show();
+        var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
+        var snapshots = Enumerable.Range(0, 30).Select(_ => AuthorizationRequestRowsViewModelTests.Snapshot() with
+        {
+            Identifier = new() { Value = Guid.NewGuid() },
+        }).ToArray();
+        foreach (var snapshot in snapshots) { registry.Add(snapshot); }
+        try
+        {
+            var key = owner.FindControl<Button>("CredentialAccessKey")!;
+            key.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await owner.AccessAdministrationReady;
+            var host = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            host.UpdateLayout();
+            var control = Assert.Single(host.GetVisualDescendants().OfType<Controls.AuthorizationRequestRowsControl>());
+            var scroll = control.FindControl<ScrollViewer>("RowsScroller")!;
+            var row = access.AuthorizationRows.Rows[5];
+            row.IsDetailsExpanded = true;
+            var source = control.GetVisualDescendants().OfType<ComboBox>()
+                .Single(combo => ReferenceEquals(combo.DataContext, row)
+                    && Avalonia.Automation.AutomationProperties.GetName(combo) == "Credential source");
+            Assert.True(source.Focus());
+            host.UpdateLayout();
+            scroll.Offset = new Avalonia.Vector(0, 180);
+            host.UpdateLayout();
+            var offset = scroll.Offset;
+            Assert.True(offset.Y > 0);
+            Assert.Equal(offset, access.AuthorizationRows.Presentation.ScrollOffset);
+            var selectedSource = row.SelectedSource;
+            var selectedMemory = row.SelectedMemory;
+            host.SelectPage(CredentialAccessPage.SavedApprovals);
+            host.UpdateLayout();
+            host.SelectPage(CredentialAccessPage.Requests);
+            host.UpdateLayout();
+            Assert.Equal(offset, scroll.Offset);
+            Assert.True(source.Focus());
+            host.UpdateLayout();
+            offset = scroll.Offset;
+            Assert.True(offset.Y > 0);
+            Assert.True(registry.UpdateSources(row.Identifier, row.Revision, snapshots[5].SourceOptions
+                .Select(option => option with { Usability = Llm.Interfaces.Access.CredentialSourceUsability.AcquisitionRequired }).ToArray()));
+            host.UpdateLayout();
+            Assert.True(source.IsFocused);
+            Assert.Equal(offset, scroll.Offset);
+            Assert.Equal(selectedSource, row.SelectedSource);
+            Assert.Equal(selectedMemory, row.SelectedMemory);
+            Assert.True(row.IsDetailsExpanded);
+            Assert.Equal(snapshots[5].Revision + 1, row.Revision);
+            Assert.True(key.Focus());
+            registry.Add(AuthorizationRequestRowsViewModelTests.Snapshot() with { Identifier = new() { Value = Guid.NewGuid() } });
+            host.UpdateLayout();
+            Assert.True(key.IsFocused);
+            Assert.Equal(offset, scroll.Offset);
+            host.Close();
+            await owner.DisposeClosedAccessAdministrationAsync();
+            key.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await owner.AccessAdministrationReady;
+            var reopened = Assert.IsType<AccessAdministrationWindow>(owner.LastAccessAdministrationWindow);
+            reopened.UpdateLayout();
+            var reopenedControl = Assert.Single(reopened.GetVisualDescendants().OfType<Controls.AuthorizationRequestRowsControl>());
+            Assert.NotSame(host, reopened);
+            Assert.Same(access.AuthorizationRows, reopenedControl.DataContext);
+            Assert.Same(row, reopened.RequestRows.Rows[5]);
+            Assert.Equal(offset, reopenedControl.FindControl<ScrollViewer>("RowsScroller")!.Offset);
+            Assert.True(row.IsDetailsExpanded);
+            Assert.Equal(selectedSource, row.SelectedSource);
+            Assert.Equal(selectedMemory, row.SelectedMemory);
+            Assert.True(key.Focus());
+            Assert.True(registry.UpdateSources(row.Identifier, row.Revision, snapshots[5].SourceOptions));
+            reopened.UpdateLayout();
+            Assert.True(key.IsFocused);
+            Assert.Equal(offset, reopenedControl.FindControl<ScrollViewer>("RowsScroller")!.Offset);
+        }
+        finally
+        {
+            await owner.DisposeAccessAdministrationAsync();
+            await CloseWindowAsync(owner);
+        }
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task AuthorizationHost_AdministrationLoadFailure_RendersSafeStatusAndPreservesSharedRows()
+    {
+        var path = MainTestStorage.File("access-host", "subject.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, "{\"unsafe-provider-payload\":",
+            TestContext.Current.CancellationToken);
+        await using var access = Services.Access.AccessHostServices.Create(new Services.Access.AccessHostOptions
+        {
+            PlatformSecretStore = new NullPlatformSecretStore(),
+            Dispatch = action => action(),
+            ReleaseMemoryFilePath = path,
+        });
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var window = new MainWindow(viewModel);
+        await using var popup = new AuthorizationRequestsPopupViewModel { Rows = access.AuthorizationRows };
+        window.AttachAccessHost(access, popup);
+        window.Show();
+        try
+        {
+            viewModel.OpenAccessAdministrationCommand.Execute(null);
+            await window.AccessAdministrationReady;
+            var host = Assert.IsType<AccessAdministrationWindow>(window.LastAccessAdministrationWindow);
+            var model = Assert.IsType<ReleaseMemoryAdministrationViewModel>(
+                ((Controls.ReleaseMemoryAdministrationControl)((TabItem)host.Pages.Items[1]!).Content!).DataContext);
+            Assert.Equal("Operation unavailable. Refresh and try again.", model.SafeStatus);
+            host.UpdateLayout();
+            Assert.Contains(host.GetVisualDescendants().OfType<TextBlock>(),
+                control => control.Text == model.SafeStatus && control.IsEffectivelyVisible);
+            Assert.DoesNotContain(host.GetVisualDescendants().OfType<TextBlock>(),
+                control => control.Text?.Contains("unsafe-provider-payload", StringComparison.Ordinal) == true);
+            Assert.True(window.IsVisible);
+            Assert.True(window.IsEnabled);
+            Assert.Same(access.AuthorizationRows, host.RequestRows);
+            var registry = Assert.IsType<Services.Authorization.UserAuthorizationRegistry>(access.AuthorizationRegistry);
+            registry.Add(AuthorizationRequestRowsViewModelTests.Snapshot());
+            var row = Assert.Single(access.AuthorizationRows.Rows);
+            await row.CancelCommand.ExecuteAsync(null);
+            Assert.False(row.CanAct);
+            await File.WriteAllTextAsync(path, "{\"version\":1,\"records\":[]}",
+                TestContext.Current.CancellationToken);
+            await model.RefreshAsync(TestContext.Current.CancellationToken);
+            Assert.Equal("List updated.", model.SafeStatus);
+            await Task.WhenAll(window.DisposeAccessAdministrationAsync().AsTask(),
+                window.DisposeAccessAdministrationAsync().AsTask());
+            Assert.True(host.IsDisposed);
+            Assert.Null(window.LastAccessAdministrationWindow);
+        }
+        finally
+        {
+            await window.DisposeAccessAdministrationAsync();
+            await CloseWindowAsync(window);
+            MainTestStorage.RequestCleanup(path);
         }
     }
 
@@ -889,6 +1890,319 @@ public sealed class MainWindowIntegrationTests
             static entity => string.Equals(entity.EntityType, "view", StringComparison.Ordinal));
     }
 
+    [AvaloniaFact(Timeout = 60_000)]
+    public async Task OpenViewTab_SubViewsAndRelatedEntities_ShowsSameHierarchyAsSelectedView()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var broker = GetEntityBroker(viewModel);
+        var viewId = new EntityId("16220010-0000-4000-8000-000000000001");
+        var noteId = new EntityId("16220010-0000-4000-8000-000000000002");
+        var referencedId = new EntityId("16220010-0000-4000-8000-000000000003");
+        var getId = new EntityId("16220010-0000-4000-8000-000000000004");
+        var workspaceId = new EntityId("16220010-0000-4000-8000-000000000005");
+        var childId = new EntityId("16220010-0000-4000-8000-000000000006");
+        var relationshipId = new EntityId("16220010-0000-4000-8000-000000000007");
+        await UpsertEntityAndLoadAsync(broker, noteId, $$$"""
+            {
+              "entity-id": "{{{noteId}}}",
+              "entity-types": ["entity", "note"],
+              "names": [["views", "issue1622", "hierarchy"]],
+              "display-name": {"default": "Parent context"},
+              "content": {"mime-type": "text/markdown", "content": {"text": "Context"}}
+            }
+            """);
+        await UpsertEntityAndLoadAsync(broker, referencedId, $$$"""
+            {
+              "entity-id": "{{{referencedId}}}",
+              "entity-types": ["entity", "view"],
+              "names": [["views", "issue1622", "referenced"]],
+              "title": {"default": "Referenced"},
+              "sub-views": []
+            }
+            """);
+        await UpsertEntityAndLoadAsync(broker, getId, $$$"""
+            {
+              "entity-id": "{{{getId}}}",
+              "entity-types": ["entity", "note"],
+              "names": [["notes", "issue1622-get"]],
+              "display-name": {"default": "Get result"},
+              "content": {"mime-type": "text/markdown", "content": {"text": "Get"}}
+            }
+            """);
+        await UpsertEntityAndLoadAsync(broker, workspaceId, $$$"""
+            {
+              "entity-id": "{{{workspaceId}}}",
+              "entity-types": ["entity", "workspace"],
+              "names": [["workspaces", "issue1622-hierarchy"]],
+              "display-name": {"default": "Hierarchy workspace"},
+              "regions": []
+            }
+            """);
+        await UpsertEntityAndLoadAsync(broker, childId, $$$"""
+            {
+              "entity-id": "{{{childId}}}",
+              "entity-types": ["entity", "note"],
+              "names": [["notes", "issue1622-child"]],
+              "display-name": {"default": "Related child"},
+              "content": {"mime-type": "text/markdown", "content": {"text": "Child"}}
+            }
+            """);
+        await UpsertEntityAndLoadAsync(broker, relationshipId, $$$"""
+            {
+              "entity-id": "{{{relationshipId}}}",
+              "entity-types": ["entity", "related", "relationship"],
+              "names": [["relationships", "issue1622-child"]],
+              "participants": {"entities": ["{{{workspaceId}}}", "{{{childId}}}"]}
+            }
+            """);
+        var viewEntity = await UpsertEntityAndLoadAsync(broker, viewId, $$$"""
+            {
+              "entity-id": "{{{viewId}}}",
+              "entity-types": ["entity", "view"],
+              "names": [["views", "issue1622", "hierarchy"]],
+              "title": {"default": "Issue1622 hierarchy"},
+              "sub-views": [
+                {"disposition": "expanded", "view-entity-id": ["views", "issue1622", "referenced"]},
+                {"disposition": "expanded", "get-entity": [{"entity-id": "{{{getId}}}"}]},
+                {"disposition": "expanded", "query": {"clauses": [{
+                  "clause-identifier": {"value": "workspaces"},
+                  "clause": {"clause-type": "entity-type", "entity-type-names": {"values": ["workspace"]}}
+                }]}, "relationships-to-return": [{"relationship-type-names": ["related"]}]}
+              ]
+            }
+            """);
+        var selected = new ViewDefinitionViewModel
+        {
+            Id = viewId.ToString(), Title = "Issue1622 hierarchy",
+            Description = "Hierarchy fixture", IconGlyph = "", ViewEntity = viewEntity,
+        };
+        viewModel.SelectedTopLevelView = selected;
+        var apply = typeof(MainWindowViewModel).GetMethod(
+            "ApplySelectedViewAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        await (Task)apply.Invoke(viewModel, [])!;
+        await (Task)apply.Invoke(viewModel, [])!;
+
+        var leftPopulation = viewModel.CurrentViewPopulation;
+        var tab = await viewModel.CreateViewTabAsync(viewEntity);
+
+        Assert.NotSame(leftPopulation, tab.Population);
+        var leftHierarchy = DescribeViewHierarchy(leftPopulation);
+        var tabHierarchy = DescribeViewHierarchy(tab.Population);
+        Assert.True(leftHierarchy.SequenceEqual(tabHierarchy),
+            $"Left: {string.Join(", ", leftHierarchy)}; tab: {string.Join(", ", tabHierarchy)}");
+        Assert.Contains(tab.Population.RootEntities, node => node.EntityId == noteId.ToString() && node.IsParentContext);
+        Assert.Contains(tab.Population.RootEntities, node => node.EntityId == referencedId.ToString());
+        Assert.Contains(tab.Population.RootEntities, node => node.EntityId == getId.ToString());
+        var workspaceNode = Assert.Single(tab.Population.RootEntities, node => node.EntityId == workspaceId.ToString());
+        Assert.Contains(workspaceNode.Children, child => child.EntityId == childId.ToString());
+        Assert.All(tab.Population.Entities,
+            node => Assert.Empty(node.EntityCardNode.Card.FieldEditors));
+        Assert.Same(selected, viewModel.SelectedTopLevelView);
+        Assert.Same(leftPopulation, viewModel.CurrentViewPopulation);
+        await tab.DisposeAsync();
+    }
+
+    private static string[] DescribeViewHierarchy(ViewPopulationViewModel population)
+    {
+        static IEnumerable<string> Walk(ViewEntityViewModel node, string path)
+        {
+            var current = $"{path}/{node.EntityId}:{node.IsParentContext}";
+            yield return current;
+            foreach (var child in node.Children)
+            {
+                foreach (var descendant in Walk(child, current))
+                {
+                    yield return descendant;
+                }
+            }
+        }
+
+        return population.RootEntities.SelectMany(root => Walk(root, "")).ToArray();
+    }
+
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task OpenViewTab_MissingNoteAndBrokenReferences_RendersEmptyHierarchy()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var broker = GetEntityBroker(viewModel);
+        var viewId = new EntityId("16220011-0000-4000-8000-000000000001");
+        var missingId = new EntityId("16220011-0000-4000-8000-000000000002");
+        var viewEntity = await UpsertEntityAndLoadAsync(broker, viewId, $$$"""
+            {
+              "entity-id": "{{{viewId}}}",
+              "entity-types": ["entity", "view"],
+              "names": [["views", "issue1622", "empty"]],
+              "title": {"default": "Empty view"},
+              "sub-views": [
+                {"disposition": "expanded", "view-entity-id": ["views", "issue1622", "missing"]},
+                {"disposition": "expanded", "get-entity": [{"entity-id": "{{{missingId}}}"}]},
+                {"disposition": "expanded", "query": {"clauses": [{
+                  "clause-identifier": {"value": "missing"},
+                  "clause": {"clause-type": "entity-type",
+                             "entity-type-names": {"values": ["issue1622-nonexistent-type"]}}
+                }]}}
+              ]
+            }
+            """);
+        var tab = await viewModel.CreateViewTabAsync(viewEntity);
+        Assert.Empty(tab.Population.RootEntities);
+        Assert.Empty(tab.Population.Entities);
+        await tab.DisposeAsync();
+    }
+
+    [AvaloniaFact(Timeout = 60_000)]
+    public async Task OpenViewTab_LargeView_DoesNotBuildFieldEditorsForNonRealizedEntities()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var broker = GetEntityBroker(viewModel);
+        var changes = new List<EntityChange>();
+        for (var i = 1; i <= 48; i++)
+        {
+            var id = new EntityId($"16220012-0000-4000-8000-{i:D12}");
+            using var document = JsonDocument.Parse($$"""
+                {
+                  "entity-id": "{{id}}",
+                  "entity-types": ["entity", "workspace"],
+                  "names": [["workspaces", "issue1622-lazy-{{i}}"]],
+                  "display-name": {"default": "Lazy workspace {{i}}"},
+                  "regions": []
+                }
+                """);
+            changes.Add(new EntityChange
+            {
+                EntityId = id, EntityChangeMode = EntityChangeMode.Replace,
+                Data = document.RootElement.Clone(),
+            });
+        }
+
+        var result = await broker.UpdateAsync(new UpdateRequest
+        {
+            UpdateMetadata = new UpdateMetadata { Comment = new Markdown { Text = "Seed lazy view" } },
+            Changes = changes,
+        });
+        Assert.DoesNotContain(result.EntityResults, entity => entity.UpdateState == UpdateState.Failed);
+
+        var workspaces = Assert.Single(viewModel.TopLevelViews, view => view.Title == "Workspaces");
+        var tab = await viewModel.CreateViewTabAsync(workspaces.ViewEntity!);
+        var nodes = tab.Population.Entities
+            .Where(node => node.EntityId.StartsWith("16220012-", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(48, nodes.Length);
+        var buildRequested = typeof(EntityCardViewModel).GetField("fieldEditorsBuildRequested",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.All(nodes, node =>
+        {
+            Assert.Equal(0, buildRequested.GetValue(node.EntityCardNode.Card));
+            Assert.Empty(node.EntityCardNode.Card.FieldEditors);
+        });
+        nodes[0].EntityCardNode.Card.EnsureFieldEditorsBuilt();
+        await nodes[0].EntityCardNode.Card.FieldEditorsBuildTask;
+        Assert.Equal(1, buildRequested.GetValue(nodes[0].EntityCardNode.Card));
+        Assert.All(nodes.Skip(1), node => Assert.Equal(0, buildRequested.GetValue(node.EntityCardNode.Card)));
+        await tab.DisposeAsync();
+    }
+
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task OpenEntityShortcutHandler_ViewEntity_OpensPopulatedViewTab_AndDefinitionAction()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var selected = viewModel.SelectedTopLevelView;
+        var sessions = Assert.Single(viewModel.TopLevelViews, view => view.Title == "Sessions");
+        var handler = new OpenEntityShortcutHandler();
+
+        Assert.True(await handler.Handle(viewModel, Shortcut.Open, sessions.ViewEntity!));
+        var tab = Assert.IsType<ViewWorkspaceTabViewModel>(
+            Assert.Single(viewModel.SelectedWorkspacePane.Tabs,
+                item => item.Id == sessions.Id));
+        Assert.NotEmpty(tab.Population.Entities);
+        Assert.Same(selected, viewModel.SelectedTopLevelView);
+
+        await handler.Handle(viewModel, Shortcut.Open, sessions.ViewEntity!);
+        Assert.Single(viewModel.SelectedWorkspacePane.Tabs, item => item.Id == sessions.Id);
+
+        tab.EditDefinitionCommand.Execute(null);
+        await Dispatcher.UIThread.InvokeAsync(() => { });
+        var definitionTab = Assert.IsType<EntityWorkspaceTabViewModel>(
+            Assert.Single(viewModel.SelectedWorkspacePane.Tabs,
+                item => item.Id == $"view-definition-{sessions.Id}"));
+        Assert.Same(sessions.ViewEntity, definitionTab.Entity);
+        var definitionCard = definitionTab.EntityCardNode!.Card;
+        Assert.Equal("raw", definitionCard.CardViewName);
+        Assert.Contains("\"sub-views\"", definitionCard.RawJsonText);
+        Assert.True(definitionCard.ToggleEditModeCommand.CanExecute(null));
+        definitionCard.ToggleEditModeCommand.Execute(null);
+        Assert.True(definitionCard.IsEditMode);
+        Assert.False(definitionCard.IsRawJsonReadOnly);
+        definitionCard.DiscardEditModeCommand.Execute(null);
+        Assert.Null(await handler.TryCreateTabForRestoreAsync(
+            viewModel, sessions.ViewEntity!,
+            $"view-definition-{sessions.Id}", "Edit definition", "full"));
+    }
+
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task OpenViewTab_RestoreAndClose_RestoresPopulationAndDisposesSubscriptions()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var sessions = Assert.Single(viewModel.TopLevelViews, view => view.Title == "Sessions");
+        var handler = new OpenEntityShortcutHandler();
+        var restored = Assert.IsType<ViewWorkspaceTabViewModel>(
+            await handler.TryCreateTabForRestoreAsync(viewModel, sessions.ViewEntity!,
+                "saved-view-tab", "My sessions", "full"));
+        Assert.Equal("saved-view-tab", restored.Id);
+        Assert.Equal("My sessions", restored.Title);
+        Assert.Contains(restored.Population.Entities, node => node.EntityType == "agent-manifest");
+
+        await viewModel.OpenTabAsync(restored);
+        await handler.Handle(viewModel, Shortcut.Open, sessions.ViewEntity!);
+        Assert.Same(restored, Assert.Single(viewModel.SelectedWorkspacePane.Tabs,
+            tab => tab is ViewWorkspaceTabViewModel viewTab
+                && viewTab.Entity?.EntityId == sessions.ViewEntity!.EntityId));
+
+        viewModel.CloseTab(restored);
+        await restored.DisposeAsync();
+        Assert.True(restored.Population.CancellationToken.IsCancellationRequested);
+    }
+
+    [AvaloniaFact(Timeout = 45_000)]
+    public async Task OpenViewTab_DockDescriptorRestore_RepopulatesView()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var sessions = Assert.Single(viewModel.TopLevelViews, view => view.Title == "Sessions");
+        await viewModel.OpenViewTabAsync(sessions.ViewEntity!);
+        var pane = viewModel.SelectedWorkspacePane;
+        var dock = FindDocumentDockIn(pane.ContentLayout!);
+        await WaitForWorkspaceTabAsync(dock!, sessions.Id);
+
+        var serializer = new DockSerializer(
+            typeof(System.Collections.ObjectModel.ObservableCollection<>),
+            new WorkspaceDockTypeInfoResolver());
+        var dockLayoutJson = serializer.Serialize(pane.ContentLayout!);
+        var broker = GetEntityBroker(viewModel);
+        var workspaceId = new EntityId("16220002-0000-4000-8000-000000000001");
+        await UpsertEntityAndLoadAsync(broker, workspaceId, $$"""
+            {
+              "entity-id": "16220002-0000-4000-8000-000000000001",
+              "entity-types": ["entity", "workspace"],
+              "display-name": { "default": "View Tab Restore Workspace" },
+              "dock-layout": {{dockLayoutJson}},
+              "regions": []
+            }
+            """);
+        await viewModel.OpenWorkspaceAsync(new GetEntityRequest { EntityId = workspaceId });
+        var restoredPane = Assert.Single(viewModel.WorkspacePanes,
+            candidate => candidate.Id == workspaceId.ToString());
+        await WaitForPanePopulatedAsync(restoredPane);
+        var restored = Assert.IsType<ViewWorkspaceTabViewModel>(
+            Assert.Single(restoredPane.Tabs, tab => tab.Id == sessions.Id));
+        Assert.Contains(restored.Population.Entities, node => node.EntityType == "agent-manifest");
+        Assert.NotSame(pane.Tabs.First(tab => tab.Id == sessions.Id), restored);
+    }
+
     [AvaloniaFact(Timeout = 15_000)]
     public async Task ViewEntityViewModel_TraversedEntitiesCollapsed_WhenDispositionIsCollapsed()
     {
@@ -1306,6 +2620,32 @@ public sealed class MainWindowIntegrationTests
         Assert.NotNull(sessionTab.Lease);
     }
 
+    [AvaloniaTheory(Timeout = 30_000)]
+    [InlineData("session")]
+    [InlineData("definition")]
+    [InlineData("manifest")]
+    [InlineData("profile")]
+    public async Task AllGuiSessionLaunchPaths_ProduceSlashCommandEnabledSession(string launchPath)
+    {
+        // #1429 regression guard: all four GUI session launch paths (loaded agent-session,
+        // agent-definition launchpad, auto-started agent-manifest, and profile-definition) must
+        // centralize materialization through ComposeSessionAgentViewModel and therefore end up
+        // with slash commands wired on the resulting AgentViewModel.
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+
+        var agent = launchPath switch
+        {
+            "session" => await MaterializeAgentSessionSlashSessionAsync(viewModel),
+            "definition" => await MaterializeAgentDefinitionSlashSessionAsync(viewModel),
+            "manifest" => await MaterializeAgentManifestSlashSessionAsync(viewModel),
+            "profile" => await MaterializeProfileDefinitionSlashSessionAsync(viewModel),
+            _ => throw new ArgumentOutOfRangeException(nameof(launchPath)),
+        };
+
+        await AssertSlashCommandsEnabledAsync(agent);
+    }
+
     [AvaloniaFact(Timeout = 15_000)]
     public async Task OpenAgentDefinitionShortcutHandler_WorkspaceEntityTool_IsMappedInWorkspacesGui()
     {
@@ -1356,6 +2696,19 @@ public sealed class MainWindowIntegrationTests
         var sessionTab = await WaitForSelectedTabAsync<AgentSessionWorkspaceTabViewModel>(viewModel.SelectedWorkspacePane);
         await WaitForAgentReadyAsync(sessionTab);
         Assert.NotNull(sessionTab.Agent);
+
+        // #1430: the tab reaches Ready before background MCP/tool initialization completes, so wait
+        // for that initialization (and the resulting UI tool-tree update) before asserting the tool
+        // is mapped.
+        await sessionTab.Agent!.LocalAgentChat.Initialization;
+        using var toolCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!sessionTab.Agent.Tools.Any(static tool => string.Equals(tool.Kind, "workspace-entity", StringComparison.Ordinal)))
+        {
+            toolCts.Token.ThrowIfCancellationRequested();
+            Dispatcher.UIThread.RunJobs();
+            await Task.Delay(25, toolCts.Token);
+        }
+
         Assert.Contains(sessionTab.Agent.Tools, static tool => string.Equals(tool.Kind, "workspace-entity", StringComparison.Ordinal));
     }
 
@@ -2995,12 +4348,18 @@ public sealed class MainWindowIntegrationTests
             }
             """);
 
-        // Use a different GUID as the owning profile (simulates a remote profile with no connection)
+        // Use a different GUID as the owning profile and persisted executor target
+        // (simulates a remote profile with no connection).
         var remoteProfileEntityId = new EntityId(Guid.NewGuid());
         var agentSessionShortcutContext = new AgentSessionShortcutContext();
         var agentSessionId = Guid.NewGuid().ToString("n");
         var agentSessionEntity = await agentSessionShortcutContext.CreateAgentSessionEntityAsync(
-            viewModel, agentDefinitionEntity, agentSessionId, hostProfileEntityId: remoteProfileEntityId);
+            viewModel,
+            agentDefinitionEntity,
+            agentSessionId,
+            hostProfileEntityId: remoteProfileEntityId,
+            sessionExecutor: AgentSessionExecutorBindings.UserComputerProfileDescriptor(
+                remoteProfileEntityId.ToString()));
         Assert.NotNull(agentSessionEntity);
 
         // No remote executor configured → no reverse connection available for the remote profile
@@ -3051,7 +4410,12 @@ public sealed class MainWindowIntegrationTests
         var agentSessionShortcutContext = new AgentSessionShortcutContext();
         var agentSessionId = Guid.NewGuid().ToString("n");
         var agentSessionEntity = await agentSessionShortcutContext.CreateAgentSessionEntityAsync(
-            viewModel, agentDefinitionEntity, agentSessionId, hostProfileEntityId: remoteProfileEntityId);
+            viewModel,
+            agentDefinitionEntity,
+            agentSessionId,
+            hostProfileEntityId: remoteProfileEntityId,
+            sessionExecutor: AgentSessionExecutorBindings.UserComputerProfileDescriptor(
+                remoteProfileEntityId.ToString()));
         Assert.NotNull(agentSessionEntity);
 
         // The session must actually persist the canonical field the router reads.
@@ -3665,6 +5029,66 @@ public sealed class MainWindowIntegrationTests
         Assert.Equal(AgentTabState.Ready, agentTab.State);
     }
 
+    [AvaloniaFact(Timeout = 15_000)]
+    public async Task TabNavigator_NavigateAsync_WhenTabInFloatingWindow_RaisesActualHostWindow()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+        var mainWindow = new MainWindow(viewModel);
+        mainWindow.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        try
+        {
+            var pane = viewModel.SelectedWorkspacePane;
+            var tab = new WebViewModel("https://floating-navigation.example.com")
+            {
+                Id = "floating-navigation-tab",
+                Title = "Floating Navigation",
+            };
+            await viewModel.OpenTabAsync(tab);
+
+            var dockFactory = GetDockFactoryAs<WorkspaceDockFactory>(viewModel);
+            var document = pane.GetDocumentForTab(tab.Id);
+            Assert.NotNull(document);
+
+            dockFactory.FloatDockable(document!);
+            Dispatcher.UIThread.RunJobs();
+
+            var floatingWindow = dockFactory.DockControls
+                .OfType<DockControl>()
+                .Select(TopLevel.GetTopLevel)
+                .OfType<Window>()
+                .Single(window => !ReferenceEquals(window, mainWindow));
+            Window? activatedWindow = null;
+            viewModel.WireWindowActivation(window => activatedWindow = window);
+            var focusRequests = 0;
+            tab.FocusPrimaryControlRequested += (_, _) => focusRequests++;
+
+            var navigated = await viewModel.NavigateToNotificationTabAsync(tab.Id);
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.True(navigated);
+            Assert.Same(floatingWindow, activatedWindow);
+            Assert.True(focusRequests > 0, "Navigation must request focus in the floating tab's primary control.");
+        }
+        finally
+        {
+            foreach (var floatingWindow in GetDockFactoryAs<WorkspaceDockFactory>(viewModel).DockControls
+                         .OfType<DockControl>()
+                         .Select(TopLevel.GetTopLevel)
+                         .OfType<Window>()
+                         .Where(window => !ReferenceEquals(window, mainWindow))
+                         .Distinct()
+                         .ToArray())
+            {
+                floatingWindow.Close();
+            }
+
+            mainWindow.Close();
+        }
+    }
+
     // ── #1196: Floating-host tab-header indicator tests removed ─────────────
     //
     // The former FloatingHostWindow_* tests + AssertFloatingHostWindowIndicatorAsync
@@ -3737,8 +5161,15 @@ public sealed class MainWindowIntegrationTests
         Assert.Contains(workspacePane.Tabs, t => ReferenceEquals(t, agentTab));
 
         // Act: close the floating document
+        var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((System.Collections.Specialized.INotifyCollectionChanged)workspacePane.Tabs).CollectionChanged += (_, _) =>
+        {
+            if (!workspacePane.Tabs.Contains(agentTab)) removed.TrySetResult();
+        };
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var disposalRegistration = agentTab.StartupCancellation.Register(() => disposed.TrySetResult());
         dockFactory.CloseDockable(document!);
-        await Dispatcher.UIThread.InvokeAsync(() => { });
+        await Task.WhenAll(removed.Task, disposed.Task).WaitAsync(TestContext.Current.CancellationToken);
 
         // Tab must have been removed from pane.Tabs and disposed
         Assert.DoesNotContain(workspacePane.Tabs, t => ReferenceEquals(t, agentTab));
@@ -3799,22 +5230,32 @@ public sealed class MainWindowIntegrationTests
 
         // Track how many times the tab is removed from pane.Tabs
         var removeCount = 0;
+        var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposalCount = 0;
+        using var disposalRegistration = agentTab.StartupCancellation.Register(() =>
+        {
+            disposalCount++;
+            disposed.TrySetResult();
+        });
         ((System.Collections.Specialized.INotifyCollectionChanged)workspacePane.Tabs).CollectionChanged += (_, e) =>
         {
             if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Remove
                 && e.OldItems?.Contains(agentTab) == true)
             {
                 removeCount++;
+                removed.TrySetResult();
             }
         };
 
         // Act: close directly from the main dock (no float)
         dockFactory.CloseDockable(document!);
-        await Dispatcher.UIThread.InvokeAsync(() => { });
+        await Task.WhenAll(removed.Task, disposed.Task).WaitAsync(TestContext.Current.CancellationToken);
 
         // Tab must be removed exactly once (guards against double-dispose from both
         // SyncPaneTabsFromDockChange and OnDockableClosed firing on close)
         Assert.Equal(1, removeCount);
+        Assert.Equal(1, disposalCount);
         Assert.DoesNotContain(workspacePane.Tabs, t => ReferenceEquals(t, agentTab));
     }
 
@@ -5500,7 +6941,14 @@ public sealed class MainWindowIntegrationTests
             CreateTestRunningAgentChatTable());
 
         var tab = await handler.TryCreateAgentSessionTabForRestoreAsync(
-            viewModel, agentSessionEntity, "agent-empty-title-tab", title: "", dockRegion: "full");
+            new CreateAgentSessionTabForRestoreRequest
+            {
+                MainWindowViewModel = viewModel,
+                AgentSessionEntity = agentSessionEntity,
+                TabId = "agent-empty-title-tab",
+                Title = "",
+                DockRegion = "full",
+            });
         try
         {
             Assert.NotNull(tab);
@@ -5859,6 +7307,159 @@ public sealed class MainWindowIntegrationTests
         {
             tab.PropertyChanged -= OnPropertyChanged;
         }
+    }
+
+    internal static async Task AssertSlashCommandsEnabledAsync(AgentViewModel agent)
+    {
+        // #1429: every GUI session launch path must route through ComposeSessionAgentViewModel so
+        // the input composer gets its slash-command interceptor and completions provider wired.
+        Assert.NotNull(agent.InputQueue);
+        var composer = agent.InputQueue!.DefaultComposer;
+        Assert.NotNull(composer.SlashCommandInterceptorAsync);
+        Assert.NotNull(composer.SlashCompletionsProviderAsync);
+
+        var completions = await composer.SlashCompletionsProviderAsync!(
+            string.Empty, string.Empty, CancellationToken.None);
+        var labels = completions
+            .Select(c => c.Label ?? c.CompletionText)
+            .ToList();
+        Assert.Contains(labels, l => l.Contains("rename", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(labels, l => l.Contains("title", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(labels, l => l.Contains("restart", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(labels, l => l.Contains("clone", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string EchoAgentDefinitionEntityJson(string entityId, string nameSegment)
+        => $$"""
+        {
+          "entity-id": "{{entityId}}",
+          "entity-types": ["entity", "agent-definition"],
+          "names": [["tests", "agent-definitions", "{{nameSegment}}"]],
+          "display-name": { "default": "Echo {{nameSegment}}" },
+          "definition": {
+            "kind": "prompt",
+            "name": "{{nameSegment}}",
+            "model": { "id": "echo", "provider": "echo", "apiType": "Echo" },
+            "tools": []
+          }
+        }
+        """;
+
+    internal static async Task<AgentViewModel> MaterializeAgentSessionSlashSessionAsync(MainWindowViewModel viewModel)
+    {
+        var entityBroker = GetEntityBroker(viewModel);
+        var definitionEntity = await UpsertEntityAndLoadAsync(
+            entityBroker,
+            new EntityId("bbbb0001-0000-4000-8000-000000000001"),
+            EchoAgentDefinitionEntityJson("bbbb0001-0000-4000-8000-000000000001", "slash-session"));
+
+        var context = new AgentSessionShortcutContext();
+        var sessionEntity = await context.CreateAgentSessionEntityAsync(
+            viewModel, definitionEntity, Guid.NewGuid().ToString("n"));
+        Assert.NotNull(sessionEntity);
+
+        var handler = new OpenAgentSessionShortcutHandler(
+            context, CreateLocalTrustedExecutorSelector(), CreateTestRunningAgentChatTable());
+        Assert.True(await handler.Handle(viewModel, Shortcut.Open, sessionEntity!));
+
+        var tab = Assert.IsType<AgentSessionWorkspaceTabViewModel>(viewModel.SelectedWorkspacePane.SelectedTab);
+        await WaitForAgentReadyAsync(tab);
+        Assert.Equal(AgentTabState.Ready, tab.State);
+        Assert.NotNull(tab.Agent);
+        return tab.Agent!;
+    }
+
+    internal static async Task<AgentViewModel> MaterializeAgentDefinitionSlashSessionAsync(MainWindowViewModel viewModel)
+    {
+        var entityBroker = GetEntityBroker(viewModel);
+        var definitionEntity = await UpsertEntityAndLoadAsync(
+            entityBroker,
+            new EntityId("bbbb0002-0000-4000-8000-000000000001"),
+            EchoAgentDefinitionEntityJson("bbbb0002-0000-4000-8000-000000000001", "slash-definition"));
+
+        var context = new AgentSessionShortcutContext();
+        var handler = new OpenAgentSessionShortcutHandler(
+            context, CreateLocalTrustedExecutorSelector(), CreateTestRunningAgentChatTable());
+        var definitionHandler = new OpenAgentDefinitionShortcutHandler(context, handler);
+        Assert.True(await definitionHandler.Handle(viewModel, Shortcut.Open, definitionEntity));
+
+        var launchpad = await WaitForSelectedTabAsync<AgentManifestLaunchpadViewModel>(viewModel.SelectedWorkspacePane);
+        Assert.True(launchpad.CanStart);
+        launchpad.StartSessionCommand.Execute(null);
+
+        var tab = await WaitForSelectedTabAsync<AgentSessionWorkspaceTabViewModel>(viewModel.SelectedWorkspacePane);
+        await WaitForAgentReadyAsync(tab);
+        Assert.Equal(AgentTabState.Ready, tab.State);
+        Assert.NotNull(tab.Agent);
+        return tab.Agent!;
+    }
+
+    internal static async Task<AgentViewModel> MaterializeAgentManifestSlashSessionAsync(MainWindowViewModel viewModel)
+    {
+        var entityBroker = GetEntityBroker(viewModel);
+        var manifestEntity = await UpsertEntityAndLoadAsync(
+            entityBroker,
+            new EntityId("bbbb0003-0000-4000-8000-000000000001"),
+            """
+            {
+              "entity-id": "bbbb0003-0000-4000-8000-000000000001",
+              "entity-types": ["entity", "agent-manifest"],
+              "names": [["tests", "agent-manifests", "slash-manifest"]],
+              "display-name": { "default": "Slash Manifest" },
+              "manifest": {
+                "name": "slash-manifest",
+                "displayName": "Slash Manifest",
+                "template": {
+                  "kind": "prompt",
+                  "name": "slash-manifest",
+                  "model": { "id": "echo", "provider": "echo", "apiType": "Echo" }
+                },
+                "resources": [
+                  { "kind": "tool", "id": "fixed", "name": "workspace-entity" }
+                ]
+              }
+            }
+            """);
+
+        var context = new AgentSessionShortcutContext();
+        var handler = new OpenAgentSessionShortcutHandler(
+            context, CreateLocalTrustedExecutorSelector(), CreateTestRunningAgentChatTable());
+        var manifestHandler = new OpenAgentManifestShortcutHandler(context, handler);
+        Assert.True(await manifestHandler.Handle(viewModel, Shortcut.Open, manifestEntity));
+
+        var tab = await WaitForSelectedTabAsync<AgentSessionWorkspaceTabViewModel>(viewModel.SelectedWorkspacePane);
+        await WaitForAgentReadyAsync(tab);
+        Assert.Equal(AgentTabState.Ready, tab.State);
+        Assert.NotNull(tab.Agent);
+        return tab.Agent!;
+    }
+
+    internal static async Task<AgentViewModel> MaterializeProfileDefinitionSlashSessionAsync(MainWindowViewModel viewModel)
+    {
+        var entityBroker = GetEntityBroker(viewModel);
+        var definitionEntity = await UpsertEntityAndLoadAsync(
+            entityBroker,
+            new EntityId("bbbb0004-0000-4000-8000-000000000001"),
+            EchoAgentDefinitionEntityJson("bbbb0004-0000-4000-8000-000000000001", "slash-profile"));
+
+        var context = new AgentSessionShortcutContext();
+        var sessionEntity = await context.CreateAgentSessionEntityAsync(
+            viewModel, definitionEntity, Guid.NewGuid().ToString("n"));
+        Assert.NotNull(sessionEntity);
+
+        var handler = new OpenAgentSessionShortcutHandler(
+            context, CreateLocalTrustedExecutorSelector(), CreateTestRunningAgentChatTable());
+        var chat = await CreateEchoAgentChatAsync();
+        var tab = await handler.CreateAgentSessionTabAsync(new CreateAgentSessionTabRequest
+        {
+            MainWindowViewModel = viewModel,
+            AgentSessionEntity = sessionEntity!,
+            AgentChat = chat,
+        });
+        await WaitForAgentReadyAsync(tab);
+        Assert.Equal(AgentTabState.Ready, tab.State);
+        Assert.NotNull(tab.Agent);
+        return tab.Agent!;
     }
 
     private static Task WaitForLayoutAsync(Window window)
@@ -6547,6 +8148,468 @@ public sealed class MainWindowIntegrationTests
         Assert.True(shutdownIndex > onFaultDelayIndex, "shutdown must run after onFaultDelay (and after LogError).");
     }
 
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task Handle_OwnerIsRemoteConnectChoice_AttachesOnOwner()
+    {
+        var fixture = await CreateRemoteOwnerOpeningFixtureAsync(
+            AgentSessionOwnerDecision.ConnectOnOwner,
+            "direct-connect");
+        await using var viewModel = fixture.ViewModel;
+        await using var handler = fixture.Handler;
+
+        Assert.True(await handler.Handle(viewModel, Shortcut.Open, fixture.SessionEntity));
+        var tab = Assert.IsType<AgentSessionWorkspaceTabViewModel>(
+            viewModel.SelectedWorkspacePane.SelectedTab);
+        await WaitForAgentReadyAsync(tab);
+
+        Assert.True(tab.State == AgentTabState.Ready,
+            $"{tab.LoadError}; fixture route failure: {fixture.Transport.UnexpectedRouteFailure}");
+        Assert.IsType<RemoteAgentChat>(tab.Lease!.AgentChat);
+        Assert.Equal(
+            [AgentSessionOpenIntent.Status, AgentSessionOpenIntent.StartOrAttach],
+            fixture.Transport.OpenIntents);
+        Assert.Equal(AgentSessionOpenIntent.Status,
+            Assert.Single(fixture.Transport.FeatureRequests).Session.OpenIntent);
+        Assert.Equal(AgentChatAcquisitionMode.StartOrAttachRemote, fixture.Table.LastRequest!.AcquisitionMode);
+        Assert.NotNull(fixture.Table.LastRequest.AgentSessionEntity);
+    }
+
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task Handle_OwnerIsRemoteResumeChoice_CompletesTakeoverBeforeLocalAcquire()
+    {
+        var fixture = await CreateRemoteOwnerOpeningFixtureAsync(
+            AgentSessionOwnerDecision.ResumeLocally,
+            "direct-resume");
+        await using var viewModel = fixture.ViewModel;
+        await using var handler = fixture.Handler;
+
+        Assert.True(await handler.Handle(viewModel, Shortcut.Open, fixture.SessionEntity));
+        var tab = Assert.IsType<AgentSessionWorkspaceTabViewModel>(
+            viewModel.SelectedWorkspacePane.SelectedTab);
+        await WaitForAgentReadyAsync(tab);
+
+        Assert.True(tab.State == AgentTabState.Ready, tab.LoadError);
+        Assert.IsType<AgentChat>(tab.Lease!.AgentChat);
+        Assert.Equal(["attach-agent-session", "take-over-agent-session"], fixture.Transport.RequestTypes);
+        Assert.Equal(AgentChatAcquisitionMode.Local, fixture.Table.LastRequest!.AcquisitionMode);
+        Assert.Equal(
+            fixture.LocalOwner.ToString(),
+            fixture.Table.LastRequest.AgentSessionEntity!.Value
+                .GetProperty("host-profile-entity-id").GetString());
+        Assert.Equal(8, fixture.Table.LastRequest.AgentSessionEntity.Value
+            .GetProperty("ownership-generation").GetInt64());
+    }
+
+    [AvaloniaTheory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestorePipeline_RemoteOwnerConnectChoice_AttachesThroughAcquireAsync(
+        bool useShortcutOverride)
+    {
+        var fixture = await CreateRemoteOwnerOpeningFixtureAsync(
+            AgentSessionOwnerDecision.ConnectOnOwner,
+            useShortcutOverride ? "restore-override" : "restore-helper");
+        await using var viewModel = fixture.ViewModel;
+        await using var handler = fixture.Handler;
+
+        var restored = useShortcutOverride
+            ? await handler.TryCreateTabForRestoreAsync(
+                viewModel, fixture.SessionEntity, "restored", "Restored", "full")
+            : await handler.TryCreateAgentSessionTabForRestoreAsync(
+                new CreateAgentSessionTabForRestoreRequest
+                {
+                    MainWindowViewModel = viewModel,
+                    AgentSessionEntity = fixture.SessionEntity,
+                    TabId = "restored",
+                    Title = "Restored",
+                    DockRegion = "full",
+                },
+                TestContext.Current.CancellationToken);
+        var tab = Assert.IsType<AgentSessionWorkspaceTabViewModel>(restored);
+        await WaitForAgentReadyAsync(tab);
+
+        Assert.True(tab.State == AgentTabState.Ready, tab.LoadError);
+        Assert.IsType<RemoteAgentChat>(tab.Lease!.AgentChat);
+        Assert.Equal(AgentChatAcquisitionMode.StartOrAttachRemote, fixture.Table.LastRequest!.AcquisitionMode);
+        Assert.Equal(AgentSessionOpenIntent.Status,
+            Assert.Single(fixture.Transport.FeatureRequests).Session.OpenIntent);
+        Assert.NotNull(fixture.Table.LastRequest.AgentSessionEntity);
+    }
+
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task AutoResume_RemoteOwnerResumeChoice_TakesOverBeforeAcquireAsync()
+    {
+        var fixture = await CreateRemoteOwnerOpeningFixtureAsync(
+            AgentSessionOwnerDecision.ResumeLocally,
+            "auto-resume");
+        await using var viewModel = fixture.ViewModel;
+        await using var handler = fixture.Handler;
+
+        await using var lease = await handler.TryStartAutoResumeAsync(
+            viewModel,
+            fixture.SessionEntity,
+            "Continue the persisted task.",
+            SynchronizationContextTaskScheduler.FromCurrent());
+
+        Assert.NotNull(lease);
+        Assert.IsType<AgentChat>(lease.AgentChat);
+        Assert.Equal(["attach-agent-session", "take-over-agent-session"], fixture.Transport.RequestTypes);
+        Assert.Equal(AgentChatAcquisitionMode.Local, fixture.Table.LastRequest!.AcquisitionMode);
+        Assert.NotNull(fixture.Table.LastRequest.AgentSessionEntity);
+    }
+
+    [AvaloniaFact(Timeout = 30_000)]
+    public async Task FreshLaunch_PersistedLocalOwner_FlowsThroughProductionAcquireAsync()
+    {
+        var innerTable = CreateTestRunningAgentChatTable();
+        var table = new RecordingRunningAgentChatTable(innerTable);
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
+        await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
+        await viewModel.InitializeAsync();
+        await using var lifetime = new ViewModelLifetime();
+
+        var broker = GetEntityBroker(viewModel);
+        var definitionId = new EntityId(Guid.NewGuid());
+        var definition = await UpsertEntityAndLoadAsync(
+            broker,
+            definitionId,
+            $$"""
+            {
+              "entity-id": "{{definitionId}}",
+              "entity-types": ["entity", "agent-definition"],
+              "names": [["tests", "agent-definitions", "fresh-owner-pipeline"]],
+              "display-name": { "default": "Fresh owner pipeline" },
+              "definition": {
+                "kind": "prompt",
+                "name": "fresh-owner-pipeline",
+                "model": { "id": "echo", "provider": "echo", "apiType": "Echo" },
+                "tools": []
+              }
+            }
+            """);
+        var context = new AgentSessionShortcutContext();
+        await using var handler = new OpenAgentSessionShortcutHandler(
+            context,
+            CreateLocalTrustedExecutorSelector(),
+            table);
+
+        var created = await AgentManifestSessionLauncher.LaunchAsync(
+            lifetime,
+            viewModel,
+            context,
+            handler,
+            definition,
+            parameterValues: null,
+            parameterSelections: null);
+        Assert.NotNull(created);
+        var tab = Assert.IsType<AgentSessionWorkspaceTabViewModel>(
+            viewModel.SelectedWorkspacePane.SelectedTab);
+        await WaitForAgentReadyAsync(tab);
+
+        Assert.True(tab.State == AgentTabState.Ready, tab.LoadError);
+        Assert.Equal(AgentChatAcquisitionMode.Local, table.LastRequest!.AcquisitionMode);
+        Assert.NotNull(table.LastRequest.AgentSessionEntity);
+        Assert.Equal(
+            broker.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId.ToString(),
+            table.LastRequest.AgentSessionEntity.Value
+                .GetProperty("host-profile-entity-id").GetString());
+    }
+
+    private static async Task<RemoteOwnerOpeningFixture> CreateRemoteOwnerOpeningFixtureAsync(
+        AgentSessionOwnerDecision decision,
+        string suffix)
+    {
+        var store = new InMemoryAgentPersistenceStore();
+        var factory = new AgentChatFactory(
+            store,
+            new AgentServices(),
+            SynchronizationContextTaskScheduler.FromCurrent());
+        var innerTable = new RunningAgentChatTable(factory);
+        var table = new RecordingRunningAgentChatTable(innerTable);
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
+        var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
+        await viewModel.InitializeAsync();
+
+        var broker = GetEntityBroker(viewModel);
+        var definitionId = new EntityId(Guid.NewGuid());
+        await UpsertEntityAndLoadAsync(
+            broker,
+            definitionId,
+            $$"""
+            {
+              "entity-id": "{{definitionId}}",
+              "entity-types": ["entity", "agent-definition"],
+              "names": [["tests", "agent-definitions", "{{suffix}}"]],
+              "display-name": { "default": "Remote owner {{suffix}}" },
+              "definition": {
+                "kind": "prompt",
+                "name": "{{suffix}}",
+                "model": { "id": "echo", "provider": "echo", "apiType": "Echo" },
+                "tools": []
+              }
+            }
+            """);
+
+        var remoteOwner = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var sessionId = $"owner-pipeline-{suffix}-{Guid.NewGuid():N}";
+        var sessionEntityId = new EntityId(Guid.NewGuid());
+        var sessionEntity = await UpsertEntityAndLoadAsync(
+            broker,
+            sessionEntityId,
+            $$"""
+            {
+              "entity-id": "{{sessionEntityId}}",
+              "entity-types": ["entity", "agent-session"],
+              "names": [["tests", "agent-sessions", "{{suffix}}"]],
+              "display-name": { "default": "Remote owner {{suffix}}" },
+              "agent-source-entity-id": "{{definitionId}}",
+              "agent-session-id": "{{sessionId}}",
+              "host-profile-entity-id": "{{remoteOwner}}",
+              "ownership-generation": 7,
+              "executor-bindings": { "session": { "type": "local" }, "components": {} },
+              "continue-in-background": false
+            }
+            """);
+
+        var transport = new OwnerPipelineTransport();
+        var registry = new TransportFactoryRegistry();
+        registry.Register(new SingleTransportFactory(transport));
+        var choices = new FixedOwnerDecisionProvider(decision);
+        var handler = new OpenAgentSessionShortcutHandler(
+            new AgentSessionShortcutContext(),
+            CreateLocalTrustedExecutorSelector(),
+            table,
+            choices,
+            registry);
+        var localOwner = broker.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId.Value;
+        return new RemoteOwnerOpeningFixture(
+            viewModel, handler, table, transport, sessionEntity, localOwner);
+    }
+
+    private sealed record RemoteOwnerOpeningFixture(
+        MainWindowViewModel ViewModel,
+        OpenAgentSessionShortcutHandler Handler,
+        RecordingRunningAgentChatTable Table,
+        OwnerPipelineTransport Transport,
+        SubscribedEntityViewModel SessionEntity,
+        Guid LocalOwner);
+
+    internal sealed class FixedOwnerDecisionProvider(AgentSessionOwnerDecision decision)
+        : IAgentSessionOwnerDecisionProvider
+    {
+        public Task<AgentSessionOwnerDecision> ChooseAsync(
+            AgentSessionOwnerDecisionContext context,
+            CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult(decision);
+        }
+    }
+
+    private sealed class RecordingRunningAgentChatTable(IRunningAgentChatTable inner)
+        : IRunningAgentChatTable
+    {
+        internal AcquireAgentChatRequest? LastRequest { get; private set; }
+        public ObservableCollection<RunningAgentChatWithEntityInfo> RunningSessions
+            => inner.RunningSessions;
+
+        public Task<RunningAgentChatLease> AcquireAsync(
+            AcquireAgentChatRequest request,
+            CancellationToken ct = default)
+        {
+            this.LastRequest = request;
+            return inner.AcquireAsync(request, ct);
+        }
+
+        public Task<bool> TerminateAsync(AgentSessionId sessionId, CancellationToken ct = default)
+            => inner.TerminateAsync(sessionId, ct);
+
+        public Task SetContinueInBackgroundAsync(
+            AgentSessionId sessionId,
+            bool continueInBackground,
+            CancellationToken ct = default)
+            => inner.SetContinueInBackgroundAsync(sessionId, continueInBackground, ct);
+    }
+
+    internal sealed class SingleTransportFactory(ITransport transport) : ITransportFactory
+    {
+        public Task<ITransport?> ConnectToAsync(
+            JsonElement connectionDescriptor,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult<ITransport?>(transport);
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    internal sealed class OwnerPipelineTransport : ITransport
+    {
+        internal List<string> RequestTypes { get; } = [];
+        internal List<AgentSessionOpenIntent> OpenIntents { get; } = [];
+        internal List<AgentSessionFeatureRequest> FeatureRequests { get; } = [];
+        internal Exception? UnexpectedRouteFailure { get; private set; }
+
+        public Task<IMessageChannel> ConnectToMessageChannelAsync(
+            JsonElement request,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            var type = request.GetProperty("type").GetString()!;
+            this.RequestTypes.Add(type);
+            var channel = new OwnerPipelineChannel();
+            if (type == AgentSessionFeatureDiscovery.Route)
+            {
+                var discovery = request.Deserialize<AgentSessionFeatureRequest>(AgentSessionProtocolCodec.Options)!;
+                this.FeatureRequests.Add(discovery);
+                // This owner-routing fixture has base-protocol channels, not recovery-control channels.
+                channel.SendDiscovery(new AgentSessionFeatureResult(
+                    discovery.CorrelationId,
+                    discovery.Session.ProtocolVersion,
+                    discovery.Session.AgentSessionId,
+                    discovery.Session.ExpectedOwningProfileEntityId,
+                    discovery.Session.ExpectedOwnershipGeneration,
+                    AgentSessionFeatureDiscovery.OpenSchemaVersion,
+                    []));
+            }
+            else if (type == "attach-agent-session")
+            {
+                var open = AgentSessionProtocolCodec.DeserializeOpen(request);
+                this.OpenIntents.Add(open.OpenIntent);
+                if (open.OpenIntent == AgentSessionOpenIntent.Status)
+                {
+                    channel.Send(new SessionStatusEvent { Status = AgentSessionRemoteStatus.Running });
+                }
+                else
+                {
+                    channel.Send(new SessionSnapshotEvent
+                    {
+                        Snapshot = CreateRemoteSnapshot(open.AgentSessionId),
+                    });
+                }
+            }
+            else
+            {
+                AgentSessionTakeoverRequest takeover;
+                try
+                {
+                    takeover = AgentSessionProtocolCodec.DeserializeTakeover(request);
+                }
+                catch (Exception error)
+                {
+                    this.UnexpectedRouteFailure = error;
+                    throw;
+                }
+                channel.Send(
+                    new CommandCompletedEvent { CommandId = takeover.CorrelationId },
+                    takeover.CorrelationId);
+            }
+            return Task.FromResult<IMessageChannel>(channel);
+        }
+
+        public Task<Stream> ConnectToStreamAsync(
+            JsonElement request,
+            CancellationToken ct = default)
+            => throw new NotSupportedException();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class OwnerPipelineChannel : IMessageChannel
+    {
+        private readonly Channel<JsonElement> incoming = Channel.CreateUnbounded<JsonElement>();
+        private readonly Channel<JsonElement> outgoing = Channel.CreateUnbounded<JsonElement>();
+        private readonly RuntimeEpoch epoch = new() { Value = Guid.NewGuid() };
+        private long sequence;
+
+        public ChannelWriter<JsonElement> Writer => this.outgoing.Writer;
+        public ChannelReader<JsonElement> Reader => this.incoming.Reader;
+
+        internal void SendDiscovery(AgentSessionFeatureResult result)
+            => this.incoming.Writer.TryWrite(JsonSerializer.SerializeToElement(
+                result, AgentSessionProtocolCodec.Options));
+
+        internal void Send(AgentSessionServerEvent value, Guid? correlationId = null)
+            => this.incoming.Writer.TryWrite(AgentSessionProtocolCodec.SerializeFrame(
+                AgentSessionProtocolCodec.AgentSessionProtocolEventCodec.CreateFrame(
+                    this.epoch,
+                    Interlocked.Increment(ref this.sequence),
+                    correlationId ?? Guid.NewGuid(),
+                    value)));
+
+        public ValueTask DisposeAsync()
+        {
+            this.incoming.Writer.TryComplete();
+            this.outgoing.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private static AgentSessionSnapshot CreateRemoteSnapshot(string sessionId)
+        => new()
+        {
+            Information = new AgentInformation
+            {
+                AgentSessionId = sessionId,
+                AgentId = "remote-agent",
+                Name = "remote-agent",
+                DisplayName = "Remote agent",
+                Description = "Remote integration agent",
+                AcceptsUserInput = true,
+                CurrentModelId = "echo",
+                AgentDefinition = AgentDefinitionLoader.LoadAgentFromJson(
+                    """
+                    {
+                      "kind": "prompt",
+                      "name": "remote-agent",
+                      "model": { "id": "echo", "provider": "echo", "apiType": "Echo" },
+                      "tools": []
+                    }
+                    """),
+            },
+            Usage = new Usage(),
+            InputQueues = new AgentInputQueuesSnapshot
+            {
+                Revision = 0,
+                Queues =
+                [
+                    new AgentInputQueueSnapshot
+                    {
+                        QueueId = "immediate",
+                        Name = "immediate",
+                        IsDefault = false,
+                        IsImmediate = true,
+                        Immediacy = AgentInputQueueImmediacy.Immediate,
+                        Priority = 0,
+                        Revision = 0,
+                        Items = [],
+                    },
+                    new AgentInputQueueSnapshot
+                    {
+                        QueueId = "default",
+                        Name = "default",
+                        IsDefault = true,
+                        IsImmediate = false,
+                        Immediacy = AgentInputQueueImmediacy.Queue,
+                        Priority = 0,
+                        Revision = 0,
+                        Items = [],
+                    },
+                ],
+            },
+            IsBusy = false,
+            History = [],
+            RunningItems = [],
+            Tools = [],
+            Subagents = [],
+            Modals = [],
+            ContinueInBackground = false,
+            ViewerCount = 1,
+        };
+
     private static RepositorySource CreateInMemoryRepositorySource()
     {
         return new UnknownRepositorySource();
@@ -6557,20 +8620,26 @@ public sealed class MainWindowIntegrationTests
         ApplicationServices? applicationServices = null,
         WorkspacesConfiguration? configuration = null)
     {
-        return new MainWindowViewModel(
+        MainGuiTestServices? owned = null;
+        if (applicationServices is null)
+        {
+            var owner = MainGuiTest.CurrentOwner();
+            owned = new MainGuiTestServices();
+            owner.Own(owned);
+            applicationServices = owned.Create();
+        }
+        var model = new MainWindowViewModel(
             CreateInMemoryRepositorySource(),
             configuration ?? new WorkspacesConfiguration { SkipStartupWorkspace = true },
             profileStore ?? new ProfileStore(CreateTempProfileStorePath()),
             applicationServices);
+        if (owned is not null) owned.Model = model;
+        return model;
     }
 
     private static string CreateTempProfileStorePath()
     {
-        return Path.Combine(
-            Path.GetTempPath(),
-            "Phantom.Workspaces.Tests",
-            Guid.NewGuid().ToString("N"),
-            "profile.json");
+        return MainTestStorage.Path("profile", "profile.json");
     }
 
     internal static RunningAgentChatTable CreateTestRunningAgentChatTable()
@@ -6586,7 +8655,7 @@ public sealed class MainWindowIntegrationTests
         var directory = Path.GetDirectoryName(profilePath);
         if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 
@@ -7286,6 +9355,45 @@ public sealed class MainWindowIntegrationTests
             pane => string.Equals(pane.Id, GettingStartedWorkspaceId, StringComparison.Ordinal));
     }
 
+    [AvaloniaTheory(Timeout = 15_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MainWindowViewModel_StartupWorkspaceDefaultsExist_OpensAllDefaultsInOrder(bool phased)
+    {
+        await using var model = CreateTestMainWindowViewModel(
+            configuration: new WorkspacesConfiguration { SkipStartupWorkspace = false });
+        var broker = await GetEntityBrokerBeforeInitAsync(model);
+        var profile = broker.EntityRepository.WorkspaceEntitySession.UserComputerProfileEntityId;
+        var ids = new[] { new EntityId(Guid.NewGuid()), new EntityId(Guid.NewGuid()), new EntityId(Guid.NewGuid()) };
+        foreach (var id in ids)
+        {
+            await SeedEntityAsync(broker, id, $$"""
+                {"entity-id":"{{id}}","entity-types":["entity","workspace"],"display-name":{"default":"Default {{id}}"},"regions":[]}
+                """);
+            var relationship = new EntityId(Guid.NewGuid());
+            await SeedEntityAsync(broker, relationship, $$"""
+                {"entity-id":"{{relationship}}","entity-types":["entity","default","relationship"],
+                 "participants":{"applied-to":"{{profile}}","value":"{{id}}"} }
+                """);
+        }
+        await model.PrepareShellAsync();
+        var query = typeof(MainWindowViewModel).GetMethod("QueryDefaultWorkspaceIdsAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var orderedDefaults = await (Task<IReadOnlyList<EntityId>>)query.Invoke(model, null)!;
+        Assert.Equal(3, orderedDefaults.Count);
+        Assert.Equal(ids.OrderBy(id => id.ToString()), orderedDefaults.OrderBy(id => id.ToString()));
+        if (phased)
+        {
+            await model.PrepareShellAsync();
+            Assert.DoesNotContain(model.WorkspacePanes, pane => ids.Any(id => pane.Id == id.ToString()));
+            await model.CompleteVisibleStartupAsync();
+        }
+        else { await model.InitializeAsync(); }
+        Assert.Equal(orderedDefaults.Select(id => id.ToString()), model.WorkspacePanes.Select(pane => pane.Id));
+        Assert.All(model.WorkspacePanes, pane => Assert.True(pane.Populated.IsCompletedSuccessfully));
+        Assert.True(model.IsStartupReady);
+    }
+
     [AvaloniaFact(Timeout = 15_000)]
     public async Task InitializeAsync_WithNoDefaultRelationship_OpensGettingStartedWorkspace()
     {
@@ -7481,6 +9589,29 @@ public sealed class MainWindowIntegrationTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
+    public async Task NavigateNextNotificationCommand_WhenNavigationFails_DoesNotMarkNotificationRead()
+    {
+        await using var viewModel = CreateTestMainWindowViewModel();
+        await viewModel.InitializeAsync();
+
+        viewModel.NotificationService.Notify(new Notification(
+            new TabDescriptor { TabId = "missing-notification-tab" },
+            "Missing tab",
+            "test notification",
+            DateTime.UtcNow,
+            RunningState.Idle,
+            NotificationState.Interesting));
+
+        viewModel.NavigateNextNotificationCommand.Execute(null);
+        await Dispatcher.UIThread.InvokeAsync(() => { });
+
+        var notification = Assert.Single(
+            viewModel.NotificationService.Notifications,
+            entry => entry.TabKey == "missing-notification-tab");
+        Assert.False(notification.IsRead);
+    }
+
+    [AvaloniaFact(Timeout = 15_000)]
     public async Task NavigateNextNotificationCommand_WhenTabIsInNonSelectedPane_SwitchesWorkspacePane()
     {
         await using var viewModel = CreateTestMainWindowViewModel();
@@ -7525,18 +9656,27 @@ public sealed class MainWindowIntegrationTests
         viewModel.SelectedWorkspacePane = paneB;
         var tabInPaneB = new AgentSessionWorkspaceTabViewModel { Id = "notif-cross-pane-tab", Title = "Tab in Pane B" };
         await viewModel.OpenTabAsync(tabInPaneB);
+        var otherTabInPaneB = new AgentSessionWorkspaceTabViewModel { Id = "notif-cross-pane-other-tab", Title = "Other Tab in Pane B" };
+        await viewModel.OpenTabAsync(otherTabInPaneB);
 
         // Switch back to pane A so the notification for tabInPaneB will be unread
         var paneA = viewModel.WorkspacePanes.First(p => !string.Equals(p.Id, workspaceBId.ToString(), StringComparison.Ordinal));
-        viewModel.SelectedWorkspacePane = paneA;
+        ActivateWorkspacePaneAtIndex(viewModel, viewModel.WorkspacePanes.IndexOf(paneA).ToString());
 
         viewModel.NotificationService.Notify(new Notification(
             new TabDescriptor { TabId = "notif-cross-pane-tab" },
             "Tab in Pane B", "test notification", DateTime.UtcNow, RunningState.Idle, NotificationState.Interesting));
 
         viewModel.NavigateNextNotificationCommand.Execute(null);
+        await Dispatcher.UIThread.InvokeAsync(() => { });
 
         Assert.Same(paneB, viewModel.SelectedWorkspacePane);
+        Assert.Equal("notif-cross-pane-tab", (GetDocumentDock(viewModel)!.ActiveDockable as WorkspaceDocument)?.Id);
+        var paneDocument = GetDockFactoryAs<WorkspaceDockFactory>(viewModel).GetPaneDocument(paneB.Id)!;
+        Assert.Same(paneDocument, ((IDock)paneDocument.Owner!).ActiveDockable);
+        Assert.True(Assert.Single(
+            viewModel.NotificationService.Notifications,
+            entry => entry.TabKey == "notif-cross-pane-tab").IsRead);
     }
 
     [AvaloniaFact(Timeout = 15_000)]
@@ -8582,10 +10722,11 @@ public sealed class MainWindowIntegrationTests
     }
 
     [AvaloniaFact(Timeout = 15_000)]
-    public async Task OpenAgentSessionShortcutHandler_OpenSameSession_AcrossTwoWorkspacePanes_CreatesTwoTabsWithSameAgentChat()
+    public async Task OpenAgentSessionShortcutHandler_OpenSameSession_AcrossTwoWorkspacePanes_NavigatesToExistingTab()
     {
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
 
@@ -8656,23 +10797,25 @@ public sealed class MainWindowIntegrationTests
         var paneBIndex = viewModel.WorkspacePanes.ToList().FindIndex(p => p.Id == workspaceIdB.ToString());
         ActivateWorkspacePaneAtIndex(viewModel, paneBIndex.ToString());
         await handler.Handle(viewModel, Shortcut.Open, agentSessionEntity!);
-        var tabB = Assert.IsType<AgentSessionWorkspaceTabViewModel>(
+        var selectedTab = Assert.IsType<AgentSessionWorkspaceTabViewModel>(
             viewModel.SelectedWorkspacePane.SelectedTab);
 
         await WaitForAgentReadyAsync(tabA);
-        await WaitForAgentReadyAsync(tabB);
 
-        Assert.NotEqual(tabA.Id, tabB.Id);
+        Assert.Same(tabA, selectedTab);
+        Assert.Equal(workspaceIdA.ToString(), viewModel.SelectedWorkspacePane.Id);
         Assert.NotNull(tabA.Lease);
-        Assert.NotNull(tabB.Lease);
-        Assert.Same(tabA.Lease!.AgentChat, tabB.Lease!.AgentChat);
+        Assert.DoesNotContain(
+            viewModel.WorkspacePanes.Single(p => p.Id == workspaceIdB.ToString()).Tabs,
+            tab => tab.Entity?.EntityId == agentSessionEntity!.EntityId);
     }
 
     [AvaloniaFact(Timeout = 15_000)]
     public async Task AgentSessionWorkspaceTabViewModel_DisposeWithLease_ReleasesChat_OnLastDispose()
     {
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
 
@@ -8742,9 +10885,15 @@ public sealed class MainWindowIntegrationTests
         // Open in pane B
         var paneBIndex = viewModel.WorkspacePanes.ToList().FindIndex(p => p.Id == workspaceIdB.ToString());
         ActivateWorkspacePaneAtIndex(viewModel, paneBIndex.ToString());
-        await handler.Handle(viewModel, Shortcut.Open, agentSessionEntity!);
         var tabB = Assert.IsType<AgentSessionWorkspaceTabViewModel>(
-            viewModel.SelectedWorkspacePane.SelectedTab);
+            await handler.TryCreateAgentSessionTabForRestoreAsync(
+                new CreateAgentSessionTabForRestoreRequest
+                {
+                    MainWindowViewModel = viewModel,
+                    AgentSessionEntity = agentSessionEntity!,
+                    TabId = $"{workspaceIdB}-{agentSessionEntity!.EntityId}",
+                }));
+        await viewModel.OpenTabAsync(tabB);
 
         await WaitForAgentReadyAsync(tabA);
         await WaitForAgentReadyAsync(tabB);
@@ -8773,7 +10922,8 @@ public sealed class MainWindowIntegrationTests
     public async Task RunningAgentChatTable_Refresh_DoesNotThrow_WhenSessionRemovedConcurrently()
     {
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
 
@@ -8855,7 +11005,8 @@ public sealed class MainWindowIntegrationTests
     public async Task RunningAgentBrain_WithRunningAgentTab_IsAnyRunning()
     {
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
 
@@ -8901,7 +11052,8 @@ public sealed class MainWindowIntegrationTests
     public async Task RunningAgentBrain_WithRunningAgentTab_HasRowWithWorkspaceAndTabTitles()
     {
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
 
@@ -8968,7 +11120,8 @@ public sealed class MainWindowIntegrationTests
     public async Task RunningAgentBrain_Activate_FocusesTab()
     {
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
 
@@ -9031,7 +11184,8 @@ public sealed class MainWindowIntegrationTests
     public async Task RunningAgentBrain_RowActivateCommand_WhenTabIsInNonSelectedPane_SwitchesWorkspacePane()
     {
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
 
@@ -9146,7 +11300,8 @@ public sealed class MainWindowIntegrationTests
         // switch to (and focus) the owning pane before activating the tab — not focus the
         // tab in the currently-selected pane.
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
         var brain = viewModel.RunningAgentBrain;
@@ -9221,7 +11376,8 @@ public sealed class MainWindowIntegrationTests
         // workspace pane and focus it — never routing the agent into the currently-selected
         // pane by mistake.
         var fakeTable = new BrainFakeRunningAgentChatTable();
-        var appServices = new ApplicationServices(fakeTable, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(fakeTable, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
         var brain = viewModel.RunningAgentBrain;
@@ -9289,7 +11445,8 @@ public sealed class MainWindowIntegrationTests
         // #1135: When the agent tab lives in the currently-selected pane, activating the
         // brain row focuses the tab without switching workspaces or opening extra panes.
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
         var brain = viewModel.RunningAgentBrain;
@@ -9479,7 +11636,7 @@ public sealed class MainWindowIntegrationTests
         ActivateWorkspacePaneAtIndex(viewModel, paneAIndex.ToString());
 
         // Focus the other tab first so a click on the notification must change the active tab.
-        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(workspaceIdA.ToString(), "1135-notif-current-tab-other"));
+        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(UiPath.ForTab(workspaceIdA.ToString(), "1135-notif-current-tab-other")));
         await Dispatcher.UIThread.InvokeAsync(() => { });
 
         viewModel.NotificationService.Notify(new Notification(
@@ -9593,7 +11750,7 @@ public sealed class MainWindowIntegrationTests
             p => string.Equals(p.Id, workspaceBId.ToString(), StringComparison.Ordinal));
 
         // Now activate the tab by ID — workspace B is not open
-        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(workspaceBId.ToString(), "closed-ws-tab"));
+        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(UiPath.ForTab(workspaceBId.ToString(), "closed-ws-tab")));
 
         // Workspace B should have been re-opened and selected
         Assert.Equal(workspaceBId.ToString(), viewModel.SelectedWorkspacePane.Id);
@@ -9649,15 +11806,17 @@ public sealed class MainWindowIntegrationTests
         await viewModel.OpenTabAsync(tabInB);
 
         var paneA = viewModel.WorkspacePanes.Single(p => string.Equals(p.Id, workspaceAId.ToString(), StringComparison.Ordinal));
-        viewModel.SelectedWorkspacePane = paneA;
+        ActivateWorkspacePaneAtIndex(viewModel, viewModel.WorkspacePanes.IndexOf(paneA).ToString());
 
-        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(workspaceBId.ToString(), "1157-tab-in-b"));
+        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(UiPath.ForTab(workspaceBId.ToString(), "1157-tab-in-b")));
         await Dispatcher.UIThread.InvokeAsync(() => { });
 
         Assert.Same(paneB, viewModel.SelectedWorkspacePane);
         var documentDock = GetDocumentDock(viewModel);
         Assert.NotNull(documentDock);
         Assert.Equal("1157-tab-in-b", (documentDock!.ActiveDockable as WorkspaceDocument)?.Id);
+        var paneDocument = GetDockFactoryAs<WorkspaceDockFactory>(viewModel).GetPaneDocument(paneB.Id)!;
+        Assert.Same(paneDocument, ((IDock)paneDocument.Owner!).ActiveDockable);
     }
 
     [AvaloniaFact(Timeout = 15_000)]
@@ -9686,7 +11845,7 @@ public sealed class MainWindowIntegrationTests
         await viewModel.OpenTabAsync(tabA1);
         await viewModel.OpenTabAsync(tabA2);
         // tabA2 is active. Activate tabA1 via ActivateTabByIdAsync in the same (currently-selected) pane.
-        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(workspaceAId.ToString(), "1157-current-tab-1"));
+        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(UiPath.ForTab(workspaceAId.ToString(), "1157-current-tab-1")));
         await Dispatcher.UIThread.InvokeAsync(() => { });
 
         Assert.Same(paneA, viewModel.SelectedWorkspacePane);
@@ -9731,7 +11890,7 @@ public sealed class MainWindowIntegrationTests
         await viewModel.OpenTabAsync(tabInB);
 
         var paneA = viewModel.WorkspacePanes.Single(p => string.Equals(p.Id, workspaceAId.ToString(), StringComparison.Ordinal));
-        viewModel.SelectedWorkspacePane = paneA;
+        ActivateWorkspacePaneAtIndex(viewModel, viewModel.WorkspacePanes.IndexOf(paneA).ToString());
 
         viewModel.NotificationService.Notify(new Notification(
             new TabDescriptor { TabId = "1157-notif-tab-in-b", WorkspaceId = workspaceBId.ToString() },
@@ -9747,6 +11906,8 @@ public sealed class MainWindowIntegrationTests
         var documentDock = GetDocumentDock(viewModel);
         Assert.NotNull(documentDock);
         Assert.Equal("1157-notif-tab-in-b", (documentDock!.ActiveDockable as WorkspaceDocument)?.Id);
+        var paneDocument = GetDockFactoryAs<WorkspaceDockFactory>(viewModel).GetPaneDocument(paneB.Id)!;
+        Assert.Same(paneDocument, ((IDock)paneDocument.Owner!).ActiveDockable);
     }
 
     [AvaloniaFact(Timeout = 15_000)]
@@ -9832,7 +11993,7 @@ public sealed class MainWindowIntegrationTests
 
         // Stale (non-GUID) workspacePaneId that matches no open pane — must fall through
         // to the all-panes search rather than silently no-op.
-        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest("not-a-guid-stale-id", "1157-stale-tab-in-b"));
+        await viewModel.ActivateTabByRequestAsync(new Phantom.Workspaces.Services.Navigation.NavigationRequest(UiPath.ForTab("not-a-guid-stale-id", "1157-stale-tab-in-b")));
         await Dispatcher.UIThread.InvokeAsync(() => { });
 
         Assert.Same(paneB, viewModel.SelectedWorkspacePane);
@@ -10402,7 +12563,8 @@ public sealed class MainWindowIntegrationTests
     public async Task TryStartAutoResumeAsync_WithMatchingLocalSession_AcquiresLeaseAndEnqueuesResumePrompt()
     {
         var table = CreateTestRunningAgentChatTable();
-        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache());
+        var appServices = new ApplicationServices(table, new AgentPersistenceStoreCache(), Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
         await using var viewModel = CreateTestMainWindowViewModel(applicationServices: appServices);
         await viewModel.InitializeAsync();
 
@@ -10444,7 +12606,7 @@ public sealed class MainWindowIntegrationTests
             Assert.Single(table.RunningSessions);
 
             // Verify the resume prompt was enqueued — wait for it to appear in history
-            await WaitForChatHistoryAsync(lease!.AgentChat, resumePrompt);
+            await WaitForChatHistoryAsync(lease!.LocalAgentChat, resumePrompt);
 
             Assert.Contains(
                 lease.AgentChat.History,
@@ -11916,6 +14078,3 @@ public sealed class MainWindowIntegrationTests
     }
 
 }
-
-
-

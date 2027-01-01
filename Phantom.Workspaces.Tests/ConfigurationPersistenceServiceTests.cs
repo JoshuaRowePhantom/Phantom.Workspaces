@@ -2,6 +2,7 @@ using Avalonia.Headless.XUnit;
 using System.IO;
 using System.Threading.Tasks;
 using Phantom.Workspaces.Configuration;
+using Phantom.Workspaces.Services;
 
 using Phantom.Workspaces.Testing.Gui;
 
@@ -21,6 +22,37 @@ public sealed class ConfigurationPersistenceServiceTests
         Assert.Equal(DataAccessMode.LocalMongoContainer, configuration.DataAccess.Mode);
         Assert.False(configuration.RemoteHosting.Enabled);
         Assert.Equal(DevTunnelAccessMode.Private, configuration.DevTunnel.AccessMode);
+    }
+
+    [AvaloniaFact]
+    public void ConfigurationStore_ResolvedOnce_AllConsumersShareInstancePath()
+    {
+        var customPath = CreateTempConfigPath();
+        var service = new ConfigurationPersistenceService(customPath);
+        IConfigurationStore store = service;
+
+        try
+        {
+            Assert.Equal(customPath, store.ConfigurationPath);
+            Assert.Equal(
+                Path.Combine(Path.GetDirectoryName(customPath)!, "WebViewData"),
+                store.WebViewDataFolderPath);
+            Assert.Equal(
+                Path.Combine(Path.GetDirectoryName(customPath)!, "logs"),
+                store.LogDirectoryPath);
+
+            var applicationServices = new ApplicationServices(
+                MainWindowIntegrationTests.CreateTestRunningAgentChatTable(),
+                new AgentPersistenceStoreCache(),
+                Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                accessBroker: Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>(),
+                configurationPersistence: service);
+            Assert.Same(service, applicationServices.ConfigurationStore);
+        }
+        finally
+        {
+            DeleteTempConfig(customPath);
+        }
     }
 
     [AvaloniaFact]
@@ -56,6 +88,56 @@ public sealed class ConfigurationPersistenceServiceTests
             Assert.Equal(
                 ConfigurationPersistenceService.Serialize(configuration),
                 ConfigurationPersistenceService.Serialize(reloaded));
+        }
+        finally
+        {
+            DeleteTempConfig(path);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task LoadAsync_LegacyDevTunnelWithoutHostingEnabled_PreservesHostingBehavior()
+    {
+        var path = CreateTempConfigPath();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, """{"devTunnel":{"tunnelName":"legacy-tunnel"}}""");
+        var service = new ConfigurationPersistenceService(path);
+
+        try
+        {
+            var configuration = await service.LoadAsync();
+
+            Assert.True(configuration.DevTunnel.HostingEnabled);
+        }
+        finally
+        {
+            DeleteTempConfig(path);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SaveThenLoad_ExplicitlyDisabledDevTunnel_RemainsDisabledAndWritesFlag()
+    {
+        var path = CreateTempConfigPath();
+        var service = new ConfigurationPersistenceService(path);
+        var configuration = new WorkspacesConfiguration
+        {
+            DevTunnel = new DevTunnelConfiguration
+            {
+                HostingEnabled = false,
+                TunnelName = "retained-name",
+            },
+        };
+
+        try
+        {
+            await service.SaveAsync(configuration);
+            var json = await File.ReadAllTextAsync(path);
+            var reloaded = await service.LoadAsync();
+
+            Assert.Contains("\"hostingEnabled\": false", json, StringComparison.Ordinal);
+            Assert.False(reloaded.DevTunnel.HostingEnabled);
+            Assert.Equal("retained-name", reloaded.DevTunnel.TunnelName);
         }
         finally
         {
@@ -275,9 +357,97 @@ public sealed class ConfigurationPersistenceServiceTests
         }
     }
 
+    [AvaloniaFact]
+    public async Task RemoteAuthentication_EachScheme_RoundTripsThroughConfigJson()
+    {
+        foreach (var scheme in new[]
+        {
+            RemoteAuthentication.GithubScheme,
+            RemoteAuthentication.EntraScheme,
+            RemoteAuthentication.OAuthScheme,
+            RemoteAuthentication.AnonymousScheme,
+        })
+        {
+            var path = CreateTempConfigPath();
+            var service = new ConfigurationPersistenceService(path);
+            var configuration = new WorkspacesConfiguration
+            {
+                DataAccess = new DataAccessConnectionProfile
+                {
+                    Mode = DataAccessMode.DevTunnelWeb,
+                    WebEndpoint = "https://example.devtunnels.ms/",
+                    Authentication = new RemoteAuthentication(
+                        Scheme: scheme,
+                        Endpoint: "https://example.devtunnels.ms/",
+                        ClientId: "client-id",
+                        Scopes: ["api://example/.default"],
+                        Remember: true),
+                },
+            };
+
+            try
+            {
+                await service.SaveAsync(configuration);
+                var reloaded = await service.LoadAsync();
+
+                var authentication = reloaded.DataAccess.Authentication;
+                Assert.NotNull(authentication);
+                Assert.Equal(scheme, authentication!.Scheme);
+                Assert.Equal("https://example.devtunnels.ms/", authentication.Endpoint);
+                Assert.Equal("client-id", authentication.ClientId);
+                Assert.Equal(["api://example/.default"], authentication.Scopes);
+                Assert.True(authentication.Remember);
+
+                // Full-configuration equality via the canonical serializer (records compare list
+                // properties by reference, so compare the serialized form instead).
+                Assert.Equal(
+                    ConfigurationPersistenceService.Serialize(configuration),
+                    ConfigurationPersistenceService.Serialize(reloaded));
+            }
+            finally
+            {
+                DeleteTempConfig(path);
+            }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task RemoteAuthentication_ClientSecretPlaceholder_IsNotWrittenRaw()
+    {
+        var path = CreateTempConfigPath();
+        var service = new ConfigurationPersistenceService(path);
+        var configuration = new WorkspacesConfiguration
+        {
+            DataAccess = new DataAccessConnectionProfile
+            {
+                Mode = DataAccessMode.DevTunnelWeb,
+                WebEndpoint = "https://example.devtunnels.ms/",
+                Authentication = new RemoteAuthentication(
+                    Scheme: RemoteAuthentication.EntraScheme,
+                    ClientSecret: "${SECRET:example-secret}"),
+            },
+        };
+
+        try
+        {
+            await service.SaveAsync(configuration);
+            var json = await File.ReadAllTextAsync(path);
+
+            // The placeholder is stored verbatim; no raw secret is ever materialized.
+            Assert.Contains("${SECRET:example-secret}", json);
+
+            var reloaded = await service.LoadAsync();
+            Assert.Equal("${SECRET:example-secret}", reloaded.DataAccess.Authentication!.ClientSecret);
+        }
+        finally
+        {
+            DeleteTempConfig(path);
+        }
+    }
+
     private static string CreateTempConfigPath()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"phantom-config-{System.Guid.NewGuid():N}");
+        var directory = MainTestStorage.Path("phantom-config");
         return Path.Combine(directory, "config.json");
     }
 
@@ -286,7 +456,7 @@ public sealed class ConfigurationPersistenceServiceTests
         var directory = Path.GetDirectoryName(path);
         if (directory is not null && Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 }

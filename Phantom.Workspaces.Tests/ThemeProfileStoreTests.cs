@@ -148,11 +148,7 @@ public sealed class ProfileStoreTests
 
     private static string CreateTempFilePath()
     {
-        return Path.Combine(
-            Path.GetTempPath(),
-            "Phantom.Workspaces.Tests",
-            Guid.NewGuid().ToString("N"),
-            "profile.json");
+        return MainTestStorage.Path("profile", "profile.json");
     }
 
     private static void DeleteParentDirectory(
@@ -161,7 +157,7 @@ public sealed class ProfileStoreTests
         var parentDirectory = Path.GetDirectoryName(filePath);
         if (!string.IsNullOrWhiteSpace(parentDirectory) && Directory.Exists(parentDirectory))
         {
-            Directory.Delete(parentDirectory, recursive: true);
+            MainTestStorage.RequestCleanup(parentDirectory);
         }
     }
 }

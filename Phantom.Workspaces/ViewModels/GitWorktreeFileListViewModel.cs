@@ -15,7 +15,7 @@ public sealed class GitWorktreeFileListViewModel : ViewModelBase
 
     // #1210: `foregroundScheduler` is required so that git I/O + LINQ merge run on the thread pool
     // and only the final ObservableCollection mutations marshal back to the UI thread.
-    public Task RefreshAsync(
+    public async Task RefreshAsync(
         string repositoryPath,
         IReadOnlyList<GitCommitModel> selectedCommits,
         TaskScheduler foregroundScheduler,
@@ -24,7 +24,8 @@ public sealed class GitWorktreeFileListViewModel : ViewModelBase
         ArgumentNullException.ThrowIfNull(foregroundScheduler);
         ct.ThrowIfCancellationRequested();
 
-        var buildTask = Task.Run(() =>
+        // Join the worker before cancellation can finish the foreground publication.
+        var merged = await Task.Run(() =>
         {
             var entryList = new List<(string path, int added, int removed)>();
 
@@ -77,7 +78,7 @@ public sealed class GitWorktreeFileListViewModel : ViewModelBase
             {
             }
 
-            var merged = entryList
+            return entryList
                 .GroupBy(e => e.path)
                 .Select(g => new GitWorktreeFileEntryViewModel
                 {
@@ -87,14 +88,11 @@ public sealed class GitWorktreeFileListViewModel : ViewModelBase
                 })
                 .OrderBy(e => e.RelativePath)
                 .ToList();
+        }, ct).ConfigureAwait(false);
 
-            return merged;
-        }, ct);
-
-        return buildTask.ContinueWith(
-            t =>
+        await Task.Factory.StartNew(
+            () =>
             {
-                var merged = t.GetAwaiter().GetResult();
                 ct.ThrowIfCancellationRequested();
 
                 var selectedPaths = new HashSet<string>(
@@ -116,7 +114,7 @@ public sealed class GitWorktreeFileListViewModel : ViewModelBase
                 }
             },
             ct,
-            TaskContinuationOptions.OnlyOnRanToCompletion,
-            foregroundScheduler);
+            TaskCreationOptions.None,
+            foregroundScheduler).ConfigureAwait(false);
     }
 }

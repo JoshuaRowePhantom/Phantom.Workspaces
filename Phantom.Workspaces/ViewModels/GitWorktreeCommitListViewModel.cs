@@ -21,7 +21,7 @@ public sealed class GitWorktreeCommitListViewModel : ViewModelBase
     // #1210: `foregroundScheduler` is required so that git I/O runs on the thread pool and only the
     // final ObservableCollection mutations are marshalled back to the UI thread. See AgentViewModel
     // (#1122) for the reference pattern.
-    public Task RefreshAsync(
+    public async Task RefreshAsync(
         string repositoryPath,
         string targetBranch,
         TaskScheduler foregroundScheduler,
@@ -30,9 +30,12 @@ public sealed class GitWorktreeCommitListViewModel : ViewModelBase
         ArgumentNullException.ThrowIfNull(foregroundScheduler);
         ct.ThrowIfCancellationRequested();
 
-        var buildTask = Task.Run(() =>
+        // Join the worker even on cancellation: a canceled foreground continuation
+        // can finish before the worker releases its Git handles.
+        var (commits, hasUnstaged, hasStaged) = await Task.Run(() =>
         {
             GitWorkStartedForTests?.Invoke();
+            ct.ThrowIfCancellationRequested();
 
             var commitsList = new System.Collections.Generic.List<GitCommitModel>();
             bool unstaged = false;
@@ -79,12 +82,11 @@ public sealed class GitWorktreeCommitListViewModel : ViewModelBase
             }
 
             return (commitsList, unstaged, staged);
-        }, ct);
+        }, ct).ConfigureAwait(false);
 
-        return buildTask.ContinueWith(
-            t =>
+        await Task.Factory.StartNew(
+            () =>
             {
-                var (commits, hasUnstaged, hasStaged) = t.GetAwaiter().GetResult();
                 ct.ThrowIfCancellationRequested();
 
                 var selectedOids = new System.Collections.Generic.HashSet<string>(
@@ -124,7 +126,7 @@ public sealed class GitWorktreeCommitListViewModel : ViewModelBase
                 }
             },
             ct,
-            TaskContinuationOptions.OnlyOnRanToCompletion,
-            foregroundScheduler);
+            TaskCreationOptions.None,
+            foregroundScheduler).ConfigureAwait(false);
     }
 }

@@ -268,22 +268,9 @@ public abstract class GitDataAccessLayerWithoutRemoteTestsBase : DataAccessLayer
     }
 
     [Fact]
-    public void GitDataAccessLayer_AfterTestCompletes_LeavesNoTempDirectoryBehind()
+    public async Task GitDataAccessLayer_AfterTestCompletes_LeavesNoTempDirectoryBehind()
     {
-        // Sentinel: dispose a sibling fixture-style temp directory
-        // (also seeded via Repository.Init to exercise the read-only
-        // .git\objects files libgit2 writes) and confirm that Dispose
-        // fully removes it from disk. Regressions in the exception-
-        // safe cleanup path fail this assertion.
-        string siblingPath;
-        using (var sibling = TestPathFactory.CreateIsolatedTempDirectory("sentinel-cleanup"))
-        {
-            siblingPath = sibling.Path;
-            Repository.Init(siblingPath);
-            Assert.True(Directory.Exists(siblingPath));
-        }
-
-        Assert.False(Directory.Exists(siblingPath));
+        await TestStorageOutcomeTests.AssertRootOutcomeAsync("success", useRole: true, initializeGit: true);
     }
 }
 

@@ -10,6 +10,30 @@ namespace Phantom.Workspaces.Data.Web.Client.Tests;
 
 public sealed class WebClientAgentPersistenceStoreTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Dispose_RespectsInjectedHttpClientOwnership(bool ownsHttpClient)
+    {
+        using var client = new HttpClient(new RecordingHttpMessageHandler(
+            _ => new HttpResponseMessage(HttpStatusCode.OK)));
+        var store = new WebClientAgentPersistenceStore("https://example.test", client, ownsHttpClient);
+
+        store.Dispose();
+        store.Dispose();
+
+        if (ownsHttpClient)
+        {
+            await Assert.ThrowsAsync<ObjectDisposedException>(
+                () => client.GetAsync("https://example.test"));
+        }
+        else
+        {
+            using var response = await client.GetAsync("https://example.test");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+    }
+
     [Fact]
     public async Task StoreAsync_PostsToStoreEndpoint()
     {
@@ -31,6 +55,7 @@ public sealed class WebClientAgentPersistenceStoreTests
             AgentSessionJson = null,
             AgentDefinitionJson = null,
             CopilotSdkSessionId = "copilot-session-id",
+            SubAgentLifecycleState = "cancelled",
         };
         var messages = new[]
         {
@@ -48,6 +73,7 @@ public sealed class WebClientAgentPersistenceStoreTests
         Assert.NotNull(deserializedRequest);
         Assert.Equal("test-session-id", deserializedRequest!.Agent.AgentSessionId);
         Assert.Equal("copilot-session-id", deserializedRequest.Agent.CopilotSdkSessionId);
+        Assert.Equal("cancelled", deserializedRequest.Agent.SubAgentLifecycleState);
         Assert.Single(deserializedRequest.NewMessages!);
     }
 
@@ -60,6 +86,7 @@ public sealed class WebClientAgentPersistenceStoreTests
             AgentSessionJson = JsonDocument.Parse("{\"key\":\"value\"}").RootElement,
             AgentDefinitionJson = null,
             CopilotSdkSessionId = "restored-copilot-id",
+            SubAgentLifecycleState = "cancelled",
         };
         var handler = new RecordingHttpMessageHandler(
             _ => JsonResponse(responseDto));
@@ -74,6 +101,7 @@ public sealed class WebClientAgentPersistenceStoreTests
         Assert.NotNull(result);
         Assert.Equal("restored-session-id", result.Value.AgentSessionId);
         Assert.Equal("restored-copilot-id", result.Value.CopilotSdkSessionId);
+        Assert.Equal("cancelled", result.Value.SubAgentLifecycleState);
         Assert.NotNull(result.Value.AgentSessionJson);
     }
 
@@ -168,6 +196,38 @@ public sealed class WebClientAgentPersistenceStoreTests
         Assert.Equal("child-1", result[0].Value);
         Assert.Equal("child-2", result[1].Value);
         Assert.Equal("child-3", result[2].Value);
+    }
+
+    [Fact]
+    public async Task WebClientAgentPersistenceStore_UsesSharedAuthenticatedClient_NoOwnHeaderOrRetry()
+    {
+        // Issue #1456: the store consumes an already-authenticated HttpClient. It must not add an
+        // X-Tunnel-Authorization header itself, and it must not retry on 401 — the shared
+        // DevTunnelAuthenticationHandler owns both.
+        var callCount = 0;
+        var sawTunnelHeader = false;
+        var handler = new RecordingHttpMessageHandler(request =>
+        {
+            callCount++;
+            if (request.Headers.Contains("X-Tunnel-Authorization"))
+            {
+                sawTunnelHeader = true;
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        });
+        using var httpClient = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("https://example.test"),
+        };
+        using var store = new WebClientAgentPersistenceStore("https://example.test", httpClient);
+
+        var exception = await Assert.ThrowsAsync<WebDataAccessRequestException>(
+            () => store.ReadMessagesAsync(new ReadMessagesRequest { AgentSessionId = "session-id" }).AsTask());
+
+        Assert.Equal(HttpStatusCode.Unauthorized, exception.StatusCode);
+        Assert.False(sawTunnelHeader); // store attaches no auth header of its own
+        Assert.Equal(1, callCount);    // no internal retry — a single request is made
     }
 
     private static HttpResponseMessage JsonResponse<T>(T value)

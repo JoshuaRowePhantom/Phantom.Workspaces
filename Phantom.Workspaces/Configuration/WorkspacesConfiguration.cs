@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace Phantom.Workspaces.Configuration;
 
@@ -77,6 +78,19 @@ public sealed record DataAccessConnectionProfile
 
     /// <summary>Absolute web endpoint URL for web / dev tunnel modes.</summary>
     public string? WebEndpoint { get; init; }
+
+    /// <summary>
+    /// Optional caller-reachable reverse hub URL. This must be served by the same hub as
+    /// WebEndpoint, with valid TLS and caller authentication when using HTTPS.
+    /// </summary>
+    public string? AdvertisedReverseHubEndpoint { get; init; }
+
+    /// <summary>
+    /// Optional pluggable authentication for web / dev-tunnel data-access modes (issue #1455). When
+    /// absent, the dev-tunnel path derives a legacy-migration default (github, or anonymous when the
+    /// tunnel access mode is anonymous). Any secret material is only ever a placeholder, never raw.
+    /// </summary>
+    public RemoteAuthentication? Authentication { get; init; }
 }
 
 /// <summary>
@@ -87,8 +101,31 @@ public sealed record RemoteHostingSettings
     /// <summary>Whether remote hosting (the web DAL endpoint) is enabled.</summary>
     public bool Enabled { get; init; }
 
-    /// <summary>The URL the web server binds to when hosting is enabled.</summary>
-    public string ListenUrl { get; init; } = "http://localhost:5280";
+    private static readonly IReadOnlyList<string> DefaultListenUrls = ["http://localhost:5280"];
+    private readonly IReadOnlyList<string> listenUrls = DefaultListenUrls;
+
+    /// <summary>The URLs the web server binds to when hosting is enabled.</summary>
+    public IReadOnlyList<string> ListenUrls
+    {
+        get => this.listenUrls;
+        init => this.listenUrls = value is { Count: > 0 } ? value : DefaultListenUrls;
+    }
+
+    [JsonPropertyName("listenUrl")]
+    public string? ListenUrl
+    {
+        get => null;
+        init
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                this.listenUrls = [value];
+            }
+        }
+    }
+
+    [JsonIgnore]
+    public string PrimaryListenUrl => this.ListenUrls[0];
 
     /// <summary>
     /// Whether this instance accepts reverse-direction trusted execution from instances it connects
@@ -102,6 +139,19 @@ public sealed record RemoteHostingSettings
 /// </summary>
 public sealed record DevTunnelConfiguration
 {
+    private bool? hostingEnabled;
+
+    /// <summary>
+    /// Whether this instance hosts the configured tunnel. Configurations written before this setting
+    /// existed retain their previous behavior by inferring enabled from a configured tunnel identity.
+    /// </summary>
+    public bool HostingEnabled
+    {
+        get => this.hostingEnabled
+            ?? (!string.IsNullOrWhiteSpace(this.TunnelName) || !string.IsNullOrWhiteSpace(this.TunnelId));
+        init => this.hostingEnabled = value;
+    }
+
     /// <summary>Persistent tunnel id, when one is allocated.</summary>
     public string? TunnelId { get; init; }
 
@@ -113,6 +163,12 @@ public sealed record DevTunnelConfiguration
 
     /// <summary>Tunnel access mode; private by default.</summary>
     public DevTunnelAccessMode AccessMode { get; init; } = DevTunnelAccessMode.Private;
+
+    /// <summary>
+    /// Optional pluggable authentication for the dev tunnel (issue #1455). Overrides the access-mode
+    /// derived default when set. Any secret material is only ever a placeholder, never raw.
+    /// </summary>
+    public RemoteAuthentication? Authentication { get; init; }
 }
 
 /// <summary>How the application applies updates discovered from the GitHub Releases feed.</summary>
@@ -220,19 +276,57 @@ public sealed record WorkspacesConfiguration
             DataAccessMode.Web => new WebRepositorySource(
                 this.DataAccess.WebEndpoint
                     ?? throw new InvalidOperationException(
-                        "Web data-access mode requires a web endpoint URL.")),
-            DataAccessMode.DevTunnelWeb => this.DataAccess.WebEndpoint is { Length: > 0 } devTunnelEndpoint
-                ? new WebRepositorySource(devTunnelEndpoint, UseGitHubAuthToken: true)
-                : this.DevTunnel.TunnelName is { Length: > 0 } devTunnelName
-                    ? new DevTunnelNameRepositorySource(
-                        devTunnelName,
-                        this.DevTunnel.AccessMode)
-                    : throw new InvalidOperationException(
-                        "Dev tunnel web data-access mode requires either a web endpoint URL or a dev tunnel name."),
+                        "Web data-access mode requires a web endpoint URL."),
+                UseGitHubAuthToken: false,
+                Authentication: this.DataAccess.Authentication),
+            DataAccessMode.DevTunnelWeb => this.ToDevTunnelRepositorySource(),
             DataAccessMode.RemoteMongo => throw new InvalidOperationException(
                 "Remote MongoDB connection is not yet supported by RepositorySource."),
             _ => throw new InvalidOperationException(
                 $"Unsupported data-access mode: {this.DataAccess.Mode}."),
         };
     }
+
+    /// <summary>
+    /// Projects the dev-tunnel data-access mode into a <see cref="RepositorySource"/>, threading the
+    /// resolved <see cref="RemoteAuthentication"/> (issue #1455) into both the endpoint-based and
+    /// tunnel-name-based sources.
+    /// </summary>
+    private RepositorySource ToDevTunnelRepositorySource()
+    {
+        var authentication = this.ResolveDevTunnelAuthentication();
+
+        if (this.DataAccess.WebEndpoint is { Length: > 0 } devTunnelEndpoint)
+        {
+            return new WebRepositorySource(
+                devTunnelEndpoint,
+                UseGitHubAuthToken: authentication.Scheme == RemoteAuthentication.GithubScheme,
+                Authentication: authentication);
+        }
+
+        if (this.DevTunnel.TunnelName is { Length: > 0 } devTunnelName)
+        {
+            return new DevTunnelNameRepositorySource(
+                devTunnelName,
+                this.DevTunnel.AccessMode,
+                authentication);
+        }
+
+        throw new InvalidOperationException(
+            "Dev tunnel web data-access mode requires either a web endpoint URL or a dev tunnel name.");
+    }
+
+    /// <summary>
+    /// Resolves the dev-tunnel authentication (issue #1455). An explicit configured value (on the
+    /// data-access profile, else the tunnel config) wins; otherwise a legacy-migration default is
+    /// derived: <c>anonymous</c> when the tunnel access mode is <see cref="DevTunnelAccessMode.Anonymous"/>,
+    /// otherwise <c>github</c> (mirroring the retired <c>useGitHubAuthToken</c> default; the obsolete
+    /// <see cref="DevTunnelAccessMode.Token"/> is treated like Private).
+    /// </summary>
+    private RemoteAuthentication ResolveDevTunnelAuthentication()
+        => this.DataAccess.Authentication
+            ?? this.DevTunnel.Authentication
+            ?? (this.DevTunnel.AccessMode == DevTunnelAccessMode.Anonymous
+                ? new RemoteAuthentication(RemoteAuthentication.AnonymousScheme)
+                : new RemoteAuthentication(RemoteAuthentication.GithubScheme));
 }

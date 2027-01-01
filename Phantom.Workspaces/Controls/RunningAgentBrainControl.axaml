@@ -30,48 +30,84 @@
                 <ItemsControl ItemsSource="{Binding Rows}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:RunningAgentRowViewModel">
-                            <Button Command="{Binding ActivateCommand}"
+                            <Grid Classes="running-agent-row"
+                                  RowDefinitions="Auto,Auto,Auto"
+                                  Margin="4">
+                                <Button Grid.Row="0"
+                                        Command="{Binding ActivateCommand}"
                                         HorizontalAlignment="Stretch"
                                         HorizontalContentAlignment="Left"
                                         Background="Transparent"
                                         BorderThickness="0"
-                                        Padding="4">
+                                        Padding="0">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <!-- Brain icon: pulsating when thinking, dimmed when idle -->
                                         <TextBlock Classes="agent-chat-status-line-brain"
                                                    Classes.thinking="{Binding IsThinking}"
                                                    Classes.idle="{Binding IsThinking, Converter={x:Static BoolConverters.Not}}"
                                                    Text="🧠"
-                                                   VerticalAlignment="Center"
-                                                   Margin="0,0,0,0" />
-
-                                        <!-- Workspace + tab labels (when open tab exists) -->
-                                        <StackPanel Spacing="1"
-                                                    IsVisible="{Binding HasOpenTab}">
+                                                   VerticalAlignment="Center" />
+                                        <StackPanel Spacing="1">
+                                            <!-- Primary identity: always visible, session-backed,
+                                                 never blank and never the "No open tab" status. -->
+                                            <TextBlock Text="{Binding SessionTitle}"
+                                                       FontWeight="SemiBold"
+                                                       TextWrapping="NoWrap"
+                                                       TextTrimming="CharacterEllipsis" />
+                                            <!-- Optional secondary location: the owning workspace
+                                                 pane when a viewer exists, otherwise a plain
+                                                 no-open-tab status. Location never owns identity. -->
                                             <TextBlock Text="{Binding WorkspacePaneTitle}"
                                                        Classes="muted"
                                                        FontSize="11"
                                                        TextWrapping="NoWrap"
-                                                       TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding TabTitle}"
-                                                       FontWeight="SemiBold"
-                                                       TextWrapping="NoWrap"
-                                                       TextTrimming="CharacterEllipsis" />
-                                        </StackPanel>
-
-                                        <!-- Fallback label (when no open tab) -->
-                                        <StackPanel Spacing="1"
-                                                    IsVisible="{Binding !HasOpenTab}">
-                                            <TextBlock Text="No Open Tab"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       IsVisible="{Binding HasOpenTab}" />
+                                            <TextBlock Text="No open tab"
                                                        Classes="muted"
-                                                       FontSize="11" />
-                                            <TextBlock Text="{Binding EntityName}"
-                                                       FontWeight="SemiBold"
-                                                       TextWrapping="NoWrap"
-                                                       TextTrimming="CharacterEllipsis" />
+                                                       FontSize="11"
+                                                       IsVisible="{Binding !HasOpenTab}" />
                                         </StackPanel>
                                     </StackPanel>
                                 </Button>
+                                <TextBlock Grid.Row="1"
+                                           Text="{Binding LastOperationError}"
+                                           Foreground="Red"
+                                           Classes="caption"
+                                           IsVisible="{Binding LastOperationError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                                <WrapPanel Grid.Row="2"
+                                           Classes="running-agent-row-actions"
+                                           Orientation="Horizontal"
+                                           ItemSpacing="4"
+                                           HorizontalAlignment="Stretch"
+                                           Margin="0,2,0,0">
+                                    <CheckBox Classes="running-agent-row-action-toggle"
+                                              Content="Continue in background"
+                                              AutomationProperties.Name="Continue in background"
+                                              ToolTip.Tip="Keep this agent running when the last viewer disconnects."
+                                              IsChecked="{Binding ContinueInBackground, Mode=OneWay}"
+                                              IsEnabled="{Binding IsBackgroundOptionEnabled}"
+                                              Command="{Binding SetContinueInBackgroundCommand}"
+                                              CommandParameter="{Binding IsChecked, RelativeSource={RelativeSource Self}}" />
+                                    <Button Classes="running-agent-row-action-button"
+                                            Classes.pending="{Binding IsInterruptPending}"
+                                            Content="X"
+                                            Background="Red"
+                                            Foreground="White"
+                                            HorizontalAlignment="Right"
+                                            Command="{Binding InterruptCommand}"
+                                            IsEnabled="{Binding IsInterruptEnabled}"
+                                            ToolTip.Tip="Interrupt agent"
+                                            AutomationProperties.Name="Interrupt agent" />
+                                    <Button Classes="running-agent-row-action-button"
+                                            Classes.pending="{Binding IsTerminationPending}"
+                                            Content="Terminate"
+                                            HorizontalAlignment="Right"
+                                            Command="{Binding TerminateCommand}"
+                                            IsEnabled="{Binding IsTerminateEnabled}"
+                                            ToolTip.Tip="Terminate agent session"
+                                            AutomationProperties.Name="Terminate agent session" />
+                                </WrapPanel>
+                            </Grid>
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>

@@ -7,6 +7,21 @@ namespace Phantom.Workspaces.Llm;
 
 public sealed record AgentServices : IServiceProvider
 {
+    private Phantom.Workspaces.Llm.Interfaces.Access.AccessPresentationScope accessPresentationScope;
+
+    public Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker? AccessBroker { get; init; }
+    public Phantom.Workspaces.Llm.Interfaces.Access.AccessRequestor? AccessRequestor { get; init; }
+    public Phantom.Workspaces.Llm.Interfaces.Access.CredentialUseDescriptor? AccessUse { get; init; }
+    public Phantom.Workspaces.Llm.Interfaces.Access.CredentialUseLineage? AccessLineage { get; init; }
+    public Func<Phantom.Workspaces.Llm.Interfaces.Access.AccessPresentationScope>? AccessPresentationScopeProvider { get; init; }
+    public Phantom.Workspaces.Llm.Interfaces.Access.AccessPresentationScope AccessPresentationScope
+    {
+        get => this.AccessPresentationScopeProvider?.Invoke() ?? this.accessPresentationScope;
+        init => this.accessPresentationScope = value;
+    }
+    public Phantom.Workspaces.Llm.Interfaces.Access.IMcpOAuthCredentialRequestCatalog? McpOAuthCredentials { get; init; }
+    internal Phantom.Workspaces.Llm.Interfaces.Access.IRemoteCopilotProviderCatalog? RemoteCopilotProviderCatalog { get; init; }
+
     public bool LogChat { get; init; }
 
     public bool LogHttpRequests { get; init; }
@@ -65,19 +80,19 @@ public sealed record AgentServices : IServiceProvider
     public object? CurrentSessionContext { get; init; }
 
     /// <summary>
-    /// Optional secret provider used by the core secret materialization seam. Typed as
-    /// <see langword="object"/> to avoid a reverse project reference from
-    /// <c>Phantom.Workspaces.Llm.Interfaces</c> to <c>Phantom.Workspaces.Llm.Core</c>; consuming
-    /// code casts to <c>ISecretProvider</c>.
-    /// </summary>
-    public object? SecretProvider { get; init; }
-
-    /// <summary>
     /// Per-materialization secret placeholder resolver. Typed as <see langword="object"/> for the
-    /// same layering reason as <see cref="SecretProvider"/>; consuming code casts to
-    /// <c>ISecretPlaceholderResolver</c>.
+    /// core/interface layering boundary; consuming code casts to <c>ISecretPlaceholderResolver</c>.
     /// </summary>
     public object? SecretPlaceholderResolver { get; init; }
+
+    /// <summary>
+    /// The set of original <c>${SECRET:Name}</c> reference strings whose acquisition was deliberately
+    /// deferred from preflight materialization to the owning MCP server's connection boundary (issue
+    /// #1672). The stored-secret MCP transport treats a reference listed here as acquire-at-connect
+    /// rather than requiring a pre-registered opaque handle, so an unavailable optional credential
+    /// disables only that server instead of aborting session creation.
+    /// </summary>
+    public System.Collections.Generic.IReadOnlyCollection<string>? DeferredSecretReferences { get; init; }
 
     /// <summary>
     /// Optional Copilot SDK client factory. Typed as object to avoid a reverse project reference
@@ -96,8 +111,97 @@ public sealed record AgentServices : IServiceProvider
     /// </summary>
     public object? CurrentAgentChatRef { get; init; }
 
+    /// <summary>
+    /// Optional callback invoked while an MCP server's credentials are being resolved during
+    /// connection — secret/env retrieval and, when the SDK runs the interactive authorization-code
+    /// flow, the redirect/sign-in step. The host uses it to surface a live "gathering
+    /// credentials"/"waiting for sign-in" running item so an agent session that is otherwise ready
+    /// still shows progress while a server authenticates in the background (issue #1430). The first
+    /// argument is the MCP server name; the second is a human-readable status. May be invoked off
+    /// the host's foreground thread, so the host is responsible for marshaling running-item
+    /// mutations onto its own scheduler. When null, no status is reported.
+    /// </summary>
+    public Action<string, string>? McpCredentialStatusReporter { get; init; }
+    internal Func<Func<Task>, Func<Task>, Task<IAsyncDisposable>>? PresentMcpOAuthRecovery { get; init; }
+
+    internal Func<HttpMessageHandler>? McpHttpMessageHandlerFactory { get; init; }
+
+    /// <summary>
+    /// Optional per-component executor bindings (issue #1438, per-component-executor-binding): the
+    /// manifest-resolved map of component executor names to transport connection-descriptors, plus
+    /// the session default. Threaded into <see cref="AgentChat"/> and <c>CopilotSdkChatClient</c> so
+    /// each MCP tool / model can be routed to its bound machine. Typed as <see langword="object"/> to
+    /// avoid a reverse project reference from <c>Phantom.Workspaces.Llm.Interfaces</c> to
+    /// <c>Phantom.Workspaces.Llm.Core</c>; consuming code casts to
+    /// <c>Phantom.Workspaces.Llm.Core.Manifest.ExecutorBindings</c>. When null, every component uses
+    /// its local in-process executor (behaviour-preserving default).
+    /// </summary>
+    public object? ExecutorBindings { get; init; }
+
+    /// <summary>
+    /// Optional transport factory registry used to connect a per-component executor's connection
+    /// descriptor to its machine (issue #1438). Typed as <see langword="object"/> to avoid a reverse
+    /// project reference and a circular dependency on <c>Phantom.Workspaces.Transport</c>; consuming
+    /// code casts to <c>Phantom.Workspaces.Transport.ITransportFactoryRegistry</c>. When null (or when
+    /// <see cref="ExecutorBindings"/> is null), remote routing is disabled and MCP tools connect
+    /// in-process exactly as before.
+    /// </summary>
+    public object? ExecutorTransportFactoryRegistry { get; init; }
+
+    /// <summary>
+    /// Optional launch-host trust profile resolver (issue #1477). Typed as <see langword="object"/>
+    /// to avoid a reverse project reference; consuming code casts to
+    /// <c>Phantom.Workspaces.Llm.Trust.ITrustProfileResolver</c>. When null, remote MCP requests
+    /// that carry a trust-profile reference fail closed.
+    /// </summary>
+    public object? TrustProfileResolver { get; init; }
+
+    /// <summary>
+    /// Optional launch-host MXC policy compiler (issue #1477). Typed as <see langword="object"/> to
+    /// avoid a reverse project reference; consuming code casts to
+    /// <c>Phantom.Workspaces.Llm.Trust.ITrustProfileProcessPolicyCompiler</c>.
+    /// </summary>
+    public object? TrustProfilePolicyCompiler { get; init; }
+
+    /// <summary>
+    /// Optional policy-aware streaming process executor (issue #1474 / #1477). Typed as
+    /// <see langword="object"/> to avoid a reverse project reference; consuming code casts to
+    /// <c>Phantom.Workspaces.Llm.Processes.IProcessExecutor</c>. When null, stdio MCP servers use
+    /// Phantom's default policy-aware process executor.
+    /// </summary>
+    public object? ProcessExecutor { get; init; }
+
+    /// <summary>
+    /// Optional session execution-trust context used by built-in process-backed toolsets. Typed as
+    /// <see langword="object"/> to avoid a reverse project reference into Llm.Core.
+    /// </summary>
+    public object? ExecutionTrustContext { get; init; }
+
+    /// <summary>
+    /// Persisted session trust intent composed at the running-session acquisition boundary.
+    /// This separate seam keeps host execution state out of persisted entities.
+    /// </summary>
+    public object? AgentExecutionTrustContext { get; init; }
+
+    /// <summary>
+     /// Optional remote-runtime intent supplied by the host for a remote-proxy chat (issue #1485).
+     /// Typed as <see langword="object"/> to avoid a reverse project reference from
+     /// <c>Phantom.Workspaces.Llm.Interfaces</c> to <c>Phantom.Workspaces.Llm.Core</c>; consuming
+     /// code casts to the concrete <c>Phantom.Workspaces.Services.RemoteRuntimeIntent</c> when
+     /// present. When null, the host runs everything in-process against the local engine.
+     /// </summary>
+    public object? RemoteRuntimeIntent { get; init; }
+
+    /// <summary>
+    /// Persisted remote-session runtime intent composed by the owning host.
+    /// </summary>
+    public object? RemoteAgentSessionRuntimeIntent { get; init; }
+
     public object? GetService(Type serviceType)
     {
+        if (serviceType == typeof(Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker)) return AccessBroker;
+        if (serviceType == typeof(Phantom.Workspaces.Llm.Interfaces.Access.IMcpOAuthCredentialRequestCatalog)) return McpOAuthCredentials;
+        if (serviceType == typeof(Phantom.Workspaces.Llm.Interfaces.Access.IRemoteCopilotProviderCatalog)) return RemoteCopilotProviderCatalog;
         if (serviceType == typeof(ILoggerFactory))             return LoggerFactory;
         if (serviceType == typeof(IAgentPersistenceStore))     return AgentPersistenceStoreOverride;
         if (serviceType == typeof(IRunningAgentChatFactory))   return RunningAgentChatFactory;

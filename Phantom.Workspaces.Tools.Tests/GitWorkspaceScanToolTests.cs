@@ -3,15 +3,397 @@ using LibGit2Sharp;
 using Microsoft.Extensions.Logging;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
 using Phantom.Workspaces.Data;
-using Phantom.Workspaces.Data.Offline;
 using Phantom.Workspaces.Testing;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Tools.Tests;
 
 public sealed class GitWorkspaceScanToolTests : IDisposable
 {
-    private readonly TempDirectory temporaryRoot = new("git-workspace-scan-");
+    private readonly TempDirectory temporaryRoot = TempDirectory.ForTest("scan",
+        Phantom.Workspaces.Testing.Storage.TestStorageCleanupPolicy.NormalizeOwnedReadOnlyFiles);
     private string temporaryRootPath => this.temporaryRoot.Path;
+
+    [Fact]
+    public void FixtureRoot_IsCompactAndBrokerOwnedOutsideCurrentCheckout()
+    {
+        var test = Assert.IsAssignableFrom<Xunit.Abstractions.ITest>(TestStorageTestLifetime.CurrentTest());
+        var parent = Directory.GetParent(this.temporaryRootPath)!;
+        Assert.Equal(Path.Combine(TestStorageBroker.Shared.BaseDirectory,
+            TestStorageBroker.ScenarioDirectoryName($"{test.DisplayName} [{test.TestCase.UniqueID}]")), parent.FullName);
+        Assert.False(this.temporaryRootPath.StartsWith(FindRepositoryRoot() + Path.DirectorySeparatorChar,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
+        Assert.True(Directory.Exists(this.temporaryRootPath));
+        Assert.Equal("scan", Path.GetFileName(this.temporaryRootPath));
+        var metadataPath = Path.Combine(this.temporaryRootPath, "linked-root", ".git", "worktrees", "excluded-linked", "gitdir");
+        Assert.True(metadataPath.Length < 260);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_IndexedRecycledWorkspace_RespectsOwnership(bool foreign)
+    {
+        var root = Path.Combine(this.temporaryRootPath, "$Recycle.Bin", "indexed");
+        InitializeGitRepository(root, "https://example.com/indexed.git");
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(dataAccessLayer, root, root);
+        var entityId = new EntityId(Guid.NewGuid());
+        var owner = foreign ? new EntityId(Guid.NewGuid()) : context.CurrentComputerUserProfileEntity.EntityId;
+        var seeded = await UpsertEntityAsync(dataAccessLayer, entityId,
+            JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["entity-id"] = entityId.ToString(),
+                ["entity-types"] = new[] { "entity", "git-worktree", "filesystem-path" },
+                ["names"] = new[] { new[] { "git-worktrees", "user-name" } },
+                ["display-name"] = "User display name",
+                ["path"] = root,
+                ["computer-user-profile-id"] = owner.ToString(),
+                ["exists-on-filesystem"] = true,
+                ["git"] = new { branch = "preserved" },
+            }), null);
+        var probes = 0;
+
+        await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([]),
+            availabilityReader: path =>
+            {
+                probes++;
+                return GitWorkspacePath.Classify(path);
+            }).ExecuteAsync(context);
+
+        var entity = await GetEntityByIdAsync(dataAccessLayer, entityId);
+        var relationship = await WorkspaceToolEntityUtilities.TryGetEntityByIdAsync(dataAccessLayer,
+            DeterministicEntityId.Create("git-workspace-missing", entityId.ToString()), default);
+        Assert.True(entity!.Data!.Value.GetProperty("exists-on-filesystem").GetBoolean());
+        Assert.Equal("User display name", entity.Data.Value.GetProperty("display-name").GetString());
+        if (foreign)
+        {
+            Assert.Equal(0, probes);
+            Assert.Equal(seeded.ConcurrencyTag, entity.ConcurrencyTag);
+            Assert.Null(relationship?.Data);
+        }
+        else
+        {
+            Assert.NotNull(relationship?.Data);
+        }
+        Assert.True(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData("$Recycle.Bin", "[]")]
+    [InlineData("excluded", "[\"%PW_UNUSED_EXCLUDE%\"]")]
+    public async Task ExecuteAsync_LinkedWorktreeExcluded_DoesNotIndexWorktree(string component, string excludes)
+    {
+        var root = Path.Combine(this.temporaryRootPath, "linked-root");
+        InitializeGitRepository(root, "https://example.com/root.git");
+        var linked = Path.Combine(this.temporaryRootPath, component, "linked");
+        Directory.CreateDirectory(Path.GetDirectoryName(linked)!);
+        AddLinkedWorktree(root, "excluded-linked", linked);
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(dataAccessLayer, root, root,
+            toolExcludesJson: component == "excluded"
+                ? JsonSerializer.Serialize(new[] { Path.GetDirectoryName(linked)! })
+                : excludes);
+
+        await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root])).ExecuteAsync(context);
+
+        Assert.Null(await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", linked)));
+        Assert.True(Directory.Exists(linked));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_StaleLinkedRegistration_ContinuesDiscoveryAndReconciles(bool confirmMissing)
+    {
+        var root = Path.Combine(this.temporaryRootPath, "repo");
+        var healthy = Path.Combine(this.temporaryRootPath, "healthy");
+        var linked = Path.Combine(this.temporaryRootPath, "linked");
+        var staleName = new EntityName("git-worktrees", linked);
+        InitializeGitRepository(root, "https://example.com/repo.git");
+        AddLinkedWorktree(root, "linked", linked);
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(dataAccessLayer, root, root);
+        await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root])).ExecuteAsync(context);
+        var before = await GetEntityByNameAsync(dataAccessLayer, staleName);
+
+        Directory.Move(linked, linked + "-moved");
+        InitializeGitRepository(healthy, "https://example.com/healthy.git");
+        var tool = new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root, healthy]),
+            availabilityReader: path => string.Equals(path, linked, StringComparison.OrdinalIgnoreCase)
+                ? (confirmMissing ? GitWorkspaceAvailability.ConfirmedMissing : GitWorkspaceAvailability.Unknown)
+                : GitWorkspaceAvailability.Exists);
+
+        await tool.ExecuteAsync(context);
+
+        Assert.NotNull(await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", healthy)));
+        var after = await GetEntityByNameAsync(dataAccessLayer, staleName);
+        Assert.Equal(!confirmMissing, after!.Data!.Value.GetProperty("exists-on-filesystem").GetBoolean());
+        Assert.True(JsonElement.DeepEquals(before!.Data!.Value.GetProperty("git"), after.Data.Value.GetProperty("git")));
+        if (!confirmMissing)
+            Assert.Equal(before.ConcurrencyTag, after.ConcurrencyTag);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_LinkedWorktreeOpenFails_DoesNotInferDeletion()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "open-failure-root");
+        InitializeGitRepository(root, "https://example.com/root.git");
+        var linked = Path.Combine(this.temporaryRootPath, "open-failure-linked");
+        AddLinkedWorktree(root, "open-failure", linked);
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(dataAccessLayer, root, root);
+        var tool = new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root]));
+        await tool.ExecuteAsync(context);
+        var before = await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", linked));
+        File.Delete(Path.Combine(linked, ".git"));
+
+        await tool.ExecuteAsync(context);
+
+        var after = await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", linked));
+        Assert.True(after!.Data!.Value.GetProperty("exists-on-filesystem").GetBoolean());
+        Assert.True(JsonElement.DeepEquals(before!.Data!.Value.GetProperty("git"), after.Data.Value.GetProperty("git")));
+        Assert.Null((await WorkspaceToolEntityUtilities.TryGetEntityByIdAsync(dataAccessLayer,
+            DeterministicEntityId.Create("git-workspace-missing", after.EntityId.ToString()), default))?.Data);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_IndexedWorktreeExcludedFromDiscovery_DoesNotInferDeletion()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "excluded-indexed");
+        InitializeGitRepository(root, "https://example.com/excluded.git");
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(dataAccessLayer, root, root);
+        await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root])).ExecuteAsync(context);
+        var excludingContext = context with
+        {
+            Tool = context.Tool with
+            {
+                Data = JsonSerializer.SerializeToElement(new { excludes = new[] { root } }),
+            },
+        };
+
+        await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([])).ExecuteAsync(excludingContext);
+
+        var entity = await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", root));
+        Assert.True(entity!.Data!.Value.GetProperty("exists-on-filesystem").GetBoolean());
+        Assert.Null((await WorkspaceToolEntityUtilities.TryGetEntityByIdAsync(dataAccessLayer,
+            DeterministicEntityId.Create("git-workspace-missing", entity.EntityId.ToString()), default))?.Data);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PathOfflineOrInaccessible_PreservesIndexedState()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "unknown-indexed");
+        InitializeGitRepository(root, "https://example.com/unknown.git");
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(dataAccessLayer, root, root);
+        await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root])).ExecuteAsync(context);
+        var before = await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", root));
+        var logger = new TestLogger<GitWorkspaceScanTool>();
+
+        var result = await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root]),
+            logger: logger,
+            availabilityReader: _ => GitWorkspaceAvailability.Unknown).ExecuteAsync(context);
+
+        Assert.Contains("skipped: 1", result.ResultContent);
+        Assert.Contains("unknown availability: 1", result.ResultContent);
+        Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Warning
+            && entry.Message.Contains("availability is unknown", StringComparison.Ordinal));
+        Assert.Equal(before!.ConcurrencyTag,
+            (await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", root)))!.ConcurrencyTag);
+    }
+
+    [Theory]
+    [InlineData("$Recycle.Bin", "default", false)]
+    [InlineData("$Recycle.Bin", "empty", false)]
+    [InlineData("$Recycle.Bin", "custom", false)]
+    [InlineData("$RECYCLE.BIN", "default", false)]
+    [InlineData("$RECYCLE.BIN", "empty", false)]
+    [InlineData("$RECYCLE.BIN", "custom", false)]
+    [InlineData("$Recycle.Bin", "default", true)]
+    [InlineData("$Recycle.Bin", "empty", true)]
+    [InlineData("$Recycle.Bin", "custom", true)]
+    [InlineData("$RECYCLE.BIN", "default", true)]
+    [InlineData("$RECYCLE.BIN", "empty", true)]
+    [InlineData("$RECYCLE.BIN", "custom", true)]
+    public async Task ExecuteAsync_RecycleBinScanRootWithCustomExcludes_DoesNotIndexWorktrees(
+        string component, string excludeMode, bool nestedTraversal)
+    {
+        var root = Path.Combine(this.temporaryRootPath, "scan");
+        var recycleRoot = Path.Combine(root, component);
+        var repositoryPath = Path.Combine(recycleRoot, "repository");
+        var keptRepository = Path.Combine(root, "kept");
+        var excludedDirectory = Path.Combine(root, "configured-exclude");
+        var fakeTemp = Path.Combine(this.temporaryRootPath, "isolated-temp");
+        InitializeGitRepository(repositoryPath, "https://example.com/recycled.git");
+        InitializeGitRepository(keptRepository, "https://example.com/kept.git");
+        InitializeGitRepository(Path.Combine(excludedDirectory, "repository"), "https://example.com/excluded.git");
+        Directory.CreateDirectory(fakeTemp);
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var scanRoot = nestedTraversal ? root : recycleRoot;
+        var excludes = excludeMode switch
+        {
+            "default" => null,
+            "empty" => "[]",
+            _ => JsonSerializer.Serialize(new[] { excludedDirectory }),
+        };
+        var context = await CreateExecutionContextAsync(dataAccessLayer, scanRoot, scanRoot, excludes);
+
+        // Keep default %TEMP% outside the scan tree so the recycle rule, not a temp exclusion,
+        // must reject the recycled repository. The positive control proves discovery ran.
+        var originalTemp = Environment.GetEnvironmentVariable("TEMP");
+        Environment.SetEnvironmentVariable("TEMP", fakeTemp);
+        try
+        {
+            var result = await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([scanRoot, keptRepository]))
+                .ExecuteAsync(context);
+
+            Assert.Contains(nestedTraversal ? "Scanned 2 root(s)" : "Scanned 1 root(s)", result.ResultContent);
+            Assert.NotNull(await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", keptRepository)));
+            Assert.Null(await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", repositoryPath)));
+            var excluded = await GetEntityByNameAsync(dataAccessLayer,
+                new EntityName("git-worktrees", Path.Combine(excludedDirectory, "repository")));
+            Assert.Equal(nestedTraversal && excludeMode != "custom", excluded?.Data is not null);
+            Assert.True(Directory.Exists(Path.Combine(repositoryPath, ".git")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TEMP", originalTemp);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_IndexedWorktreeConfirmedDeleted_SetsExistsOnFilesystemFalseAndHidesEntity()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "scan-reconcile");
+        var repositoryPath = Path.Combine(root, "repository");
+        InitializeGitRepository(repositoryPath, "https://example.com/reconcile.git");
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(dataAccessLayer, root, root);
+        var tool = new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([root]));
+        await tool.ExecuteAsync(context);
+        Directory.Move(repositoryPath, repositoryPath + "-restored");
+
+        await tool.ExecuteAsync(context);
+
+        var missing = await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", repositoryPath));
+        Assert.False(missing!.Data!.Value.GetProperty("exists-on-filesystem").GetBoolean());
+        Directory.Move(repositoryPath + "-restored", repositoryPath);
+        await tool.ExecuteAsync(context);
+        var restored = await GetEntityByNameAsync(dataAccessLayer, new EntityName("git-worktrees", repositoryPath));
+        Assert.True(restored!.Data!.Value.GetProperty("exists-on-filesystem").GetBoolean());
+        var relationship = await WorkspaceToolEntityUtilities.TryGetEntityByIdAsync(dataAccessLayer,
+            DeterministicEntityId.Create("git-workspace-missing", restored.EntityId.ToString()), default);
+        Assert.Null(relationship?.Data);
+    }
+
+    [Fact]
+    public void ExpandAndNormalize_WindowsDriveRoot_RemainsRootedAndDoesNotStripSeparator()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        const string driveRoot = @"X:\";
+
+        var normalized = GitWorkspaceScanTool.ExpandAndNormalize(driveRoot);
+
+        Assert.Equal(Path.GetFullPath(driveRoot), normalized);
+        Assert.True(Path.IsPathRooted(normalized));
+        Assert.True(Path.EndsInDirectorySeparator(normalized));
+    }
+
+    [Fact]
+    public void ExpandAndNormalize_OrdinaryDirectoryWithTrailingSeparator_StillNormalizesToFullPath()
+    {
+        var directory = Path.Combine(this.temporaryRootPath, "ordinary-directory")
+            + Path.DirectorySeparatorChar;
+
+        var normalized = GitWorkspaceScanTool.ExpandAndNormalize(directory);
+
+        Assert.Equal(Path.GetFullPath(directory), normalized);
+    }
+
+    [Fact]
+    public void ExpandAndNormalize_UncRoot_RemainsValidRoot()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        const string uncRoot = @"\\server\share\";
+
+        var normalized = GitWorkspaceScanTool.ExpandAndNormalize(uncRoot);
+
+        Assert.Equal(Path.GetFullPath(uncRoot), normalized);
+        Assert.True(Path.IsPathFullyQualified(normalized));
+        Assert.True(Path.EndsInDirectorySeparator(normalized));
+    }
+
+    [Fact]
+    public void ExpandAndNormalize_WindowsDriveRelativePath_PreservesDotNetResolution()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var driveRelativePath = Path.GetPathRoot(Environment.CurrentDirectory)![..2];
+
+        Assert.Equal(
+            Path.GetFullPath(driveRelativePath),
+            GitWorkspaceScanTool.ExpandAndNormalize(driveRelativePath));
+    }
+
+    [Fact]
+    public async Task NormalizeRepositoryPath_TrailingSeparatorVariants_ProduceSameDeterministicId()
+    {
+        var repositoryPath = Path.GetFullPath(Path.Combine(this.temporaryRootPath, "repository-id"));
+        InitializeGitRepository(repositoryPath, "https://example.com/id.git");
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
+        var context = await CreateExecutionContextAsync(
+            dataAccessLayer,
+            this.temporaryRootPath,
+            Path.Combine(this.temporaryRootPath, "other")) with
+        {
+            Participants = [],
+        };
+
+        await new GitWorkspaceScanTool(new FixedLocalDriveRootProvider([repositoryPath]))
+            .ExecuteAsync(context);
+        await new GitWorkspaceScanTool(
+                new FixedLocalDriveRootProvider([repositoryPath + Path.DirectorySeparatorChar]))
+            .ExecuteAsync(context);
+
+        Assert.Equal(
+            1,
+            await CountEntitiesByNameAsync(
+                dataAccessLayer,
+                new EntityName("git-worktrees", repositoryPath)));
+    }
+
+    [Fact]
+    public void GetLocalDriveRoots_FixedDrives_ReturnsRootedPathsUnchanged()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var roots = new LocalDriveRootProvider().GetLocalDriveRoots();
+
+        Assert.All(
+            roots,
+            root =>
+            {
+                Assert.True(Path.IsPathFullyQualified(root));
+                Assert.Equal(Path.GetPathRoot(root), root);
+                Assert.Equal(root, GitWorkspaceScanTool.ExpandAndNormalize(root));
+            });
+    }
 
     [Fact]
     public async Task ExecuteAsync_ScansOnlyCurrentComputerUserProfileParticipantsAndUpsertsGitWorktreeEntities()
@@ -24,7 +406,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(currentProfileRepositoryPath, "https://example.com/current.git");
         InitializeGitRepository(otherProfileRepositoryPath, "https://example.com/other.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             currentProfileRoot,
@@ -59,7 +441,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repositoryPath = Path.GetFullPath(Path.Combine(currentProfileRoot, "repo-fs-path"));
         InitializeGitRepository(repositoryPath, "https://example.com/fs-path.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             currentProfileRoot,
@@ -74,7 +456,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteAsync_ParticipantTypedFilesystemFolderOnly_PathIsNotScanned()
+    public async Task ExecuteAsync_ParticipantWithoutFilesystemPathType_IsNotScanned()
     {
         var currentProfileRoot = Path.GetFullPath(Path.Combine(this.temporaryRootPath, "current-profile-root"));
         var otherProfileRoot = Path.GetFullPath(Path.Combine(this.temporaryRootPath, "other-profile-root"));
@@ -82,25 +464,24 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repositoryPath = Path.GetFullPath(Path.Combine(folderRoot, "repo-fs-folder"));
         InitializeGitRepository(repositoryPath, "https://example.com/fs-folder.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             currentProfileRoot,
             otherProfileRoot);
 
-        // Participant typed only with the non-existent "filesystem-folder" type, belonging to the current profile.
+        // A task participant cannot carry a persisted filesystem path, so it is not a scan root.
         var filesystemFolderOnlyParticipant = await UpsertEntityAsync(
             dataAccessLayer,
             new EntityId("88888888-8888-8888-8888-888888888888"),
             $$"""
             {
               "entity-id": "88888888-8888-8888-8888-888888888888",
-              "entity-types": ["entity", "filesystem-folder"],
+              "entity-types": ["entity", "task"],
               "names": [
                 ["filesystem-folders", "current-profile-folder"],
                 ["computer-user-profiles", "users", "username", "test-user", "computers", "hostname", "test-computer"]
-              ],
-              "path": "{{EscapeForJsonString(folderRoot)}}"
+              ]
             }
             """,
             concurrencyTag: null);
@@ -123,7 +504,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repositoryPath = Path.GetFullPath(Path.Combine(currentProfileRoot, "repo-drive-scan"));
         InitializeGitRepository(repositoryPath, "https://example.com/drive.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             currentProfileRoot,
@@ -147,7 +528,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var rootRepoPath = Path.GetFullPath(Path.Combine(scanRoot, "root-repo"));
         InitializeGitRepository(rootRepoPath, "https://example.com/root.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -171,7 +552,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(rootRepoPath, "https://example.com/root.git");
         AddLinkedWorktree(rootRepoPath, "linked-wt", linkedWorktreePath);
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -198,7 +579,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(rootRepoPath, "https://example.com/outside.git");
         AddLinkedWorktree(rootRepoPath, "outside-wt", linkedWorktreePath);
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -222,7 +603,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(rootRepoPath, "https://example.com/outside-owning.git");
         AddLinkedWorktree(rootRepoPath, "outside-owning-wt", linkedWorktreePath);
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -247,7 +628,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(rootRepoPath, "https://example.com/dedup.git");
         AddLinkedWorktree(rootRepoPath, "linked-inside", linkedWorktreePath);
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -275,7 +656,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(rootRepoPath, "https://example.com/norm.git");
         AddLinkedWorktree(rootRepoPath, "norm-linked", linkedWorktreePath);
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -301,7 +682,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(includedRepoPath, "https://example.com/included.git");
         InitializeGitRepository(excludedRepoPath, "https://example.com/excluded.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var excludesJson = JsonSerializer.Serialize(new[] { excludedDirectory });
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
@@ -327,7 +708,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Environment.SetEnvironmentVariable(variableName, scanRoot);
         try
         {
-            var dataAccessLayer = new InMemoryDataAccessLayer();
+            var dataAccessLayer = await CreateDataAccessLayerAsync();
             var context = await CreateExecutionContextAsync(
                 dataAccessLayer,
                 "%" + variableName + "%",
@@ -355,7 +736,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Environment.SetEnvironmentVariable(variableName, homeDirectory);
         try
         {
-            var dataAccessLayer = new InMemoryDataAccessLayer();
+            var dataAccessLayer = await CreateDataAccessLayerAsync();
             // Point currentProfileRoot at the env-var reference so the profile's home-directory
             // is stored as "%VAR%" (not the expanded path).
             var context = await CreateExecutionContextAsync(
@@ -394,7 +775,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Environment.SetEnvironmentVariable(variableName, excludedDirectory);
         try
         {
-            var dataAccessLayer = new InMemoryDataAccessLayer();
+            var dataAccessLayer = await CreateDataAccessLayerAsync();
             var excludesJson = JsonSerializer.Serialize(new[] { "%" + variableName + "%" });
             var context = await CreateExecutionContextAsync(
                 dataAccessLayer,
@@ -435,7 +816,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Environment.SetEnvironmentVariable("TMP", fakeTempDirectory);
         try
         {
-            var dataAccessLayer = new InMemoryDataAccessLayer();
+            var dataAccessLayer = await CreateDataAccessLayerAsync();
             // Pass toolExcludesJson: null so the tool entity has no `excludes` property and
             // the in-code DefaultExcludes ([%TEMP%]) is applied.
             var context = await CreateExecutionContextAsync(
@@ -466,7 +847,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var excludedRepoPath = Path.GetFullPath(Path.Combine(scanRoot, "exact-repo"));
         InitializeGitRepository(excludedRepoPath, "https://example.com/at-root.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var excludesJson = JsonSerializer.Serialize(new[] { excludedRepoPath });
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
@@ -485,6 +866,19 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(worktreePath)!);
         using var repository = new Repository(rootRepoPath);
         repository.Worktrees.Add(worktreeName, worktreePath, isLocked: false);
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Phantom.Workspaces.slnx")))
+                return directory.FullName;
+            directory = directory.Parent;
+        }
+
+        throw new InvalidOperationException("The owning checkout was not found for the Git scan fixture.");
     }
 
     public void Dispose()
@@ -690,6 +1084,9 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         return getResult.Batches.SelectMany(static batch => batch.Entities).FirstOrDefault();
     }
 
+    private static async Task<IDataAccessLayer> CreateDataAccessLayerAsync()
+        => (await ValidatingEntitySeedFixture.CreateAsync()).DataAccessLayer;
+
     private static async Task<EntitySnapshot> UpsertEntityAsync(
         IDataAccessLayer dataAccessLayer,
         EntityId entityId,
@@ -754,7 +1151,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Directory.CreateDirectory(Path.Combine(invalidRepoPath, ".git"));
 
         var logger = new TestLogger<GitWorkspaceScanTool>();
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             this.temporaryRootPath,
@@ -776,7 +1173,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Directory.CreateDirectory(scanRoot);
 
         var logger = new TestLogger<GitWorkspaceScanTool>();
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -801,7 +1198,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(repoPath, "https://example.com/debug.git");
 
         var logger = new TestLogger<GitWorkspaceScanTool>();
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -828,7 +1225,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(repoPath2, "https://example.com/two.git");
 
         var logger = new TestLogger<GitWorkspaceScanTool>();
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -853,7 +1250,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repoPath = Path.GetFullPath(Path.Combine(scanRoot, "my-repo"));
         InitializeGitRepository(repoPath, "https://example.com/preserve-display.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -898,7 +1295,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repoPath = Path.GetFullPath(Path.Combine(scanRoot, "my-repo"));
         InitializeGitRepository(repoPath, "https://example.com/preserve-names.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -945,7 +1342,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repoPath = Path.GetFullPath(Path.Combine(scanRoot, "my-repo"));
         InitializeGitRepository(repoPath, "https://example.com/update-git.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -990,7 +1387,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repoPath = Path.GetFullPath(Path.Combine(scanRoot, "my-repo"));
         InitializeGitRepository(repoPath, "https://example.com/preserve-id.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -1021,7 +1418,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repoPath = Path.GetFullPath(Path.Combine(scanRoot, "profile-id-repo"));
         InitializeGitRepository(repoPath, "https://example.com/profile-id.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -1045,7 +1442,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         var repoPath = Path.GetFullPath(Path.Combine(scanRoot, "backfill-repo"));
         InitializeGitRepository(repoPath, "https://example.com/backfill.git");
 
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -1107,7 +1504,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         Directory.CreateDirectory(scanRoot);
 
         var logger = new TestLogger<GitWorkspaceScanTool>();
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -1133,7 +1530,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(repoPath, "https://example.com/summary.git");
 
         var logger = new TestLogger<GitWorkspaceScanTool>();
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,
@@ -1160,7 +1557,7 @@ public sealed class GitWorkspaceScanToolTests : IDisposable
         InitializeGitRepository(repoPath, "https://example.com/result.git");
 
         var logger = new TestLogger<GitWorkspaceScanTool>();
-        var dataAccessLayer = new InMemoryDataAccessLayer();
+        var dataAccessLayer = await CreateDataAccessLayerAsync();
         var context = await CreateExecutionContextAsync(
             dataAccessLayer,
             scanRoot,

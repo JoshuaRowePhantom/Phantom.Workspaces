@@ -1,12 +1,11 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
-using Phantom.Workspaces.Agent.Gui.ViewModels.DocumentModels;
 
 namespace Phantom.Workspaces.Agent.Gui.ViewModels.Visualization;
 
 /// <summary>
 /// Produces visualizations for Phantom.Workspaces embedded tools and filesystem MCP tools.
-/// Recognizes well-known tool names and produces concise label + optional body summaries.
+/// Recognizes well-known tool names and produces concise call summaries.
 /// </summary>
 public sealed class WorkspaceVisualizerFactory : IToolVisualizerFactory
 {
@@ -32,25 +31,14 @@ public sealed class WorkspaceVisualizerFactory : IToolVisualizerFactory
         {
             FunctionCallContent call when WorkspaceToolNames.Contains(call.Name ?? string.Empty)
                 => VisualizeCall(call),
-            FunctionResultContent result when IsWorkspaceCallId(result.CallId)
-                => VisualizeResult(result),
             _ => null,
         };
     }
-
-    private static bool IsWorkspaceCallId(string? callId)
-        => callId is not null;
 
     private static object? VisualizeCall(FunctionCallContent call)
     {
         var label = BuildCallLabel(call);
         return new Summary(label, null);
-    }
-
-    private static object? VisualizeResult(FunctionResultContent result)
-    {
-        var body = BuildResultBody(result.Result);
-        return new Summary($"result: {result.CallId}", body);
     }
 
     private static string BuildCallLabel(FunctionCallContent call)
@@ -74,17 +62,6 @@ public sealed class WorkspaceVisualizerFactory : IToolVisualizerFactory
         }
 
         return $"{call.Name}";
-    }
-
-    private static string? BuildResultBody(object? result)
-    {
-        if (result is null) return null;
-        return result switch
-        {
-            string text => ChatOutputHtmlRenderer.HtmlEscape(text),
-            JsonElement element => ChatOutputHtmlRenderer.HtmlEscape(element.ToString()),
-            _ => ChatOutputHtmlRenderer.HtmlEscape(result.ToString() ?? string.Empty),
-        };
     }
 
     private static bool TryGetStringArg(IDictionary<string, object?> args, string key, out string? value)

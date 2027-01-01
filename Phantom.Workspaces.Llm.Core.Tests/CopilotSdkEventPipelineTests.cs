@@ -15,6 +15,54 @@ namespace Phantom.Workspaces.Llm.Core.Tests;
 
 public sealed class CopilotSdkEventPipelineTests
 {
+    [Fact]
+    public async Task DispatchAsync_CancelledSubagentCompletedEvent_DoesNotSetSucceeded()
+    {
+        var factory = new FakeRunningAgentChatFactory();
+        var (router, _) = CreateRouter(factory);
+        await DispatchAsync(router, StartedEvent("agent"));
+        var chat = factory.CreatedLease!.LocalAgentChat!;
+        var receiver = (CopilotSubAgentChatClient)chat.GetService(typeof(ICopilotSubAgentReceiver))!;
+        var completion = CompletedEvent("agent");
+        completion.Data.Cancelled = true;
+        await DispatchAsync(router, completion);
+        Assert.Equal(AgentChatCompletionState.Failed, chat.CompletionState);
+        await chat.WaitForLifecyclePersistenceAsync();
+        Assert.Equal("cancelled", (await factory.Store.RestoreAsync(new() { AgentSessionId = chat.AgentSessionId }))!.Value.SubAgentLifecycleState);
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var _ in receiver.GetStreamingResponseAsync([])) { }
+        });
+        Assert.Contains("cancelled", error.Message);
+        await router.TerminalizeRemainingChildrenAsync(new OperationCanceledException());
+        await DispatchAsync(router, completion);
+        Assert.Equal(AgentChatCompletionState.Failed, chat.CompletionState);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_BackgroundDispatchReturnAndAssistantIdle_PreservesExecutingChild()
+    {
+        var factory = new FakeRunningAgentChatFactory();
+        var (router, _) = CreateRouter(factory);
+        var started = StartedEvent("agent");
+        started.Data.ExecutionMode = "background";
+        await DispatchAsync(router, started);
+        var chat = factory.CreatedLease!.LocalAgentChat!;
+        var receiver = (CopilotSubAgentChatClient)chat.GetService(typeof(ICopilotSubAgentReceiver))!;
+        await DispatchAsync(router, SessionEvent.FromJson("""
+            {"type":"tool.execution_complete","id":"11111111-1111-1111-1111-111111111111",
+             "timestamp":"2026-01-01T00:00:00Z","data":{"toolCallId":"call-1","success":true,"result":{"content":"Dispatched"}}}
+            """));
+        await DispatchAsync(router, SessionEvent.FromJson("""
+            {"type":"assistant.idle","id":"22222222-2222-2222-2222-222222222222",
+             "timestamp":"2026-01-01T00:00:01Z","data":{}}
+            """));
+        Assert.Equal(AgentChatCompletionState.Running, chat.CompletionState);
+        Assert.False(receiver.BeginInvocation());
+        await DispatchAsync(router, CompletedEvent("agent"));
+        Assert.Equal(AgentChatCompletionState.Succeeded, chat.CompletionState);
+    }
+
     private static (CopilotSubAgentRouter router, Channel<ChatResponseUpdate> channel)
         CreateRouter(
             FakeRunningAgentChatFactory? factory = null,
@@ -225,10 +273,10 @@ public sealed class CopilotSdkEventPipelineTests
         // Start sub-agent
         await DispatchAsync(router, StartedEvent("agent-1"));
         var lease = factory.CreatedLease!;
-        var receiver = (CopilotSubAgentChatClient)lease.AgentChat.GetService(typeof(ICopilotSubAgentReceiver))!;
+        var receiver = (CopilotSubAgentChatClient)lease.LocalAgentChat.GetService(typeof(ICopilotSubAgentReceiver))!;
 
         // Verify initial state is Running
-        Assert.Equal(AgentChatCompletionState.Running, lease.AgentChat.CompletionState);
+        Assert.Equal(AgentChatCompletionState.Running, lease.LocalAgentChat.CompletionState);
 
         // Start consuming the stream in the background
         var streamTask = Task.Run(async () =>
@@ -244,7 +292,7 @@ public sealed class CopilotSdkEventPipelineTests
         await streamTask;
 
         // Verify completion state is now Succeeded
-        Assert.Equal(AgentChatCompletionState.Succeeded, lease.AgentChat.CompletionState);
+        Assert.Equal(AgentChatCompletionState.Succeeded, lease.LocalAgentChat.CompletionState);
     }
 
     [Fact]
@@ -257,10 +305,10 @@ public sealed class CopilotSdkEventPipelineTests
         // Start sub-agent
         await DispatchAsync(router, StartedEvent("agent-1"));
         var lease = factory.CreatedLease!;
-        var receiver = (CopilotSubAgentChatClient)lease.AgentChat.GetService(typeof(ICopilotSubAgentReceiver))!;
+        var receiver = (CopilotSubAgentChatClient)lease.LocalAgentChat.GetService(typeof(ICopilotSubAgentReceiver))!;
 
         // Verify initial state is Running
-        Assert.Equal(AgentChatCompletionState.Running, lease.AgentChat.CompletionState);
+        Assert.Equal(AgentChatCompletionState.Running, lease.LocalAgentChat.CompletionState);
 
         // Start consuming the stream in the background
         var streamTask = Task.Run(async () =>
@@ -283,7 +331,7 @@ public sealed class CopilotSdkEventPipelineTests
         await streamTask;
 
         // Verify completion state is now Failed
-        Assert.Equal(AgentChatCompletionState.Failed, lease.AgentChat.CompletionState);
+        Assert.Equal(AgentChatCompletionState.Failed, lease.LocalAgentChat.CompletionState);
     }
 
     [Fact]
@@ -298,13 +346,13 @@ public sealed class CopilotSdkEventPipelineTests
         var lease = factory.CreatedLease!;
 
         // Verify initial state is Running
-        Assert.Equal(AgentChatCompletionState.Running, lease.AgentChat.CompletionState);
+        Assert.Equal(AgentChatCompletionState.Running, lease.LocalAgentChat.CompletionState);
 
         // Dispose remaining leases (simulating turn cleanup)
         await router.DisposeRemainingLeasesAsync();
 
         // Verify completion state is now Failed
-        Assert.Equal(AgentChatCompletionState.Failed, lease.AgentChat.CompletionState);
+        Assert.Equal(AgentChatCompletionState.Failed, lease.LocalAgentChat.CompletionState);
         Assert.True(factory.LeaseDisposed);
     }
 
@@ -355,7 +403,7 @@ public sealed class CopilotSdkEventPipelineTests
         // Start sub-agent
         await DispatchAsync(router, StartedEvent("agent-1"));
         var lease = factory.CreatedLease!;
-        var agentChat = lease.AgentChat;
+        var agentChat = lease.LocalAgentChat;
 
         // Simulate consuming the stream (to make the agent "idle" in terms of no running items)
         var receiver = (CopilotSubAgentChatClient)agentChat.GetService(typeof(ICopilotSubAgentReceiver))!;
@@ -389,6 +437,7 @@ public sealed class CopilotSdkEventPipelineTests
     private sealed class FakeRunningAgentChatFactory : IRunningAgentChatFactory
     {
         private readonly InMemoryAgentPersistenceStore _store = new();
+        public InMemoryAgentPersistenceStore Store => this._store;
 
         public RunningAgentChatLease? CreatedLease { get; private set; }
         public bool LeaseDisposed { get; private set; }
@@ -497,13 +546,13 @@ public sealed class CopilotSdkEventPipelineTests
             AgentServices = new AgentServices { RunningAgentChatFactory = factory },
         });
 
-        await parent.WaitForRestoredSubAgentsMarkedTerminalAsync();
+        await parent.RestoreCompleted;
 
         Assert.Equal(childIds.Length, parent.SubAgents.Count);
         foreach (var stub in parent.SubAgents.Cast<SubAgent>())
         {
             await using var lease = await stub.AcquireLeaseAsync();
-            Assert.Equal(AgentChatCompletionState.Succeeded, lease.AgentChat.CompletionState);
+            Assert.Equal(AgentChatCompletionState.Succeeded, lease.LocalAgentChat.CompletionState);
         }
     }
 
@@ -564,14 +613,14 @@ public sealed class CopilotSdkEventPipelineTests
             AgentServices = new AgentServices { RunningAgentChatFactory = factory },
         });
 
-        await parent.WaitForRestoredSubAgentsMarkedTerminalAsync();
+        await parent.RestoreCompleted;
 
         var stub = Assert.IsType<SubAgent>(Assert.Single(parent.SubAgents));
         await using var lease = await stub.AcquireLeaseAsync();
 
         // The card's ago-label reads LastUpdatedAt through this chain — it must show the
         // persisted time, not the reload time. And the running marker must clear (#1128).
-        Assert.Equal(childPersistedTime, lease.AgentChat.LastUpdatedAt);
-        Assert.Equal(AgentChatCompletionState.Succeeded, lease.AgentChat.CompletionState);
+        Assert.Equal(childPersistedTime, lease.LocalAgentChat.LastUpdatedAt);
+        Assert.Equal(AgentChatCompletionState.Succeeded, lease.LocalAgentChat.CompletionState);
     }
 }

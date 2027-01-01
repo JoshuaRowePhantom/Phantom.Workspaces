@@ -1,0 +1,28 @@
+<Project>
+  <PropertyGroup>
+    <_CopilotWrapperLeaseTaskDirectory>$(MSBuildThisFileDirectory)obj\copilot-lease-task\</_CopilotWrapperLeaseTaskDirectory>
+    <_CopilotWrapperLeaseTaskAssembly>$(_CopilotWrapperLeaseTaskDirectory)CopilotWrapperLeaseTask.dll</_CopilotWrapperLeaseTaskAssembly>
+    <_CopilotWrapperSharedRuntimeDirectory>$([System.IO.Path]::Combine('$(MSBuildToolsPath)', '..', '..', 'shared'))</_CopilotWrapperSharedRuntimeDirectory>
+    <_CopilotWrapperLeaseRuntimeDirectory>$([System.IO.Path]::Combine('$(_CopilotWrapperSharedRuntimeDirectory)', 'Microsoft.NETCore.App', '$([System.Environment]::Version.ToString())'))$([System.IO.Path]::DirectorySeparatorChar)</_CopilotWrapperLeaseRuntimeDirectory>
+  </PropertyGroup>
+  <!-- Bootstrap only the build task from shared BCL source, never a production
+       reference to the test utilities and never an inline task's netstandard2 shim. -->
+  <Target Name="CompileCopilotWrapperLeaseTask"
+          BeforeTargets="PrepareCopilotWrapperTestPrerequisite;ValidatePreparedCopilotPayload"
+          Inputs="$(MSBuildThisFileDirectory)CopilotWrapperPrerequisiteLeaseTask.cs;$(MSBuildThisFileDirectory)..\Phantom.Workspaces.Testing.Storage\TestStorageBroker.cs;$(MSBuildThisFileFullPath)"
+          Outputs="$(_CopilotWrapperLeaseTaskAssembly)">
+    <MakeDir Directories="$(_CopilotWrapperLeaseTaskDirectory)" />
+    <ItemGroup>
+      <_CopilotWrapperLeaseFrameworkAssembly Include="System.Private.CoreLib;System.Runtime;System.Collections.Concurrent;System.Collections;System.Linq;System.Security.Cryptography;System.Diagnostics.Process;System.ComponentModel.Primitives;System.Runtime.InteropServices;System.Console;netstandard" />
+      <_CopilotWrapperLeaseReference Include="@(_CopilotWrapperLeaseFrameworkAssembly->'$(_CopilotWrapperLeaseRuntimeDirectory)%(Identity).dll')" />
+      <_CopilotWrapperLeaseReference Include="$(MSBuildToolsPath)\Microsoft.Build.Framework.dll;$(MSBuildToolsPath)\Microsoft.Build.Utilities.Core.dll" />
+    </ItemGroup>
+    <Csc Sources="$(MSBuildThisFileDirectory)CopilotWrapperPrerequisiteLeaseTask.cs;$(MSBuildThisFileDirectory)..\Phantom.Workspaces.Testing.Storage\TestStorageBroker.cs"
+         References="@(_CopilotWrapperLeaseReference)"
+         OutputAssembly="$(_CopilotWrapperLeaseTaskAssembly)"
+         TargetType="Library" NoStandardLib="true" NoConfig="true"
+         Nullable="enable" Deterministic="true" UseSharedCompilation="false" />
+  </Target>
+  <UsingTask TaskName="HoldCopilotWrapperPrerequisiteLease"
+             AssemblyFile="$(_CopilotWrapperLeaseTaskAssembly)" />
+</Project>

@@ -36,11 +36,11 @@
     "parameters": {
       "type": "object",
       "additionalProperties": true,
-      "description": "Parameter schema for configuring the agent's behavior. Parameters may be referenced within the manifest using {{paramName}} notation."
+      "description": "Parameter schema for configuring the agent's behavior. Parameters may be referenced within the manifest using {{paramName}} notation. Each parameter carries a 'kind' hint (e.g. 'string', 'directory'). NEW (#1434, per-component-executor-binding): a parameter of kind 'executor' lets the user pick, at launch, which executor a 'parameter'-strategy executor resource resolves to; its disambiguated selection is recorded in the session's typed 'parameter-selections' map (string -> JSON), a sibling of the string->string 'parameter-values' text-templating map."
     },
     "resources": {
       "type": "array",
-      "description": "Resources required by the agent, such as tools and models. Tool resources are resolved at runtime based on the execution context (user, machine, workspace).",
+      "description": "Resources required by the agent, such as tools, models, and executors. Tool resources are resolved at runtime based on the execution context (user, machine, workspace).",
       "items": {
         "anyOf": [
           {
@@ -48,6 +48,9 @@
           },
           {
             "$ref": "#/$defs/modelResource"
+          },
+          {
+            "$ref": "#/$defs/executorResource"
           }
         ]
       }
@@ -56,7 +59,17 @@
   "$defs": {
     "toolResource": {
       "type": "object",
-      "description": "A reference to a tool that is resolved at runtime. 'id' selects the resolution strategy and 'name' identifies the specific resource.",
+      "description": "A toolset-selection reference, not a callable-function parameter schema. 'id' selects the resolution strategy and 'name' identifies the resource within it. The seven baseline fixed names are web_search, web_request, web, filesystem, workspace-entity, workspace-gui, current-session. The first four are core-default toolsets; application host composition provides entity tools with data access, workspace-gui with a GUI context provider, and current-session with data access and session context. Direct agent-session additionally requires a running-chat factory and populated parent chat reference; it is not a baseline fixed name. Unknown custom ids/names remain valid and require caller-supplied resolvers/mappings. Schema validity does not promise host resolution. MCP entity resolution is separate from direct kind mcp. For configured filesystem or chat-history persistence use template.tools; fixed resource options are not forwarded.",
+      "examples": [
+        { "kind": "tool", "id": "fixed", "name": "web_search" },
+        { "kind": "tool", "id": "fixed", "name": "web_request" },
+        { "kind": "tool", "id": "fixed", "name": "web" },
+        { "kind": "tool", "id": "fixed", "name": "filesystem" },
+        { "kind": "tool", "id": "fixed", "name": "workspace-entity" },
+        { "kind": "tool", "id": "fixed", "name": "workspace-gui" },
+        { "kind": "tool", "id": "fixed", "name": "current-session" },
+        { "kind": "tool", "id": "mcp-server-entity", "name": "github" }
+      ],
       "additionalProperties": true,
       "required": [
         "kind",
@@ -71,18 +84,47 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "Tool resource type that selects how the tool is resolved. Common values: 'mcp-server-entity' (resolve an mcp-server entity by name), 'fixed' (resolve a built-in toolset by name)."
+          "description": "Exact resolution strategy identifier. Baseline strategies: 'mcp-server-entity' resolves an MCP-server entity by entity name; 'fixed' resolves the supplied exact (id,name) mapping. Custom strategies remain open. An unresolved resource retains a placeholder and diagnostic while the remaining tools load; it does not fail the whole session."
         },
         "name": {
           "type": "string",
           "minLength": 1,
-          "description": "Tool resource name. For 'mcp-server-entity' type, this is the mcp-server entity name (e.g., 'github'). For 'fixed' type, this is the built-in toolset name (e.g., 'workspace-entity', 'filesystem')."
+          "description": "Tool resource name. For 'fixed' type, this is the built-in toolset name (e.g., 'workspace-entity', 'filesystem'). For 'mcp-server-entity' type, this value is appended to each MCP-server search prefix, in priority order, to form a candidate entity name; the first existing entity that has an 'mcp-server' property wins. Search prefixes, highest priority first: the machine profile 'computer-user-profiles/users/username/<user>/computers/hostname/<host>/copilot/mcp-servers', then '${USER}/mcp-servers', then 'defaults/mcp-servers'. The mcp-server entity must therefore be named with this value as its final name component under one of those prefixes (e.g. 'defaults/mcp-servers/github'). Resolution keys off the entity name, not the mcp-server 'serverName' field."
         },
         "options": {
           "type": "object",
           "additionalProperties": true,
-          "description": "Tool-specific configuration options. The structure depends on the tool type."
+          "description": "Extension options. Baseline fixed and mcp-server-entity resolvers do not consume these: resource options are not forwarded to the resolved tool, including connection. Use template.tools for configured filesystem or chat-history selections. Custom strategies may define their own options."
+        },
+        "executor": {
+          "type": "string",
+          "minLength": 1,
+          "description": "NEW (#1433, per-component-executor-binding). Optional name of the 'executor' resource this tool binds to. Unset inherits the session's overall executor (the local orchestrator, '.'). Never emit 'executor':'local'."
         }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["id", "name"],
+            "properties": {
+              "id": { "const": "fixed" },
+              "name": { "enum": ["web_search", "web_request", "web", "filesystem", "workspace-entity", "workspace-gui", "current-session"] }
+            }
+          },
+          "then": { "$ref": "#/$defs/fixedBuiltinResource" }
+        }
+      ]
+    },
+    "fixedBuiltinResource": {
+      "type": "object",
+      "description": "Baseline fixed selection contract; validates metadata only, never fabricates configuration forwarding. Fixed filesystem uses its mapped tool configuration (in-memory by default). The registered direct agent-session kind and proposed unregistered shell are not baseline fixed names.",
+      "required": ["kind", "id", "name"],
+      "properties": {
+        "kind": { "const": "tool" },
+        "id": { "const": "fixed" },
+        "name": { "enum": ["web_search", "web_request", "web", "filesystem", "workspace-entity", "workspace-gui", "current-session"] },
+        "options": { "type": "object", "additionalProperties": true },
+        "executor": { "type": "string", "minLength": 1 }
       }
     },
     "modelResource": {
@@ -111,6 +153,47 @@
           "type": "object",
           "additionalProperties": true,
           "description": "Model-specific configuration options."
+        },
+        "executor": {
+          "type": "string",
+          "minLength": 1,
+          "description": "NEW (#1433, per-component-executor-binding). Optional name of the 'executor' resource this model binds to. For the model, an executor NAME is also authored under the SDK-specific 'model.options.executor' key. Unset inherits the session's overall executor ('.')."
+        }
+      }
+    },
+    "executorResource": {
+      "type": "object",
+      "description": "NEW (#1433, per-component-executor-binding). A named executor resource. 'id' selects the resolution strategy and 'name' is referenced by 'executor' fields on tools and models. An executor resolves to a transport CONNECTION-DESCRIPTOR (the same type-discriminated JSON already consumed by ITransportFactory.ConnectToAsync: 'local', 'user-computer-profile', 'http', 'reverse-http', ...). There is NO parallel executor schema.",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "id",
+        "name"
+      ],
+      "properties": {
+        "kind": {
+          "const": "executor",
+          "description": "Resource kind discriminator. Always 'executor' for executor resources."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Convenience resolution strategy: 'local', 'parameter' (bind to an 'executor' launch parameter), 'user-computer-profile-entity' (fixed profile entity-id), 'trust-profile' (fixed trust-profile), or 'connection-descriptor' (a raw escape hatch carrying an inline connection-descriptor used verbatim). The 'connection-descriptor' strategy is what makes the model open-endedly extensible with no schema change."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Executor name, referenced by the 'executor' field on tools and models."
+        },
+        "options": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Simple string inputs for the convenience strategies: the parameter name for 'parameter'; the fixed entity-id for 'user-computer-profile-entity'; the trust-profile name for 'trust-profile'."
+        },
+        "connection-descriptor": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "NEW. Inline transport connection-descriptor used verbatim by the 'connection-descriptor' strategy. No bespoke executor schema is introduced; this is the same shape ITransportFactory.ConnectToAsync consumes."
         }
       }
     }

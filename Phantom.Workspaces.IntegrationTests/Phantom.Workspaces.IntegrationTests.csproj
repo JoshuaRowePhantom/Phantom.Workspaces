@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
     <PackageReference Include="coverlet.collector" />
     <PackageReference Include="Microsoft.DevTunnels.Management" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
@@ -27,6 +28,7 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="..\Phantom.Workspaces.Testing\Xunit3StorageTestFramework.cs" Link="Infrastructure\StorageTestFramework.cs" />
   </ItemGroup>
 
 </Project>

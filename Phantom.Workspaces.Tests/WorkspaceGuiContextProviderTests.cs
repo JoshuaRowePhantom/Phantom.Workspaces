@@ -13,17 +13,80 @@ using global::Dock.Model.Core;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Phantom.Workspaces.Data;
+using Phantom.Workspaces.Agent.Gui;
+using Phantom.Workspaces.Services;
 using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Llm.Echo;
 using Phantom.Workspaces.Llm.Shell;
+using Phantom.Workspaces.Tools;
 using Phantom.Workspaces.ViewModels;
 
 using Phantom.Workspaces.Testing.Gui;
 
 namespace Phantom.Workspaces.Tests;
 
-public sealed class WorkspaceGuiContextProviderTests
+public sealed class WorkspaceGuiContextProviderTests : MainGuiTest
 {
+    [AvaloniaFact]
+    public async Task TabClose_OwnExecutingSessionTerminateSelected_CompletesWithoutSelfDrain()
+    {
+        var client = new SelfClosingChatClient();
+        await using var factory = new AgentChatFactory(new InMemoryAgentPersistenceStore(),
+            new AgentServices { ChatClientOverride = client }, TaskScheduler.FromCurrentSynchronizationContext());
+        var table = new Services.RunningAgentChatTable(factory);
+        var services = new ApplicationServices(table, new AgentPersistenceStoreCache(),
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            Moq.Mock.Of<Phantom.Workspaces.Llm.Interfaces.Access.IAccessBroker>());
+        await using var main = MainWindowIntegrationTests.CreateTestMainWindowViewModel(applicationServices: services);
+        await main.InitializeAsync();
+        var lease = await table.AcquireAsync(new Services.AcquireAgentChatRequest
+        {
+            AgentSessionId = new Llm.Interfaces.AgentSessionId("self-close"),
+            AgentDefinition = AgentDefinitionLoader.LoadAgentFromJson("""
+                {"kind":"prompt","name":"self-close","model":{"id":"echo","provider":"echo","apiType":"Echo"},"tools":[]}
+                """),
+        });
+        var logger = new ObservableLoggerFactory();
+        var tab = new AgentSessionWorkspaceTabViewModel { Id = "self-close", Title = "Self close", AgentSessionId = "self-close" };
+        tab.SetLease(lease);
+        tab.SetReady(new Agent.Gui.ViewModels.AgentViewModel(lease.AgentChat, "Self close", "", logger, TaskScheduler.Default), logger);
+        await main.OpenTabAsync(tab);
+        main.AgentSessionCloseDecisionProvider = new TerminateCloseDecision();
+        var tool = await GetToolAsync(main, "tab_close");
+        client.Close = async () => await tool.InvokeAsync(
+            new AIFunctionArguments(new Dictionary<string, object?> { ["tab_id"] = JsonSerializer.SerializeToElement(tab.Id) }), CancellationToken.None);
+        lease.LocalAgentChat.EnqueueUserMessage("close yourself");
+        var result = Assert.IsType<JsonElement>(await client.Closed.Task);
+        Assert.True(result.GetProperty("closed").GetBoolean());
+        Assert.DoesNotContain(tab, main.WorkspacePanes.SelectMany(p => p.Tabs));
+        Assert.Empty(table.RunningSessions);
+    }
+
+    private sealed class TerminateCloseDecision : IAgentSessionCloseDecisionProvider
+    {
+        public Task<AgentSessionCloseDecision> ChooseAsync(string name, CancellationToken ct)
+            => Task.FromResult(AgentSessionCloseDecision.Terminate);
+    }
+
+    private sealed class SelfClosingChatClient : IChatClient
+    {
+        internal Func<Task<object?>>? Close { get; set; }
+        internal TaskCompletionSource<object?> Closed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var result = await this.Close!();
+            this.Closed.TrySetResult(result);
+            yield break;
+        }
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public object? GetService(Type type, object? key = null) => null;
+        public void Dispose() { }
+    }
+
     [AvaloniaFact(Timeout = 15_000)]
     public async Task WorkspaceList_ReturnsAllWorkspacePanes_WithCorrectIsSelectedFlag()
     {
@@ -108,16 +171,30 @@ public sealed class WorkspaceGuiContextProviderTests
         await viewModel.OpenTabAsync(tabA);
         await viewModel.OpenTabAsync(tabB); // tabB is active after opening
 
-        // Yield to ensure activation state propagates through the Dock layout manager
-        await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
-
         var tool = await GetToolAsync(viewModel, "tab_list");
-        var result = await tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>()), CancellationToken.None);
 
-        var resultJson = Assert.IsType<JsonElement>(result);
-        var tabs = resultJson.EnumerateArray().ToList();
+        // Under CI load a single Background yield is not always enough for the Dock
+        // layout manager to finish propagating the active-tab change. Bounded-poll the
+        // dispatcher, re-reading activation via tab_list until tabB reports active. The
+        // AvaloniaFact Timeout provides the overall safety bound.
+        List<JsonElement> tabs = new();
+        JsonElement listedTabB = default;
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            // Pump the dispatcher so pending Dock layout activation work runs.
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
 
-        var listedTabB = Assert.Single(tabs, t => t.GetProperty("tab_id").GetString() == "active-tab-b");
+            var result = await tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>()), CancellationToken.None);
+            var resultJson = Assert.IsType<JsonElement>(result);
+            tabs = resultJson.EnumerateArray().ToList();
+
+            listedTabB = Assert.Single(tabs, t => t.GetProperty("tab_id").GetString() == "active-tab-b");
+            if (listedTabB.GetProperty("is_active").GetBoolean())
+            {
+                break;
+            }
+        }
+
         Assert.True(listedTabB.GetProperty("is_active").GetBoolean());
 
         var listedTabA = Assert.Single(tabs, t => t.GetProperty("tab_id").GetString() == "active-tab-a");
@@ -607,29 +684,20 @@ public sealed class WorkspaceGuiContextProviderTests
         }
 
         var namesArray = profileData.GetProperty("names");
-        var primaryName = namesArray[0];
-        var nameParts = primaryName.EnumerateArray()
+        var profileName = new EntityName(namesArray[0].EnumerateArray()
             .Where(e => e.ValueKind == JsonValueKind.String)
             .Select(e => e.GetString()!)
-            .ToArray();
-
-        string? userSegment = null;
-        for (int i = 0; i < nameParts.Length - 1; i++)
-        {
-            if (nameParts[i] == "username")
-            {
-                userSegment = nameParts[i + 1];
-                break;
-            }
-        }
-        Assert.NotNull(userSegment);
+            .ToArray());
+        var tunnelName = VsCodeTunnelEntityNaming.BuildTunnelName(profileName);
 
         var tunnelId = new EntityId(Guid.NewGuid());
         var tunnelData = new JsonObject
         {
             ["entity-id"] = tunnelId.Value.ToString(),
             ["entity-types"] = new JsonArray("entity", "vscode-tunnel"),
-            ["names"] = new JsonArray(new JsonArray(userSegment, "vscode-tunnel")),
+            ["names"] = new JsonArray(new JsonArray(tunnelName.Components
+                .Select(static component => JsonValue.Create(component))
+                .ToArray())),
             ["display-name"] = new JsonObject { ["default"] = "invoke-shortcut-tunnel" },
             ["tunnel-name"] = "invoke-shortcut-tunnel",
             ["tunnel-url"] = "https://vscode.dev/tunnel/invoke-shortcut-tunnel",
@@ -1310,7 +1378,7 @@ public sealed class WorkspaceGuiContextProviderTests
         Assert.True(resultJson.TryGetProperty("error", out _));
     }
 
-    private static async Task<AIFunction> GetToolAsync(MainWindowViewModel viewModel, string toolName)
+    internal static async Task<AIFunction> GetToolAsync(MainWindowViewModel viewModel, string toolName)
     {
         var context = new WorkspaceGuiContext
         {
