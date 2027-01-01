@@ -47,7 +47,7 @@ param(
     [Parameter()]
     [switch] $SkipSdkStartupSmoke,
     [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY,
-    [string] $SdkStorageScenario = 'sdk-smoke'
+    [object] $ParentScope
 )
 
 $ErrorActionPreference = 'Stop'
@@ -246,8 +246,10 @@ if (-not $SkipStartupSmoke -and -not $SkipSdkStartupSmoke)
         Join-Path ([Environment]::GetFolderPath('UserProfile')) '.nuget\packages'
     }
     $packages = [IO.Path]::GetFullPath($packages, (Get-Location).ProviderPath)
+    $scenario = if ($null -ne $ParentScope -or $env:PHANTOM_TEST_STORAGE_SCOPE) { 'smoke' } else { 'sdk-smoke' }
     & (Join-Path $repositoryRoot 'scripts\Invoke-TestStorageScenario.ps1') `
-        -RepositoryRoot $repositoryRoot -HostBinaryLocation $binary -Scenario $SdkStorageScenario -Body {
+        -RepositoryRoot $repositoryRoot -HostBinaryLocation $binary `
+        -ParentScope $ParentScope -Scenario $scenario -Body {
         param($storage)
         $artifacts = $storage.CreateDirectory('b')
         $sdkStartup = & $runBounded -FileName 'dotnet' -StorageScope $storage `

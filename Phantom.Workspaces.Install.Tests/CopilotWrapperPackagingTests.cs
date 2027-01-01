@@ -183,14 +183,16 @@ public sealed class CopilotWrapperPackagingTests
         System.IO.Compression.ZipFile.CreateFromDirectory(payload.Path, zip);
         var validation = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-CopilotRuntimeZip.ps1",
-            "-ZipPath", zip, "-RuntimeIdentifier", "win-x64", "-SkipStartupSmoke");
+            "-ZipPath", zip, "-RuntimeIdentifier", "win-x64", "-SkipStartupSmoke",
+            "-HostBinaryLocation", typeof(CopilotWrapperPackagingTests).Assembly.Location);
         Assert.Equal(0, validation.ExitCode);
         File.Delete(Path.Combine(payload.Path, "runtimes", "win-x64", "native", "copilot-runtime.exe"));
         var brokenZip = Path.Combine(archive.Path, "broken.zip");
         System.IO.Compression.ZipFile.CreateFromDirectory(payload.Path, brokenZip);
         var broken = await MxcRepositoryTestSupport.InvokePowerShellAsync(
             "packaging", "validate", "Assert-CopilotRuntimeZip.ps1",
-            "-ZipPath", brokenZip, "-RuntimeIdentifier", "win-x64", "-SkipStartupSmoke");
+            "-ZipPath", brokenZip, "-RuntimeIdentifier", "win-x64", "-SkipStartupSmoke",
+            "-HostBinaryLocation", typeof(CopilotWrapperPackagingTests).Assembly.Location);
         Assert.NotEqual(0, broken.ExitCode);
         Assert.Contains("SDK runtime wrapper missing", broken.StandardError + broken.StandardOutput);
     }
@@ -209,7 +211,8 @@ public sealed class CopilotWrapperPackagingTests
             Path.Combine(MxcRepositoryTestSupport.Root.FullName, "packaging", "validate",
                 "Assert-CopilotRuntimeZip.ps1"),
             new MxcRepositoryTestSupport.InvocationOptions { Timeout = TimeSpan.FromMinutes(3) },
-            "-ZipPath", zip, "-RuntimeIdentifier", "win-x64");
+            "-ZipPath", zip, "-RuntimeIdentifier", "win-x64",
+            "-HostBinaryLocation", typeof(CopilotWrapperPackagingTests).Assembly.Location);
 
         Assert.True(validation.ExitCode == 0,
             $"Extracted ZIP SDK startup failed.\nSTDOUT:\n{validation.StandardOutput}\nSTDERR:\n{validation.StandardError}");
