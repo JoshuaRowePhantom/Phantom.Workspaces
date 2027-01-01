@@ -438,7 +438,6 @@ try
         $cargoTargetDirectory = Join-Path $productionIntermediateDirectory 'cargo'
         $dotnetArtifactsDirectory = Join-Path $productionIntermediateDirectory 'dotnet'
         $publishDirectory = Join-Path $productionIntermediateDirectory 'publish'
-        $releaseAssetsDirectory = Join-Path $productionIntermediateDirectory 'release-assets'
         $preparedDirectory = Join-Path $stagingDirectory 'prepared'
         New-Item -ItemType Directory -Path $preparedDirectory -Force | Out-Null
 
@@ -546,25 +545,12 @@ try
                 -PayloadDirectory $publishDirectory `
                 -RuntimeIdentifier $runtimeIdentifier `
                 -ManagedOutputPath $dotnetArtifactsDirectory
-            & (Join-Path $RepositoryRoot 'packaging\zip\New-ReleaseZip.ps1') `
+            & (Join-Path $PSScriptRoot 'Test-CopilotPrerequisiteReleaseArchive.ps1') `
+                -RepositoryRoot $RepositoryRoot `
                 -PublishDirectory $publishDirectory `
-                -Version $appReleaseVersion `
-                -RuntimeIdentifier $runtimeIdentifier `
-                -OutputDirectory $releaseAssetsDirectory
-            $releaseArchiveName =
-                "Phantom.Workspaces-$appReleaseVersion-$runtimeIdentifier.zip"
-            $zipPath = Join-Path `
-                $releaseAssetsDirectory `
-                $releaseArchiveName
-            & (Join-Path $RepositoryRoot 'packaging\validate\Assert-CopilotRuntimeZip.ps1') `
-                -ZipPath $zipPath `
-                -RuntimeIdentifier $runtimeIdentifier `
-                -HostBinaryLocation (Join-Path $publishDirectory 'Phantom.Workspaces.exe')
-            & (Join-Path $RepositoryRoot 'packaging\validate\Assert-MxcRuntimeZip.ps1') `
-                -ZipPath $zipPath `
-                -RuntimeIdentifier $runtimeIdentifier `
                 -ManagedOutputPath $dotnetArtifactsDirectory `
-                -HostBinaryLocation (Join-Path $publishDirectory 'Phantom.Workspaces.exe')
+                -Version $appReleaseVersion `
+                -RuntimeIdentifier $runtimeIdentifier
         }
         finally
         {
@@ -862,7 +848,6 @@ try
         Remove-Item -LiteralPath $cargoTargetDirectory -Recurse -Force
         Remove-Item -LiteralPath $dotnetArtifactsDirectory -Recurse -Force
         Remove-Item -LiteralPath $publishDirectory -Recurse -Force
-        Remove-Item -LiteralPath $releaseAssetsDirectory -Recurse -Force
         Remove-Item -LiteralPath $productionIntermediateDirectory -Recurse -Force
 
         $cacheDirectory = Join-Path $CacheRoot $cacheKey.Substring(0, 16)
