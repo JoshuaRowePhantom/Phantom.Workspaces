@@ -26,6 +26,10 @@
     Skip launching copilot.exe --version. Set this when validating a zip whose RID differs from the
     host architecture (e.g. asserting the win-arm64 zip on an x64 runner), because the bundled
     binary cannot execute on a mismatched CPU.
+
+.PARAMETER HostBinaryLocation
+    Existing published application or test binary identifying standalone broker storage.
+    An enclosing broker scope can supply the identity instead.
 #>
 [CmdletBinding()]
 param(
@@ -37,12 +41,13 @@ param(
     [switch] $SkipStartupSmoke,
     [Parameter()]
     [switch] $SkipSdkStartupSmoke,
-    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY
+    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY,
+    [object] $ParentScope
 )
 
 $ErrorActionPreference = 'Stop'
 
-if (-not (Test-Path -LiteralPath $ZipPath))
+if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf))
 {
     throw "Release zip not found: $ZipPath"
 }
@@ -54,27 +59,24 @@ if (-not (Test-Path -LiteralPath $assertPayload))
     throw "Companion payload assertion script not found: $assertPayload"
 }
 
-$extractRoot = Join-Path $PSScriptRoot "..\..\artifacts\phantom-zip-validate-$([Guid]::NewGuid().ToString('N'))"
-
-try
-{
-    New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
-
-    Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+$repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$scenario = if ($null -ne $ParentScope -or $env:PHANTOM_TEST_STORAGE_SCOPE) {
+    'zip-c'
+} else {
+    "zip-copilot-$RuntimeIdentifier-$([IO.Path]::GetFileName($ZipPath))"
+}
+& (Join-Path $repositoryRoot 'scripts\Invoke-TestStorageScenario.ps1') `
+    -RepositoryRoot $repositoryRoot -HostBinaryLocation $HostBinaryLocation `
+    -ParentScope $ParentScope -Scenario $scenario -Body {
+    param($storage)
+    $extractRoot = $storage.GetPath('extract')
     [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $extractRoot)
 
     Write-Host "Extracted $ZipPath -> $extractRoot"
 
     & $assertPayload -PayloadDirectory $extractRoot -RuntimeIdentifier $RuntimeIdentifier `
         -SkipStartupSmoke:$SkipStartupSmoke -SkipSdkStartupSmoke:$SkipSdkStartupSmoke `
-        -HostBinaryLocation $HostBinaryLocation -SdkStorageScenario 'sdk-zip'
+        -ParentScope $storage
+}
 
-    Write-Host "Release zip runtime payload validation passed for $RuntimeIdentifier ($ZipPath)."
-}
-finally
-{
-    if (Test-Path -LiteralPath $extractRoot)
-    {
-        Remove-Item -LiteralPath $extractRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
+Write-Host "Release zip runtime payload validation passed for $RuntimeIdentifier ($ZipPath)."

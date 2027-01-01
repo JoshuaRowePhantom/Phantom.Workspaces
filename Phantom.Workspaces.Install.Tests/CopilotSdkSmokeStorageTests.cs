@@ -2,8 +2,11 @@ namespace Phantom.Workspaces.Install.Tests;
 
 public sealed class CopilotSdkSmokeStorageTests
 {
-    [Fact]
-    public async Task ProbeFailureRetainsScratch_AndSuccessfulRetryPrecleansAndRemovesIt()
+    [Theory]
+    [InlineData("loose")]
+    [InlineData("zip")]
+    [InlineData("nested")]
+    public async Task ProbeFailureRetainsScratch_AndSuccessfulRetryPrecleansAndRemovesIt(string mode)
     {
         var repository = MxcRepositoryTestSupport.Root.FullName;
         var root = Path.Combine(repository, "artifacts", $"sdk-smoke-{Guid.NewGuid():N}");
@@ -24,6 +27,7 @@ public sealed class CopilotSdkSmokeStorageTests
                 @"scripts\Import-TestStorageBroker.ps1",
                 @"scripts\Invoke-TestStorageScenario.ps1",
                 @"packaging\validate\Assert-CopilotRuntimePayload.ps1",
+                @"packaging\validate\Assert-CopilotRuntimeZip.ps1",
                 @"packaging\validate\Invoke-BoundedProcess.ps1",
             })
             {
@@ -79,7 +83,7 @@ public sealed class CopilotSdkSmokeStorageTests
                 """);
             var harness = Path.Combine(root, "harness.ps1");
             File.WriteAllText(harness, """
-                param($binary)
+                param($binary, $mode)
                 $ErrorActionPreference = 'Stop'
                 $env:TEMP = $env:TMP = $env:TMPDIR = Join-Path $PSScriptRoot 'scratch'
                 Get-ChildItem Env:PHANTOM_TEST_STORAGE_* | Remove-Item
@@ -89,10 +93,51 @@ public sealed class CopilotSdkSmokeStorageTests
                 New-Item -ItemType Directory -Path $env:NUGET_PACKAGES | Out-Null
                 Set-Content -LiteralPath (Join-Path $env:NUGET_PACKAGES 'durable') -Value 'keep'
                 $broker = & '.\scripts\Import-TestStorageBroker.ps1' -HostBinaryLocation $binary
-                $scenario = Join-Path $broker.BaseDirectory 'sdk-smoke'
+                $payload = (Resolve-Path -LiteralPath '.\payload').ProviderPath
+                $zip = Join-Path $PSScriptRoot 'payload.zip'
+                $zipScript = '.\packaging\validate\Assert-CopilotRuntimeZip.ps1'
+                $zipArguments = @{ ZipPath = $zip; RuntimeIdentifier = 'win-x64'; HostBinaryLocation = $binary }
+                $zipRole = [Phantom.Workspaces.Testing.Storage.TestStorageBroker]::ScenarioDirectoryName('zip-copilot-win-x64-payload.zip')
+                $scenario = switch ($mode) {
+                    'loose' { Join-Path $broker.BaseDirectory 'sdk-smoke' }
+                    'zip' { Join-Path $broker.BaseDirectory $zipRole }
+                    'nested' { Join-Path $broker.BaseDirectory 'parent\zip-c' }
+                }
+                $smoke = if ($mode -eq 'loose') { $scenario } else { Join-Path $scenario 'smoke' }
                 function Validate {
-                    & '.\packaging\validate\Assert-CopilotRuntimePayload.ps1' -PayloadDirectory 'payload' `
-                        -RuntimeIdentifier win-x64 -HostBinaryLocation $binary
+                    if ($mode -eq 'loose') {
+                        & '.\packaging\validate\Assert-CopilotRuntimePayload.ps1' -PayloadDirectory 'payload' `
+                            -RuntimeIdentifier win-x64 -HostBinaryLocation $binary
+                        return
+                    }
+                    [IO.File]::Delete($zip)
+                    [IO.Compression.ZipFile]::CreateFromDirectory($payload, $zip)
+                    if ($mode -eq 'zip') {
+                        & $zipScript @zipArguments
+                        return
+                    }
+                    $parent = $broker.CreateScope('parent')
+                    try {
+                        & $zipScript @zipArguments -ParentScope $parent
+                        if (!(Test-Path -LiteralPath (Join-Path $scenario 'extract\runtimes'))) { throw 'ZIP retired before parent' }
+                        if (!(Test-Path -LiteralPath (Join-Path $smoke 'tmp\receipt'))) { throw 'Smoke retired before parent' }
+                        $parent.Complete()
+                    } finally { $parent.Dispose() }
+                }
+                if ($mode -eq 'zip') {
+                    # Two identical entries make extraction fail after writing the first one.
+                    $invalid = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+                    try {
+                        [void] $invalid.CreateEntry('partial')
+                        [void] $invalid.CreateEntry('partial')
+                    } finally { $invalid.Dispose() }
+                    try {
+                        & $zipScript @zipArguments
+                        throw 'Expected an extraction failure'
+                    } catch {
+                        if ($_.Exception.InnerException -isnot [IO.IOException]) { throw }
+                    }
+                    if (!(Test-Path -LiteralPath (Join-Path $scenario 'extract\partial'))) { throw 'Missing partial extraction' }
                 }
                 New-Item -ItemType File -Path '.\payload\fail' | Out-Null
                 try {
@@ -101,18 +146,23 @@ public sealed class CopilotSdkSmokeStorageTests
                 } catch {
                     if ($_ -notlike '*exit 7*intentional smoke failure*') { throw }
                 }
-                if (!(Test-Path -LiteralPath (Join-Path $scenario 'tmp\receipt'))) { throw 'Missing retained evidence' }
-                if (!(Test-Path -LiteralPath (Join-Path $scenario 'b\obj'))) { throw 'Missing retained build' }
+                if (!(Test-Path -LiteralPath (Join-Path $smoke 'tmp\receipt'))) { throw 'Missing retained evidence' }
+                if (!(Test-Path -LiteralPath (Join-Path $smoke 'b\obj'))) { throw 'Missing retained build' }
+                if ($mode -ne 'loose') {
+                    if (!(Test-Path -LiteralPath (Join-Path $scenario 'extract\fail'))) { throw 'Missing extracted failed payload' }
+                    if (Test-Path -LiteralPath (Join-Path $scenario 'extract\partial')) { throw 'Previous extraction survived retry' }
+                }
                 Remove-Item -LiteralPath '.\payload\fail'
                 Validate
                 if (Test-Path -LiteralPath $scenario) { throw 'Successful smoke left owned scratch' }
+                if ($mode -ne 'loose' -and !(Test-Path -LiteralPath $zip)) { throw 'Deleted input archive' }
                 if ($env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH -ne 'true') { throw 'Parent environment changed' }
                 if (!(Test-Path -LiteralPath (Join-Path $env:NUGET_PACKAGES 'durable'))) { throw 'Deleted package cache' }
                 if (Test-Path -LiteralPath '.\packaging\validate\CopilotSdkStartupProbe\obj') { throw 'Shared obj escaped' }
                 """);
             var result = await MxcRepositoryTestSupport.InvokeAsync("pwsh",
                 new MxcRepositoryTestSupport.InvocationOptions { Timeout = TimeSpan.FromMinutes(3) },
-                "-NoProfile", "-NonInteractive", "-File", harness, typeof(CopilotSdkSmokeStorageTests).Assembly.Location);
+                "-NoProfile", "-NonInteractive", "-File", harness, typeof(CopilotSdkSmokeStorageTests).Assembly.Location, mode);
             Assert.True(result.ExitCode == 0, result.StandardOutput + result.StandardError);
         }
         finally
