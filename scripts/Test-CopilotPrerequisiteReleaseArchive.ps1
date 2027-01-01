@@ -26,8 +26,9 @@ $binary = if ($env:PHANTOM_TEST_STORAGE_SCOPE) {
         -PublishDirectory $PublishDirectory -Version $Version `
         -RuntimeIdentifier $RuntimeIdentifier -OutputDirectory ($storage.CreateDirectory('z'))
     & (Join-Path $RepositoryRoot 'packaging\validate\Assert-CopilotRuntimeZip.ps1') `
-        -ZipPath $archive.AssetPath -RuntimeIdentifier $RuntimeIdentifier -ParentScope $storage
+        -ZipPath $archive.AssetPath -RuntimeIdentifier $RuntimeIdentifier -ParentScope $storage | Out-Host
     & (Join-Path $RepositoryRoot 'packaging\validate\Assert-MxcRuntimeZip.ps1') `
         -ZipPath $archive.AssetPath -RuntimeIdentifier $RuntimeIdentifier `
-        -ManagedOutputPath $ManagedOutputPath -ParentScope $storage
+        -ManagedOutputPath $ManagedOutputPath -ParentScope $storage | Out-Host
+    $archive.AssetName
 }

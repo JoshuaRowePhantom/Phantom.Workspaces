@@ -545,7 +545,7 @@ try
                 -PayloadDirectory $publishDirectory `
                 -RuntimeIdentifier $runtimeIdentifier `
                 -ManagedOutputPath $dotnetArtifactsDirectory
-            & (Join-Path $PSScriptRoot 'Test-CopilotPrerequisiteReleaseArchive.ps1') `
+            $releaseArchiveName = & (Join-Path $PSScriptRoot 'Test-CopilotPrerequisiteReleaseArchive.ps1') `
                 -RepositoryRoot $RepositoryRoot `
                 -PublishDirectory $publishDirectory `
                 -ManagedOutputPath $dotnetArtifactsDirectory `

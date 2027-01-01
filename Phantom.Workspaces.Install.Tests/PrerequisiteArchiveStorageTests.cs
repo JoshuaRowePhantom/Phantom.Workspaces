@@ -73,7 +73,10 @@ public sealed class PrerequisiteArchiveStorageTests
                     if (!(Test-Path -LiteralPath (Join-Path $scope $entry))) { throw "Missing retained evidence: $entry" }
                 }
                 $env:PHANTOM_TEST_FAIL_MXC = $null
-                Validate
+                $archiveName = Validate
+                if ($archiveName -isnot [string] -or $archiveName -cne 'Phantom.Workspaces-0.0.21-win-x64.zip') {
+                    throw "Expected a single archive name for the prerequisite manifest; got: $archiveName"
+                }
                 if (Test-Path -LiteralPath $scope) { throw 'Successful archive validation left scratch' }
                 if (!(Test-Path -LiteralPath $binary) -or !(Test-Path -LiteralPath (Join-Path $managed 'marker'))) {
                     throw 'Archive validation deleted input outputs'
