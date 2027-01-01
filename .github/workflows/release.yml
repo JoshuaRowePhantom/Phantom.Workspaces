@@ -119,7 +119,8 @@ jobs:
               -ZipPath $zipPath -RuntimeIdentifier $rid -SkipStartupSmoke:$skipSmoke
             .\packaging\validate\Assert-MxcRuntimeZip.ps1 `
               -ZipPath $zipPath -RuntimeIdentifier $rid `
-              -ManagedOutputPath $buildArtifacts
+              -ManagedOutputPath $buildArtifacts `
+              -HostBinaryLocation (Join-Path $publishDir 'Phantom.Workspaces.exe')
           }
           "assets=$output" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
