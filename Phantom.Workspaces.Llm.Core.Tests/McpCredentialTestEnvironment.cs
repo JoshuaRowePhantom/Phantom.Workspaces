@@ -163,18 +163,20 @@ internal sealed class McpCredentialTestEnvironment : IAccessBroker
             if (!document.RootElement.TryGetProperty("id", out var identifier))
                 return new(HttpStatusCode.Accepted);
             var method = document.RootElement.GetProperty("method").GetString();
-            var result = method switch
+            var payload = method switch
             {
+                "initialize" => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}""",
                 "tools/list" => $$$$"""{"tools":[{"name":"{{{{this.host.Split('.')[0]}}}}_tool","description":"Fixture tool","inputSchema":{"type":"object","properties":{}}}]}""",
                 "tools/call" => """{"content":[{"type":"text","text":"fixture result"}]}""",
-                _ => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}""",
+                _ => null,
             };
+            var response = payload is null
+                ? $$$"""{"jsonrpc":"2.0","id":{{{identifier.GetRawText()}}},"error":{"code":-32601,"message":"Method not found"}}"""
+                : $$"""{"jsonrpc":"2.0","id":{{identifier.GetRawText()}},"result":{{payload}}}""";
             return new(HttpStatusCode.OK)
             {
                 RequestMessage = request,
-                Content = new StringContent(
-                    $$"""{"jsonrpc":"2.0","id":{{identifier.GetRawText()}},"result":{{result}}}""",
-                    Encoding.UTF8, "application/json"),
+                Content = new StringContent(response, Encoding.UTF8, "application/json"),
             };
         }
         protected override void Dispose(bool disposing)
