@@ -70,7 +70,7 @@ public sealed class InProcessDevTunnelFixture : IAsyncLifetime
         await app.StartAsync(appLifetime.Token).ConfigureAwait(false);
 
         // Create and host the dev tunnel pointing at LocalPort (Anonymous mode: no connect token).
-        this.access = new DevTunnelIntegrationAccess();
+        this.access = DevTunnelIntegrationAccess.Create(TunnelName);
         hostService = this.access.CreateHostService();
         await hostService.StartAsync(
             LocalPort,

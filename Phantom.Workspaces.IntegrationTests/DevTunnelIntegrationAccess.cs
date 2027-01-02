@@ -13,16 +13,17 @@ using Phantom.Workspaces.Services.Access;
 using Phantom.Workspaces.Services.Authorization;
 using Phantom.Workspaces.Services.DevTunnel;
 using Phantom.Workspaces.Services.Mcp;
+using Phantom.Workspaces.Testing;
 
 namespace Phantom.Workspaces.IntegrationTests;
 
 // Live tests explicitly opt in to fixture-local release decisions, never production UI consent.
 internal sealed class DevTunnelIntegrationAccess : IAsyncDisposable
 {
+    internal const string CollectionName = "DevTunnel";
     internal static bool HasConfiguredCredential => IntegrationGitHubSource.Exists();
     private readonly UserAuthorizationRegistry registry = new();
-    private readonly string policyDirectory = Path.Combine(
-        Environment.CurrentDirectory, ".access-tunnel-integration-tests", Guid.NewGuid().ToString("N"));
+    private readonly TestStorageCollectionLifetime storage;
     private readonly ConcurrentBag<Task> decisions = [];
     private readonly ConcurrentBag<HttpMessageHandler> handlers = [];
     private readonly HashSet<(UserAuthorizationRequestIdentifier, long)> acted = [];
@@ -33,8 +34,25 @@ internal sealed class DevTunnelIntegrationAccess : IAsyncDisposable
         SafeDisplayName = "Integration test",
     };
     private readonly CredentialUseDescriptor use;
-    internal DevTunnelIntegrationAccess()
+    internal static DevTunnelIntegrationAccess Create(string scenario)
     {
+        var storage = TestStorageCollectionLifetime.Create(CollectionName, scenario);
+        DevTunnelIntegrationAccess? access = null;
+        try
+        {
+            access = new DevTunnelIntegrationAccess(storage);
+            return access;
+        }
+        finally
+        {
+            if (access is null)
+                storage.Dispose();
+        }
+    }
+
+    private DevTunnelIntegrationAccess(TestStorageCollectionLifetime storage)
+    {
+        this.storage = storage;
         var lineage = new CredentialUseLineage();
         this.use = new CredentialUseDescriptor
         {
@@ -59,7 +77,7 @@ internal sealed class DevTunnelIntegrationAccess : IAsyncDisposable
             new DevTunnelConnectCredentialAccessExecutor(
                 new DevTunnelConnectMintSession(github, entra, oauth, new DevTunnelConnectManagementApi()), this.registry));
         this.Broker = new AccessBroker(new ReleaseAuthorizationPolicy(
-            new ReleaseMemoryStore(Path.Combine(this.policyDirectory, "release-memory.json"))), executors,
+            new ReleaseMemoryStore(Path.Combine(this.PolicyDirectory, "release-memory.json"))), executors,
             new ProviderAcquisitionCoordinator(), this.registry);
         this.IdentityRoute = new GitHubDevTunnelIdentityRoute
         {
@@ -71,6 +89,7 @@ internal sealed class DevTunnelIntegrationAccess : IAsyncDisposable
     }
 
     internal IAccessBroker Broker { get; }
+    internal string PolicyDirectory => this.storage.Storage.Path;
     internal DevTunnelIdentityRoute IdentityRoute { get; }
     internal DevTunnelIdentityCredentialAccessRequest IdentityRequest { get; }
     internal IDevTunnelHostService CreateHostService() =>
@@ -133,10 +152,7 @@ internal sealed class DevTunnelIntegrationAccess : IAsyncDisposable
             }
             finally
             {
-                if (Directory.Exists(this.policyDirectory))
-                {
-                    Directory.Delete(this.policyDirectory, recursive: true);
-                }
+                this.storage.Dispose();
             }
         }
     }
