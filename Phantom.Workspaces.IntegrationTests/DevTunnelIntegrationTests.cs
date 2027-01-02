@@ -4,7 +4,7 @@ using Phantom.Workspaces.Services.DevTunnel;
 
 namespace Phantom.Workspaces.IntegrationTests;
 
-[Collection("DevTunnel")]
+[Collection(DevTunnelIntegrationAccess.CollectionName)]
 public sealed class DevTunnelIntegrationTests(InProcessDevTunnelPrivateFixture fixture) :
     IClassFixture<InProcessDevTunnelPrivateFixture>
 {
