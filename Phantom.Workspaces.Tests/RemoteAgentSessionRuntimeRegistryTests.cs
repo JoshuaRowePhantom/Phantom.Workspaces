@@ -290,6 +290,7 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
     [Fact]
     public async Task ActiveWriteFailure_GraceExpiryDisposesRuntimeAndChildren()
     {
+        var ct = TestContext.Current.CancellationToken;
         var time = new FakeTimeProvider();
         var root = Chat();
         var child = new Mock<IAsyncDisposable>();
@@ -298,6 +299,7 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
         child.Setup(value => value.DisposeAsync())
             .Callback(() => childDisposed.TrySetResult())
             .Returns(ValueTask.CompletedTask);
+        var publisherFinalized = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var lease = new RemoteAgentSessionLease(
             "session",
             1,
@@ -306,6 +308,10 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
             continueInBackground: false,
             () => null!,
             timeProvider: time,
+            publisherLifetimeHooks: new AttachmentPublisherLifetimeHooks
+            {
+                BeforeCancellationDisposed = () => publisherFinalized.TrySetResult(),
+            },
             runtimeLifetime: new RuntimeTree(root.Object, child.Object));
         var attachment = lease.Attach(new AttachRemoteAgentSessionRequest
         {
@@ -317,7 +323,8 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             lease.PublishAsync(
                 new BusyChangedEvent { IsBusy = true },
-                ct: TestContext.Current.CancellationToken).AsTask());
+                ct: ct).AsTask());
+        await publisherFinalized.Task.WaitAsync(ct);
         Assert.Equal(0, lease.ViewerCount);
         Assert.False(lease.IsFenced);
 
@@ -333,8 +340,14 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
     [Fact]
     public async Task ActiveWriteFailure_ReconnectCancelsGraceExpiry()
     {
+        var ct = TestContext.Current.CancellationToken;
         var time = new FakeTimeProvider();
-        await using var lease = Lease(background: false, time: time);
+        var publisherFinalized = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var lease = Lease(background: false, time: time,
+            publisherLifetimeHooks: new AttachmentPublisherLifetimeHooks
+            {
+                BeforeCancellationDisposed = () => publisherFinalized.TrySetResult(),
+            });
         lease.Attach(new AttachRemoteAgentSessionRequest
         {
             AttachmentToken = "recovered-failure",
@@ -343,16 +356,22 @@ public sealed class RemoteAgentSessionRuntimeRegistryTests
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             lease.PublishAsync(
                 new BusyChangedEvent { IsBusy = true },
-                ct: TestContext.Current.CancellationToken).AsTask());
+                ct: ct).AsTask());
+        // The write receipt faults before the publisher marks the attachment disconnected.
+        await publisherFinalized.Task.WaitAsync(ct);
+        Assert.Equal(0, lease.ViewerCount);
+
+        var replacementChannel = new TestChannel();
         await using var replacement = lease.Attach(new AttachRemoteAgentSessionRequest
         {
             AttachmentToken = "recovered-failure",
-            Channel = new TestChannel(),
+            Channel = replacementChannel,
         });
 
         time.Advance(TimeSpan.FromSeconds(10));
 
         Assert.Equal(1, lease.ViewerCount);
+        Assert.Same(replacementChannel, lease.GetConnectedChannel("recovered-failure", 2));
         Assert.False(lease.IsFenced);
     }
 
