@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Threading;
+using Phantom.Workspaces.Testing.Storage;
 
 namespace Phantom.Workspaces.Testing;
 
@@ -12,7 +13,20 @@ namespace Phantom.Workspaces.Testing;
 /// </summary>
 public sealed class TempDirectory : IDisposable
 {
+    private readonly TestStorageScope? scope;
     public string Path { get; }
+
+    /// <summary>Creates a fixture role cleaned only after the configured test framework reports success.</summary>
+    public static TempDirectory ForTest(string role,
+        TestStorageCleanupPolicy cleanupPolicy = TestStorageCleanupPolicy.Strict) =>
+        new(TestStorageTestLifetime.CreateRole(role, cleanupPolicy));
+
+    private TempDirectory(TestStorageScope scope)
+    {
+        this.scope = scope;
+        this.Path = scope.Path;
+        TestStorageTestLifetime.Register(scope);
+    }
 
     public TempDirectory(string prefix = "pw-test-")
     {
@@ -39,7 +53,10 @@ public sealed class TempDirectory : IDisposable
 
     public void Dispose()
     {
-        ForceDelete(this.Path);
+        if (this.scope is not null)
+            TestStorageTestLifetime.Release(this.scope);
+        else
+            ForceDelete(this.Path);
     }
 
     /// <summary>

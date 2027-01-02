@@ -22,11 +22,13 @@
   <ItemGroup>
     <ProjectReference Include="..\Phantom.Workspaces\Phantom.Workspaces.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Llm.Core\Phantom.Workspaces.Llm.Core.csproj" />
+    <ProjectReference Include="..\Phantom.Workspaces.Testing\Phantom.Workspaces.Testing.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Web.Server\Phantom.Workspaces.Web.Server.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="..\Phantom.Workspaces.Testing\Xunit3StorageTestFramework.cs" Link="Infrastructure\StorageTestFramework.cs" />
   </ItemGroup>
 
 </Project>
