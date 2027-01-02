@@ -72,7 +72,7 @@ public sealed class InProcessDevTunnelPrivateFixture : IAsyncLifetime
         app.MapTransportReverseEndpoints(new ReverseHttpServerTransportFactory(StatusRegistry), StatusRegistry);
         await app.StartAsync(appLifetime.Token).ConfigureAwait(false);
 
-        this.Access = new DevTunnelIntegrationAccess();
+        this.Access = DevTunnelIntegrationAccess.Create(TunnelName);
         hostService = this.Access.CreateHostService();
         await hostService.StartAsync(
             LocalPort,
