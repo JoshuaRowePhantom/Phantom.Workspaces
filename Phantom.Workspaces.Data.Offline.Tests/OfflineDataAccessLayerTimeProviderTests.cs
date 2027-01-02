@@ -10,37 +10,11 @@ namespace Phantom.Workspaces.Data.Offline.Tests;
 /// Verifies the offline DALs stamp entity/commit timestamps from an injected
 /// <see cref="TimeProvider"/> rather than the wall clock, enabling deterministic assertions.
 /// </summary>
-public sealed class OfflineDataAccessLayerTimeProviderTests : IDisposable
+public sealed class OfflineDataAccessLayerTimeProviderTests
 {
-    private readonly List<string> createdDirectories = new();
-
     private string NewDirectory(string prefix)
     {
-        var path = TestPathFactory.CreateIsolatedDirectory(prefix);
-        this.createdDirectories.Add(path);
-        return path;
-    }
-
-    public void Dispose()
-    {
-        foreach (var directory in this.createdDirectories)
-        {
-            try
-            {
-                if (Directory.Exists(directory))
-                {
-                    Directory.Delete(directory, recursive: true);
-                }
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // Git object file handles can still be releasing at test teardown.
-            }
-            catch (IOException)
-            {
-                // Best-effort cleanup; leftover temp directories are harmless.
-            }
-        }
+        return TestPathFactory.CreateIsolatedDirectory(prefix);
     }
 
     private static UpdateRequest BuildUpsertRequest(EntityId entityId, string name)
@@ -87,7 +61,7 @@ public sealed class OfflineDataAccessLayerTimeProviderTests : IDisposable
     }
 
     [Fact]
-    public async Task FilesystemDataAccessLayer_TwoWritesAtSameFakeInstant_ProduceDistinctTimestampsViaSequenceNumber()
+    public async Task FilesystemDataAccessLayer_TwoWritesAtSameFakeInstant_ProduceDistinctLocalChangeIdentities()
     {
         var instant = new DateTimeOffset(2024, 6, 7, 0, 0, 0, TimeSpan.Zero);
         var timeProvider = new FakeTimeProvider(instant);

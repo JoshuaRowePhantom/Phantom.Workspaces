@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Phantom.Workspaces.Services.Logging;
 
@@ -19,12 +20,17 @@ public static class HostFileLoggerFactory
     /// Creates an <see cref="ILoggerFactory"/> that writes through a
     /// <see cref="RollingFileLoggerProvider"/> rooted at <paramref name="logDirectory"/>.
     /// </summary>
-    public static ILoggerFactory Create(string logDirectory, TimeSpan? retention = null)
+    public static ILoggerFactory Create(
+        string logDirectory, TimeSpan? retention = null, bool verboseTransportMetadataLogging = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(logDirectory);
 
         var effectiveRetention = retention ?? DefaultRetention;
         return LoggerFactory.Create(builder =>
-            builder.AddProvider(new RollingFileLoggerProvider(logDirectory, effectiveRetention)));
+        {
+            SafeLoggingFilters.Configure(builder, verboseTransportMetadataLogging);
+            builder.Services.AddSingleton<ILoggerProvider>(
+                _ => new RollingFileLoggerProvider(logDirectory, effectiveRetention));
+        });
     }
 }

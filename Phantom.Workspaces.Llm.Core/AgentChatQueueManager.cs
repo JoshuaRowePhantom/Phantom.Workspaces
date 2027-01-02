@@ -8,6 +8,7 @@ public sealed class AgentChatQueueManager
 {
     private readonly AgentInputQueueManager inputQueueManager;
     private readonly ObservableCollection<AgentChatQueue> inputQueues = [];
+    private readonly Dictionary<string, AgentChatQueue> queuesById = new(StringComparer.Ordinal);
     private int nextUserQueuePriority = 10;
     private int userQueueSequence = 1;
 
@@ -16,21 +17,29 @@ public sealed class AgentChatQueueManager
         ArgumentNullException.ThrowIfNull(inputQueueManager);
         this.inputQueueManager = inputQueueManager;
 
-        var defaultQueue = new AgentInputQueue(
+        var defaultQueue = inputQueueManager.RestoredDefaultQueue ?? new AgentInputQueue(
             new AgentInputQueue.Parameters
             {
                 Priority = int.MaxValue - 1,
                 Immediacy = AgentInputQueueImmediacy.Immediate,
             });
-        this.inputQueueManager.RegisterInputQueue(defaultQueue);
+        if (inputQueueManager.RestoredDefaultQueue is null)
+            this.inputQueueManager.RegisterInitialInputQueue(defaultQueue);
         this.DefaultInputQueue = new AgentChatQueue(defaultQueue, "Default Queue", isDefault: true);
         this.ImmediateInputQueue = new AgentChatQueue(
             inputQueueManager.ImmediateQueue,
             "Immediate Queue",
             isDefault: false,
             isImmediate: true);
+        this.queuesById[this.DefaultInputQueue.Queue.QueueId] = this.DefaultInputQueue;
+        this.queuesById[this.ImmediateInputQueue.Queue.QueueId] = this.ImmediateInputQueue;
         this.inputQueues.Add(this.DefaultInputQueue);
         this.InputQueues = new ReadOnlyObservableCollection<AgentChatQueue>(this.inputQueues);
+        this.inputQueueManager.QueueRegistered += this.OnQueueRegistered;
+        this.inputQueueManager.QueueUnregistered += this.OnQueueUnregistered;
+        foreach (var queue in inputQueueManager.InputQueue)
+            this.OnQueueRegistered(inputQueueManager,
+                new AgentInputQueueManager.QueueRegistrationChangedEventArgs { Queue = queue });
     }
 
     public ReadOnlyObservableCollection<AgentChatQueue> InputQueues { get; }
@@ -52,10 +61,9 @@ public sealed class AgentChatQueueManager
         var queueName = string.IsNullOrWhiteSpace(name)
             ? $"Queue {this.userQueueSequence++}"
             : name;
-        var wrapped = new AgentChatQueue(queue, queueName, isDefault: false);
+        this.inputQueueManager.SetQueueName(queue.QueueId, queueName);
         this.inputQueueManager.RegisterInputQueue(queue);
-        this.inputQueues.Add(wrapped);
-        return wrapped;
+        return this.queuesById[queue.QueueId];
     }
 
     public bool RemoveInputQueue(AgentChatQueue queue)
@@ -67,12 +75,40 @@ public sealed class AgentChatQueueManager
         }
 
         var removedFromManager = this.inputQueueManager.UnregisterInputQueue(queue.Queue);
-        if (removedFromManager)
+        return removedFromManager;
+    }
+
+    private void OnQueueRegistered(object? sender, AgentInputQueueManager.QueueRegistrationChangedEventArgs e)
+    {
+        if (ReferenceEquals(e.Queue, this.inputQueueManager.ImmediateQueue)
+            || ReferenceEquals(e.Queue, this.DefaultInputQueue.Queue)
+            || this.queuesById.ContainsKey(e.Queue.QueueId))
         {
-            this.inputQueues.Remove(queue);
+            return;
         }
 
-        return removedFromManager;
+        var name = this.inputQueueManager.GetQueueName(e.Queue.QueueId);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = $"Queue {this.userQueueSequence++}";
+            this.inputQueueManager.SetQueueName(e.Queue.QueueId, name);
+        }
+
+        var wrapped = new AgentChatQueue(e.Queue, name, isDefault: false);
+        this.queuesById[e.Queue.QueueId] = wrapped;
+        this.inputQueues.Add(wrapped);
+    }
+
+    private void OnQueueUnregistered(object? sender, AgentInputQueueManager.QueueRegistrationChangedEventArgs e)
+    {
+        if (!this.queuesById.Remove(e.Queue.QueueId, out var wrapped)
+            || ReferenceEquals(wrapped, this.DefaultInputQueue)
+            || ReferenceEquals(wrapped, this.ImmediateInputQueue))
+        {
+            return;
+        }
+
+        this.inputQueues.Remove(wrapped);
     }
 
     public void SetQueueHeld(AgentChatQueue queue, bool held)
@@ -87,17 +123,22 @@ public sealed class AgentChatQueueManager
     public void SetQueueImmediacy(AgentChatQueue queue, AgentInputQueueImmediacy immediacy)
     {
         ArgumentNullException.ThrowIfNull(queue);
-        queue.Queue.Configure(new AgentInputQueue.Parameters
+        this.inputQueueManager.Mutate(() => queue.Queue.Configure(new AgentInputQueue.Parameters
         {
             Priority = queue.Queue.Priority,
             Immediacy = immediacy,
             CoalescingKey = queue.Queue.CoalescingKey,
-        });
+        }));
     }
 
     public void ClearQueue(AgentChatQueue queue)
     {
         ArgumentNullException.ThrowIfNull(queue);
+        this.inputQueueManager.Mutate(() => this.ClearQueueCore(queue));
+    }
+
+    private void ClearQueueCore(AgentChatQueue queue)
+    {
         while (true)
         {
             var expected = queue.Queue.Items;
@@ -108,6 +149,8 @@ public sealed class AgentChatQueueManager
 
             if (queue.Queue.Clear(ref expected))
             {
+                this.inputQueueManager.NotifyLegacyMutationApplied(
+                    queue.Queue, AgentInputQueueManager.QueueStateChangeKind.ItemRemoved);
                 return;
             }
         }
@@ -120,7 +163,11 @@ public sealed class AgentChatQueueManager
     {
         ArgumentNullException.ThrowIfNull(queue);
         ArgumentNullException.ThrowIfNull(item);
+        return this.inputQueueManager.Mutate(() => this.RemoveQueueItemCore(queue, item));
+    }
 
+    private bool RemoveQueueItemCore(AgentChatQueue queue, AgentInputItem item)
+    {
         while (true)
         {
             var expected = queue.Queue.Items;
@@ -131,6 +178,8 @@ public sealed class AgentChatQueueManager
 
             if (queue.Queue.TryRemove(ref expected, item))
             {
+                this.inputQueueManager.NotifyLegacyMutationApplied(
+                    queue.Queue, AgentInputQueueManager.QueueStateChangeKind.ItemRemoved);
                 return true;
             }
         }
@@ -147,7 +196,11 @@ public sealed class AgentChatQueueManager
         {
             return false;
         }
+        return this.inputQueueManager.Mutate(() => this.UpdateQueueItemCore(queue, item, text));
+    }
 
+    private bool UpdateQueueItemCore(AgentChatQueue queue, AgentInputItem item, string text)
+    {
         while (true)
         {
             var expected = queue.Queue.Items;
@@ -170,7 +223,11 @@ public sealed class AgentChatQueueManager
     {
         ArgumentNullException.ThrowIfNull(queue);
         ArgumentNullException.ThrowIfNull(item);
+        return this.inputQueueManager.Mutate(() => this.RemoveQueueItemContentCore(queue, item, contentIndex));
+    }
 
+    private bool RemoveQueueItemContentCore(AgentChatQueue queue, AgentInputItem item, int contentIndex)
+    {
         while (true)
         {
             var expected = queue.Queue.Items;
@@ -218,28 +275,41 @@ public sealed class AgentChatQueueManager
             contents.Insert(0, new TextContent(text));
         }
 
+        bool applied;
+        AgentInputQueueManager.QueueStateChangeKind kind;
         if (contents.Count == 0)
         {
-            return queue.TryRemove(ref expected, item);
-        }
-
-        var updatedMessages = item.Messages.ToArray();
-        if (updatedMessages.Length == 0)
-        {
-            updatedMessages = [new ChatMessage(ChatRole.User, contents)];
+            applied = queue.TryRemove(ref expected, item);
+            kind = AgentInputQueueManager.QueueStateChangeKind.ItemRemoved;
         }
         else
         {
-            updatedMessages[0] = new ChatMessage(ChatRole.User, contents);
+            var updatedMessages = item.Messages.ToArray();
+            if (updatedMessages.Length == 0)
+            {
+                updatedMessages = [new ChatMessage(ChatRole.User, contents)];
+            }
+            else
+            {
+                updatedMessages[0] = new ChatMessage(ChatRole.User, contents);
+            }
+
+            applied = queue.TryUpdate(
+                ref expected,
+                item,
+                item with
+                {
+                    Messages = updatedMessages,
+                });
+            kind = AgentInputQueueManager.QueueStateChangeKind.ItemAdded;
         }
 
-        return queue.TryUpdate(
-            ref expected,
-            item,
-            item with
-            {
-                Messages = updatedMessages,
-            });
+        if (applied)
+        {
+            // #1485: keep the common queue aggregate in lock-step with legacy edits.
+            this.inputQueueManager.NotifyLegacyMutationApplied(queue, kind);
+        }
+        return applied;
     }
 
     private bool TryRemoveQueueItemContent(
@@ -258,27 +328,39 @@ public sealed class AgentChatQueueManager
         }
 
         contents.RemoveAt(contentIndex);
+        bool applied;
+        AgentInputQueueManager.QueueStateChangeKind kind;
         if (contents.Count == 0)
         {
-            return queue.TryRemove(ref expected, item);
-        }
-
-        var updatedMessages = item.Messages.ToArray();
-        if (updatedMessages.Length == 0)
-        {
-            updatedMessages = [new ChatMessage(ChatRole.User, contents)];
+            applied = queue.TryRemove(ref expected, item);
+            kind = AgentInputQueueManager.QueueStateChangeKind.ItemRemoved;
         }
         else
         {
-            updatedMessages[0] = new ChatMessage(ChatRole.User, contents);
+            var updatedMessages = item.Messages.ToArray();
+            if (updatedMessages.Length == 0)
+            {
+                updatedMessages = [new ChatMessage(ChatRole.User, contents)];
+            }
+            else
+            {
+                updatedMessages[0] = new ChatMessage(ChatRole.User, contents);
+            }
+
+            applied = queue.TryUpdate(
+                ref expected,
+                item,
+                item with
+                {
+                    Messages = updatedMessages,
+                });
+            kind = AgentInputQueueManager.QueueStateChangeKind.ItemAdded;
         }
 
-        return queue.TryUpdate(
-            ref expected,
-            item,
-            item with
-            {
-                Messages = updatedMessages,
-            });
+        if (applied)
+        {
+            this.inputQueueManager.NotifyLegacyMutationApplied(queue, kind);
+        }
+        return applied;
     }
 }

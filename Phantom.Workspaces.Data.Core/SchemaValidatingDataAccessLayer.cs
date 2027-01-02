@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Json.Schema;
 using Phantom.Workspaces.Data.Serialization;
@@ -11,6 +12,8 @@ namespace Phantom.Workspaces.Data;
 /// This data access layer expects UpdateRequests to have had merge processing already performed.
 /// Schemas are loaded from the request payload and the underlying IDataAccessLayer, then cached
 /// across calls. The cache is invalidated whenever a json-schema entity is successfully written.
+/// Composed schemas are reused by exact text only within one validation request; evaluation
+/// results are never cached.
 /// </remarks>
 public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLayer, IEntitySchemaComposer
 {
@@ -20,14 +23,24 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
     private static readonly IReadOnlySet<string> EmptyEntityTypeNames = new HashSet<string>(StringComparer.Ordinal);
 
     private readonly SchemaAccessor _schemaAccessor;
+    private readonly Action<SchemaValidationPass>? _validationPassStarted;
     private IReadOnlySet<string>? _cachedRegisteredEntityTypeNames;
 
     public SchemaValidatingDataAccessLayer(
         IDataAccessLayer underlyingDataAccessLayer,
         SchemaAccessor schemaAccessor)
+        : this(underlyingDataAccessLayer, schemaAccessor, validationPassStarted: null)
+    {
+    }
+
+    internal SchemaValidatingDataAccessLayer(
+        IDataAccessLayer underlyingDataAccessLayer,
+        SchemaAccessor schemaAccessor,
+        Action<SchemaValidationPass>? validationPassStarted)
         : base(underlyingDataAccessLayer)
     {
         _schemaAccessor = schemaAccessor;
+        _validationPassStarted = validationPassStarted;
     }
 
     public SchemaValidatingDataAccessLayer(IDataAccessLayer underlyingDataAccessLayer)
@@ -39,6 +52,13 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
         UpdateRequest request,
         CancellationToken cancellationToken = default)
     {
+        using var validation = new SchemaValidationContext();
+        cancellationToken.ThrowIfCancellationRequested();
+        _validationPassStarted?.Invoke(
+            new SchemaValidationPass(
+                request.UpdateMetadata.ValidationPassKind,
+                request.Changes.Count));
+
         var validationResults = new List<EntityUpdateResult>();
         var requestHasSchemas = request.Changes.Any(change => change.Data is { ValueKind: JsonValueKind.Object } data && this.IsSchemaEntity(data));
 
@@ -50,6 +70,7 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
 
         foreach (var change in request.Changes)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var entityId = change.EntityId ?? this.GetEntityId(change.Data);
 
             var discriminatorErrors = this.ValidateEntityTypeDiscriminators(
@@ -68,7 +89,7 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
                 continue;
             }
 
-            var validationErrors = await this.ValidateChangeAsync(change, schemaAccessor, schemaRegistry, cancellationToken).ConfigureAwait(false);
+            var validationErrors = await this.ValidateChangeAsync(change, schemaAccessor, schemaRegistry, cancellationToken, validation).ConfigureAwait(false);
             if (validationErrors.Count == 0)
             {
                 continue;
@@ -85,6 +106,7 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
                 });
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (validationResults.Count > 0)
         {
             return new UpdateResult
@@ -112,6 +134,8 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
         JsonElement entityData,
         CancellationToken cancellationToken = default)
     {
+        using var validation = new SchemaValidationContext();
+        cancellationToken.ThrowIfCancellationRequested();
         var schemaAccessor = _schemaAccessor;
         var schemaRegistry = await this.BuildSchemaRegistryAsync(schemaAccessor, cancellationToken).ConfigureAwait(false);
         await this.EnsureEntityTypeNamesCachedAsync(cancellationToken).ConfigureAwait(false);
@@ -128,7 +152,7 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
             return discriminatorErrors.Select(static error => error.Message).ToArray();
         }
 
-        var errors = await this.ValidateChangeAsync(change, schemaAccessor, schemaRegistry, cancellationToken).ConfigureAwait(false);
+        var errors = await this.ValidateChangeAsync(change, schemaAccessor, schemaRegistry, cancellationToken, validation).ConfigureAwait(false);
         return errors.Select(static error => error.Message).ToArray();
     }
 
@@ -136,8 +160,10 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
         EntityChange change,
         ISchemaAccessor schemaAccessor,
         SchemaRegistry schemaRegistry,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SchemaValidationContext validation)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (change.Data is not { } data || data.ValueKind != JsonValueKind.Object)
         {
             return Array.Empty<UpdateError>();
@@ -187,16 +213,31 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
             schema => !this.IsBaseEntitySchema(schema));
 
         JsonSchema composedSchema;
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            composedSchema = JsonSchema.FromText(
-                this.BuildComposedSchemaText(resolvedSchemas, shouldCloseUnevaluatedProperties),
-                new BuildOptions
-                {
-                    SchemaRegistry = schemaRegistry,
-                    Dialect = WorkspacesSchemaDialect.AllowingUnknownKeywords,
-                });
+            var schemaText = this.BuildComposedSchemaText(resolvedSchemas, shouldCloseUnevaluatedProperties);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (validation.Schemas.TryGetValue(schemaText, out var cached))
+            {
+                composedSchema = cached;
+                validation.CacheHitCount++;
+            }
+            else
+            {
+                using var build = RepositoryStartupDiagnostics.Start("schema-composition-build");
+                composedSchema = JsonSchema.FromText(
+                    schemaText,
+                    new BuildOptions
+                    {
+                        SchemaRegistry = schemaRegistry,
+                        Dialect = WorkspacesSchemaDialect.AllowingUnknownKeywords,
+                    });
+                validation.Schemas.Add(schemaText, composedSchema);
+                validation.BuildCount++;
+            }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception)
         {
             errors.Add(
@@ -208,14 +249,20 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
             return errors;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         EvaluationResults evaluation;
-        evaluation = composedSchema.Evaluate(
-            data,
-            new EvaluationOptions
-            {
-                OutputFormat = OutputFormat.Hierarchical,
-                PreserveDroppedAnnotations = true,
-            });
+        using (RepositoryStartupDiagnostics.Start("schema-evaluation"))
+        {
+            validation.EvaluationCount++;
+            evaluation = composedSchema.Evaluate(
+                data,
+                new EvaluationOptions
+                {
+                    OutputFormat = OutputFormat.Hierarchical,
+                    PreserveDroppedAnnotations = true,
+                });
+        }
+        cancellationToken.ThrowIfCancellationRequested();
         if (!evaluation.IsValid)
         {
             evaluation.ToList();
@@ -234,6 +281,23 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
         }
 
         return errors;
+    }
+
+    protected sealed class SchemaValidationContext : IDisposable
+    {
+        private readonly Activity? activity = RepositoryStartupDiagnostics.Start("schema-validation");
+        internal Dictionary<string, JsonSchema> Schemas { get; } = new(StringComparer.Ordinal);
+        internal int BuildCount { get; set; }
+        internal int CacheHitCount { get; set; }
+        internal int EvaluationCount { get; set; }
+
+        public void Dispose()
+        {
+            this.activity?.SetTag("schema.composition.build_count", this.BuildCount);
+            this.activity?.SetTag("schema.composition.cache_hit_count", this.CacheHitCount);
+            this.activity?.SetTag("schema.evaluation.count", this.EvaluationCount);
+            this.activity?.Dispose();
+        }
     }
 
     protected virtual ISchemaAccessor CreateSchemaAccessor(
@@ -704,37 +768,20 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
         writer.WriteStartObject();
         writer.WritePropertyName("allOf");
         writer.WriteStartArray();
+        var applicableSchemaIds = schemas
+            .Where(static schema => schema.SchemaEntity is not null)
+            .Select(
+                schema => this.TryGetSchemaPayloadId(schema.SchemaEntity!.Value, out var id)
+                    ? id
+                    : null)
+            .OfType<string>()
+            .ToHashSet(StringComparer.Ordinal);
         foreach (var schema in schemas)
         {
-            if (schema.SchemaEntity is { } schemaEntity
-                && schemaEntity.TryGetProperty("schema", out _))
+            if (schema.SchemaEntity is { } schemaEntity)
             {
-                if (this.TryGetSchemaPayloadId(schemaEntity, out var payloadId)
-                    && Uri.TryCreate(payloadId, UriKind.Absolute, out _))
-                {
-                    writer.WriteStartObject();
-                    writer.WriteString("$ref", payloadId);
-                    writer.WriteEndObject();
-                }
-                else
-                {
-                    using var schemaDocument = JsonDocument.Parse(this.GetSchemaText(schemaEntity));
-                    schemaDocument.RootElement.WriteTo(writer);
-                }
-            }
-            else if (schema.SchemaEntity is { } schemaEntityWithId
-                && schemaEntityWithId.TryGetProperty("$id", out var idElement)
-                && idElement.ValueKind == JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(idElement.GetString()))
-            {
-                writer.WriteStartObject();
-                writer.WriteString("$ref", idElement.GetString());
-                writer.WriteEndObject();
-            }
-            else if (schema.SchemaEntity is { } inlineSchemaEntity)
-            {
-                using var schemaDocument = JsonDocument.Parse(this.GetSchemaText(inlineSchemaEntity));
-                schemaDocument.RootElement.WriteTo(writer);
+                using var schemaDocument = JsonDocument.Parse(this.GetSchemaText(schemaEntity));
+                this.WriteFlattenedSchema(writer, schemaDocument.RootElement, applicableSchemaIds);
             }
         }
 
@@ -748,4 +795,119 @@ public class SchemaValidatingDataAccessLayer : BaseUpdateProcessingDataAccessLay
 
         return System.Text.Encoding.UTF8.GetString(stream.ToArray());
     }
+
+    private void WriteFlattenedSchema(
+        Utf8JsonWriter writer,
+        JsonElement schema,
+        IReadOnlySet<string> applicableSchemaIds)
+    {
+        Uri? baseUri = null;
+        if (schema.ValueKind == JsonValueKind.Object
+            && schema.TryGetProperty("$id", out var id)
+            && id.ValueKind == JsonValueKind.String)
+        {
+            Uri.TryCreate(id.GetString(), UriKind.Absolute, out baseUri);
+        }
+
+        this.WriteFlattenedSchemaElement(writer, schema, baseUri, applicableSchemaIds, isRoot: true);
+    }
+
+    private void WriteFlattenedSchemaElement(
+        Utf8JsonWriter writer,
+        JsonElement element,
+        Uri? baseUri,
+        IReadOnlySet<string> applicableSchemaIds,
+        bool isRoot)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            writer.WriteStartObject();
+            foreach (var property in element.EnumerateObject())
+            {
+                if (isRoot && property.NameEquals("$id"))
+                {
+                    continue;
+                }
+
+                if (isRoot
+                    && property.NameEquals("allOf")
+                    && property.Value.ValueKind == JsonValueKind.Array)
+                {
+                    var remaining = property.Value.EnumerateArray()
+                        .Where(item => !IsReferenceToApplicableSchema(item, baseUri, applicableSchemaIds))
+                        .ToArray();
+                    if (remaining.Length > 0)
+                    {
+                        writer.WritePropertyName(property.Name);
+                        writer.WriteStartArray();
+                        foreach (var item in remaining)
+                        {
+                            this.WriteFlattenedSchemaElement(
+                                writer,
+                                item,
+                                baseUri,
+                                applicableSchemaIds,
+                                isRoot: false);
+                        }
+
+                        writer.WriteEndArray();
+                    }
+
+                    continue;
+                }
+
+                writer.WritePropertyName(property.Name);
+                if (property.NameEquals("$ref")
+                    && property.Value.ValueKind == JsonValueKind.String
+                    && baseUri is not null
+                    && Uri.TryCreate(baseUri, property.Value.GetString(), out var absoluteReference))
+                {
+                    writer.WriteStringValue(absoluteReference.AbsoluteUri);
+                }
+                else
+                {
+                    this.WriteFlattenedSchemaElement(
+                        writer,
+                        property.Value,
+                        baseUri,
+                        applicableSchemaIds,
+                        isRoot: false);
+                }
+            }
+
+            writer.WriteEndObject();
+            return;
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            writer.WriteStartArray();
+            foreach (var item in element.EnumerateArray())
+            {
+                this.WriteFlattenedSchemaElement(
+                    writer,
+                    item,
+                    baseUri,
+                    applicableSchemaIds,
+                    isRoot: false);
+            }
+
+            writer.WriteEndArray();
+            return;
+        }
+
+        element.WriteTo(writer);
+    }
+
+    private static bool IsReferenceToApplicableSchema(
+        JsonElement item,
+        Uri? baseUri,
+        IReadOnlySet<string> applicableSchemaIds)
+        => baseUri is not null
+            && item.ValueKind == JsonValueKind.Object
+            && item.EnumerateObject().Count() == 1
+            && item.TryGetProperty("$ref", out var reference)
+            && reference.ValueKind == JsonValueKind.String
+            && Uri.TryCreate(baseUri, reference.GetString(), out var absoluteReference)
+            && applicableSchemaIds.Contains(absoluteReference.AbsoluteUri);
 }

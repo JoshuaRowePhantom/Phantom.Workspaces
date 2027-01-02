@@ -61,9 +61,14 @@ jobs:
         shell: pwsh
         run: .\packaging\validate\Assert-CopilotSdkVersion.ps1
 
+      - name: Test MXC native unit
+        shell: pwsh
+        run: cargo test --manifest-path microsoft/mxc/src/Cargo.toml -p mxc_ffi --features dotnetsdk
+
       - name: Run test suite (release gate)
         shell: pwsh
-        run: .\scripts\run-tests.ps1 -Mode fast
+        # The source-build integration test can be output-quiet for longer than the default 90s on hosted runners.
+        run: .\scripts\run-tests.ps1 -Mode fast -PerTestHangTimeout 10m
 
       - name: Upload test results log
         if: always()
@@ -73,25 +78,36 @@ jobs:
           path: scripts/test-results.log
           if-no-files-found: warn
 
-      - name: Publish and package per architecture
+      - name: Publish and package win-x64
         id: package
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
           $output = Join-Path $env:RUNNER_TEMP 'release-assets'
           New-Item -ItemType Directory -Force -Path $output | Out-Null
-          foreach ($rid in @('win-x64', 'win-arm64')) {
+          foreach ($rid in @('win-x64')) {
             $publishDir = Join-Path $env:RUNNER_TEMP "publish/$rid"
+            $buildArtifacts = Join-Path $env:RUNNER_TEMP "build/$rid"
+            Remove-Item -LiteralPath $publishDir,$buildArtifacts -Recurse -Force -ErrorAction SilentlyContinue
             dotnet publish Phantom.Workspaces/Phantom.Workspaces.csproj `
               -c Release -r $rid `
-              -p:Version=$version -o $publishDir
+              -p:PhantomReleaseVersion=$version `
+              -p:UseArtifactsOutput=true -p:ArtifactsPath=$buildArtifacts `
+              -o $publishDir
             if ($LASTEXITCODE -ne 0) { throw "publish failed for $rid" }
+            .\packaging\validate\Assert-PhantomReleaseVersion.ps1 `
+              -ExpectedVersion $version `
+              -ApplicationAssemblyPath (Join-Path $buildArtifacts 'bin/Phantom.Workspaces/release_win-x64/Phantom.Workspaces.dll') `
+              -ApplicationExecutablePath (Join-Path $publishDir 'Phantom.Workspaces.exe')
             # Issue #1376: fail the release if the bundled Copilot runtime / CLI license is absent.
             # The bundled binary only executes on a matching CPU, so run the startup smoke for the
             # host RID (win-x64 on the x64 runner) and skip it for the cross-arch payload.
             $skipSmoke = $rid -ne 'win-x64'
             .\packaging\validate\Assert-CopilotRuntimePayload.ps1 `
               -PayloadDirectory $publishDir -RuntimeIdentifier $rid -SkipStartupSmoke:$skipSmoke
+            .\packaging\validate\Assert-MxcRuntimePayload.ps1 `
+              -PayloadDirectory $publishDir -RuntimeIdentifier $rid `
+              -ManagedOutputPath $buildArtifacts
             .\packaging\zip\New-ReleaseZip.ps1 `
               -PublishDirectory $publishDir -Version $version `
               -RuntimeIdentifier $rid -OutputDirectory $output
@@ -100,7 +116,12 @@ jobs:
             # publish dir, so a packaging regression cannot reach a release.
             $zipPath = Join-Path $output "Phantom.Workspaces-$version-$rid.zip"
             .\packaging\validate\Assert-CopilotRuntimeZip.ps1 `
-              -ZipPath $zipPath -RuntimeIdentifier $rid -SkipStartupSmoke:$skipSmoke
+              -ZipPath $zipPath -RuntimeIdentifier $rid -SkipStartupSmoke:$skipSmoke `
+              -HostBinaryLocation (Join-Path $publishDir 'Phantom.Workspaces.exe')
+            .\packaging\validate\Assert-MxcRuntimeZip.ps1 `
+              -ZipPath $zipPath -RuntimeIdentifier $rid `
+              -ManagedOutputPath $buildArtifacts `
+              -HostBinaryLocation (Join-Path $publishDir 'Phantom.Workspaces.exe')
           }
           "assets=$output" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 

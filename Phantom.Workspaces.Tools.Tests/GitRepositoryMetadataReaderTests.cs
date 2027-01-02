@@ -8,8 +8,28 @@ namespace Phantom.Workspaces.Tools.Tests;
 
 public sealed class GitRepositoryMetadataReaderTests : IDisposable
 {
-    private readonly TempDirectory temporaryRoot = new("git-metadata-reader-");
+    private readonly TempDirectory temporaryRoot = TempDirectory.ForTest("metadata",
+        Phantom.Workspaces.Testing.Storage.TestStorageCleanupPolicy.NormalizeOwnedReadOnlyFiles);
     private string temporaryRootPath => this.temporaryRoot.Path;
+
+    [Theory]
+    [InlineData("$Recycle.Bin", false)]
+    [InlineData("$RECYCLE.BIN", false)]
+    [InlineData("$Recycle.Bin-backup", true)]
+    public void EnumerateGitRepositories_RecycleAncestorCaseAndSeparatorVariants_SkipsOnlyRecycleSubtree(
+        string component,
+        bool expected)
+    {
+        var root = Path.Combine(this.temporaryRootPath, component);
+        var repository = Path.Combine(root, "repository");
+        Directory.CreateDirectory(Path.Combine(repository, ".git"));
+        var discovered = GitRepositoryMetadataReader.EnumerateGitRepositories(
+            this.temporaryRootPath, int.MaxValue, [], default).ToArray();
+        Assert.Equal(expected, discovered.Contains(repository));
+        var explicitRoot = GitRepositoryMetadataReader.EnumerateGitRepositories(
+            root + Path.DirectorySeparatorChar, int.MaxValue, [], default).ToArray();
+        Assert.Equal(expected, explicitRoot.Contains(repository));
+    }
 
     public void Dispose()
     {
@@ -42,6 +62,16 @@ public sealed class GitRepositoryMetadataReaderTests : IDisposable
         Directory.CreateDirectory(plainPath);
 
         Assert.False(GitRepositoryMetadataReader.IsGitRepository(plainPath));
+    }
+
+    [Fact]
+    public void IsGitRepository_PathWithTrailingSeparator_StillDetectsDotGitDirectory()
+    {
+        var repoPath = Path.Combine(this.temporaryRootPath, "trailing-separator-repo");
+        Directory.CreateDirectory(Path.Combine(repoPath, ".git"));
+
+        Assert.True(GitRepositoryMetadataReader.IsGitRepository(
+            repoPath + Path.DirectorySeparatorChar));
     }
 
     [Fact]
@@ -86,6 +116,36 @@ public sealed class GitRepositoryMetadataReaderTests : IDisposable
 
         Assert.Single(collected);
         Assert.Equal(Path.GetFullPath(linkedPath), collected[0], StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void EnumerateLinkedWorktrees_StaleRegistrations_SkipsOnlyInvalidEntriesAndLogsOnce()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "repo");
+        var valid = Path.Combine(this.temporaryRootPath, "valid");
+        var staleA = Path.Combine(this.temporaryRootPath, "stale-a");
+        var staleZ = Path.Combine(this.temporaryRootPath, "stale-z");
+        InitializeGitRepository(root, "https://example.com/root.git");
+        using (var repo = new Repository(root))
+        {
+            repo.Worktrees.Add("a", staleA, isLocked: false);
+            repo.Worktrees.Add("m", valid, isLocked: false);
+            repo.Worktrees.Add("z", staleZ, isLocked: false);
+        }
+
+        Directory.Move(staleA, staleA + "-moved");
+        Directory.Move(staleZ, staleZ + "-moved");
+        var logger = new TestLogger<GitRepositoryMetadataReaderTests>();
+        var collected = new List<string>();
+
+        GitRepositoryMetadataReader.EnumerateLinkedWorktrees(root, logger, collected.Add);
+
+        Assert.Equal(Path.GetFullPath(valid), Assert.Single(collected), StringComparer.OrdinalIgnoreCase);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Contains("Skipped 2 invalid linked-worktree registrations", entry.Message);
+        Assert.Null(entry.Exception);
+        Assert.True(Directory.Exists(Path.Combine(root, ".git", "worktrees", "a")));
+        Assert.True(Directory.Exists(Path.Combine(root, ".git", "worktrees", "z")));
     }
 
     [Fact]
@@ -202,6 +262,59 @@ public sealed class GitRepositoryMetadataReaderTests : IDisposable
         Assert.Equal(withoutOverload, withEmptyExcludes);
         Assert.Contains(withoutOverload, r => string.Equals(r, Path.GetFullPath(repoOne), StringComparison.OrdinalIgnoreCase));
         Assert.Contains(withoutOverload, r => string.Equals(r, Path.GetFullPath(repoTwo), StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void EnumerateGitRepositories_DriveRootLikeInput_EnumeratesSuppliedRootNotProcessCurrentDirectory()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "drive-root-fixture");
+        var repositoryPath = Path.Combine(root, "repository-at-root");
+        InitializeGitRepository(repositoryPath, "https://example.com/drive-root.git");
+
+        var results = GitRepositoryMetadataReader
+            .EnumerateGitRepositories(
+                root + Path.DirectorySeparatorChar,
+                1,
+                CancellationToken.None)
+            .ToArray();
+
+        Assert.Contains(
+            results,
+            result => string.Equals(
+                Path.GetFullPath(repositoryPath),
+                Path.GetFullPath(result),
+                StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void EnumerateGitRepositories_RootRetainsTrailingSeparator_StillFindsNestedRepository()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "trailing-root");
+        var repositoryPath = Path.Combine(root, "nested", "repository");
+        InitializeGitRepository(repositoryPath, "https://example.com/trailing-root.git");
+
+        var results = GitRepositoryMetadataReader
+            .EnumerateGitRepositories(
+                root + Path.DirectorySeparatorChar,
+                2,
+                CancellationToken.None)
+            .ToArray();
+
+        Assert.Contains(
+            results,
+            result => string.Equals(
+                Path.GetFullPath(repositoryPath),
+                Path.GetFullPath(result),
+                StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void IsUnderAnyExclude_RootWithTrailingSeparator_StillMatchesExcludeAtSameRoot()
+    {
+        var root = Path.Combine(this.temporaryRootPath, "excluded-root")
+            + Path.DirectorySeparatorChar;
+
+        Assert.True(GitRepositoryMetadataReader.IsUnderAnyExclude(root, [root]));
     }
 
     private static void InitializeGitRepository(string repositoryPath, string remoteUrl)

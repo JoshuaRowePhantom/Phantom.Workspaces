@@ -11,8 +11,9 @@
     `AppContext.BaseDirectory\runtimes\<rid>\native\copilot.exe` - failed.
 
     This script extracts the produced ZIP to a temporary directory and reuses
-    Assert-CopilotRuntimePayload.ps1 to assert the nested `runtimes\<rid>\native\copilot.exe` and
-    LICENSE.md are present. It validates the SHIPPED artifact, not the publish directory, closing
+    Assert-CopilotRuntimePayload.ps1 to assert the nested SDK runtime pair, sidecars and
+    LICENSE.md are present and to start the SDK on matching architectures. It validates the
+    SHIPPED artifact, not the publish directory, closing
     the gap that let the flatten reach releases.
 
 .PARAMETER ZipPath
@@ -33,7 +34,12 @@ param(
     [Parameter(Mandatory)]
     [string] $RuntimeIdentifier,
     [Parameter()]
-    [switch] $SkipStartupSmoke
+    [switch] $SkipStartupSmoke,
+    [Parameter()]
+    [switch] $SkipSdkStartupSmoke,
+    [string] $HostBinaryLocation = $env:PHANTOM_TEST_STORAGE_BINARY,
+    [object] $ParentScope,
+    [string] $StorageRole = 'zip-c'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,6 +48,7 @@ if (-not (Test-Path -LiteralPath $ZipPath))
 {
     throw "Release zip not found: $ZipPath"
 }
+$ZipPath = (Resolve-Path -LiteralPath $ZipPath).ProviderPath
 
 $assertPayload = Join-Path $PSScriptRoot 'Assert-CopilotRuntimePayload.ps1'
 if (-not (Test-Path -LiteralPath $assertPayload))
@@ -49,25 +56,21 @@ if (-not (Test-Path -LiteralPath $assertPayload))
     throw "Companion payload assertion script not found: $assertPayload"
 }
 
-$extractRoot = Join-Path ([System.IO.Path]::GetTempPath()) "phantom-zip-validate-$([Guid]::NewGuid().ToString('N'))"
-
-try
-{
-    New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
+$repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+& (Join-Path $repositoryRoot 'scripts\Invoke-TestStorageScenario.ps1') `
+    -RepositoryRoot $repositoryRoot -HostBinaryLocation $HostBinaryLocation `
+    -ParentScope $ParentScope -Scenario $(if ($null -ne $ParentScope -or $env:PHANTOM_TEST_STORAGE_SCOPE) {
+        $StorageRole
+    } else { "zip-copilot-$RuntimeIdentifier-$([IO.Path]::GetFileName($ZipPath))" }) -Body {
+    param($storage)
+    $extractRoot = $storage.CreateDirectory('extract')
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
     [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $extractRoot)
 
     Write-Host "Extracted $ZipPath -> $extractRoot"
 
-    & $assertPayload -PayloadDirectory $extractRoot -RuntimeIdentifier $RuntimeIdentifier -SkipStartupSmoke:$SkipStartupSmoke
+    & $assertPayload -PayloadDirectory $extractRoot -RuntimeIdentifier $RuntimeIdentifier -SkipStartupSmoke:$SkipStartupSmoke -SkipSdkStartupSmoke:$SkipSdkStartupSmoke -StorageScope $storage
 
     Write-Host "Release zip runtime payload validation passed for $RuntimeIdentifier ($ZipPath)."
-}
-finally
-{
-    if (Test-Path -LiteralPath $extractRoot)
-    {
-        Remove-Item -LiteralPath $extractRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
 }

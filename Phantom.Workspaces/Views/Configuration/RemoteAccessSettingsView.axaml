@@ -3,6 +3,7 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="using:Phantom.Workspaces.ViewModels.Configuration"
+             xmlns:views="using:Phantom.Workspaces.Views.Configuration"
              mc:Ignorable="d"
              x:Class="Phantom.Workspaces.Views.Configuration.RemoteAccessSettingsView"
              x:DataType="vm:RemoteAccessSettingsViewModel">
@@ -17,10 +18,16 @@
 
         <StackPanel Spacing="4">
             <TextBlock Text="Listen URL" />
-            <TextBox PlaceholderText="http://localhost:5280" Text="{Binding ListenUrl}" />
+            <TextBox PlaceholderText="http://localhost:5280; http://0.0.0.0:5281" Text="{Binding ListenUrl}" />
+            <TextBlock Text="Enter one or more HTTP listen addresses separated by semicolons (for example: http://localhost:5280; http://0.0.0.0:5281). HTTP only; TLS is not configured here."
+                       Opacity="0.7"
+                       TextWrapping="Wrap" />
         </StackPanel>
 
-        <StackPanel Spacing="4">
+        <CheckBox Content="Host a dev tunnel from this instance"
+                  IsChecked="{Binding HostDevTunnelEnabled}" />
+
+        <StackPanel Spacing="4" IsEnabled="{Binding HostDevTunnelEnabled}">
             <TextBlock Text="Dev tunnel name" />
             <TextBox PlaceholderText="my-workspace-tunnel or auto" Text="{Binding TunnelName}" />
             <TextBlock x:Name="SettingsTunnelNameHelperText"
@@ -29,7 +36,7 @@
                        TextWrapping="Wrap" />
         </StackPanel>
 
-        <StackPanel Spacing="4">
+        <StackPanel Spacing="4" IsEnabled="{Binding HostDevTunnelEnabled}">
             <TextBlock Text="Dev tunnel access mode" />
             <ComboBox HorizontalAlignment="Stretch"
                       ItemsSource="{Binding AvailableAccessModes}"
@@ -40,6 +47,11 @@
             <TextBlock Text="Warning: anonymous tunnel access exposes workspace data without authentication."
                        Foreground="#B00020"
                        TextWrapping="Wrap" />
+        </StackPanel>
+
+        <StackPanel Spacing="4" IsEnabled="{Binding HostDevTunnelEnabled}">
+            <TextBlock Text="Authorization" FontWeight="Bold" />
+            <views:AuthSchemeSelectorView DataContext="{Binding AuthScheme}" />
         </StackPanel>
 
         <StackPanel Spacing="4">

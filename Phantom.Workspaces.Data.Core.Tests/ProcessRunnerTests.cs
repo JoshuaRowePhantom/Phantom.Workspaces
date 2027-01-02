@@ -8,6 +8,16 @@ namespace Phantom.Workspaces.Data.Tests;
 
 public sealed class ProcessRunnerTests
 {
+    [Fact]
+    public async Task RunProcessAsync_CommandInterpreterArgumentsWithArgumentList_RejectsAmbiguousInvocation()
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => ProcessRunner.RunProcessAsync(
+            new RunProcessParameters("cmd.exe", ["/c", "exit", "0"])
+            {
+                CommandInterpreterArguments = "/c exit 42",
+            }));
+    }
+
     // -----------------------------------------------------------------------
     // Basic result capture
     // -----------------------------------------------------------------------
@@ -42,20 +52,27 @@ public sealed class ProcessRunnerTests
         Assert.Equal(42, result.ExitCode);
     }
 
-    [Fact]
-    public async Task RunProcessAsync_CapturesStandardOut()
+    [Theory]
+    [InlineData(KillOnCloseAction.None)]
+    [InlineData(KillOnCloseAction.KillTree)]
+    public async Task RunProcessAsync_CapturesStandardOut(KillOnCloseAction killOnClose)
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
+        var observed = new List<string>();
         var result = await ProcessRunner.RunProcessAsync(new RunProcessParameters(
             Command: "cmd.exe",
-            Arguments: ["/c", "echo hello"]));
+            Arguments: ["/c", "echo hello"], KillOnClose: killOnClose)
+        {
+            StandardOutputObserver = observed.Add,
+        });
 
         Assert.Contains("hello", result.StandardOut);
         Assert.Empty(result.StandardError);
+        Assert.Equal(["hello"], observed);
     }
 
     [Fact]
@@ -163,30 +180,19 @@ public sealed class ProcessRunnerTests
 
     [Fact]
     [SupportedOSPlatform("windows")]
-    public void AssignToWindowsJobObject_AssignsProcessToJobObject()
+    public async Task RunProcessAsync_KillTree_AssignsBeforeResume()
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
-        using var process = Process.Start(new ProcessStartInfo("cmd.exe", "/c pause")
-        {
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        }) ?? throw new InvalidOperationException("Failed to start process.");
+        var result = await ProcessRunner.RunProcessAsync(new RunProcessParameters(
+            Command: "cmd.exe",
+            Arguments: ["/d", "/c", "exit", "0"],
+            KillOnClose: KillOnCloseAction.KillTree));
 
-        try
-        {
-            ProcessRunner.AssignToWindowsJobObject(process);
-            Assert.True(IsProcessInAnyJob(process.Handle));
-        }
-        finally
-        {
-            process.Kill(entireProcessTree: true);
-        }
+        Assert.True(result.JobAssigned);
     }
 
     [Fact]

@@ -9,19 +9,22 @@ namespace Phantom.Workspaces.Install.Tests;
 /// #1376). The script is invoked over a synthetic publish directory and the produced ZIP is
 /// inspected directly, so the structure-preserving behaviour is asserted on the real shipped seam.
 /// </summary>
-public sealed class NewReleaseZipTests
+public sealed class MxcRuntimeZipTests
 {
     private const string Rid = "win-x64";
     private static readonly string NestedRuntimeEntry = $"runtimes/{Rid}/native/copilot.exe";
+    private static readonly string MxcLibraryEntry = $"runtimes/{Rid}/native/mxc_ffi.dll";
+    private static readonly string MxcPlmEntry = $"runtimes/{Rid}/native/plm.exe";
+    private static readonly string MxcLicenseEntry = $"runtimes/{Rid}/native/MXC-LICENSE.md";
 
     [Fact]
-    public void NewReleaseZip_PreservesRuntimesNativeSubpath()
+    public async Task NewReleaseZip_PreservesRuntimesNativeSubpath()
     {
         using var sandbox = new TempDirectory();
         var publishDirectory = SeedPublishDirectory(sandbox.Path);
         var outputDirectory = Path.Combine(sandbox.Path, "packages");
 
-        var zipPath = InvokePackaging(publishDirectory, outputDirectory);
+        var zipPath = await InvokePackagingAsync(publishDirectory, outputDirectory);
 
         using var archive = ZipFile.OpenRead(zipPath);
         var entries = archive.Entries.Select(entry => entry.FullName).ToArray();
@@ -31,13 +34,13 @@ public sealed class NewReleaseZipTests
     }
 
     [Fact]
-    public void ReleaseZip_Excludes_Pdb_ButKeepsStructure()
+    public async Task ReleaseZip_Excludes_Pdb_ButKeepsStructure()
     {
         using var sandbox = new TempDirectory();
         var publishDirectory = SeedPublishDirectory(sandbox.Path);
         var outputDirectory = Path.Combine(sandbox.Path, "packages");
 
-        var zipPath = InvokePackaging(publishDirectory, outputDirectory);
+        var zipPath = await InvokePackagingAsync(publishDirectory, outputDirectory);
 
         using var archive = ZipFile.OpenRead(zipPath);
         var entries = archive.Entries.Select(entry => entry.FullName).ToArray();
@@ -46,6 +49,62 @@ public sealed class NewReleaseZipTests
         Assert.Contains("Phantom.Workspaces.exe", entries);
         Assert.Contains(NestedRuntimeEntry, entries);
         Assert.Contains($"runtimes/{Rid}/native/LICENSE.md", entries);
+    }
+
+    [Fact]
+    public async Task MxcRuntimeZip_NativeUnit_PreservesRelativePaths()
+    {
+        using var sandbox = new TempDirectory();
+        var publishDirectory = SeedPublishDirectory(sandbox.Path);
+        var outputDirectory = Path.Combine(sandbox.Path, "packages");
+
+        var zipPath = await InvokePackagingAsync(publishDirectory, outputDirectory);
+
+        using var archive = ZipFile.OpenRead(zipPath);
+        var entries = archive.Entries.Select(entry => entry.FullName).ToArray();
+        Assert.Contains(MxcLibraryEntry, entries);
+        Assert.Contains(MxcPlmEntry, entries);
+        Assert.Contains(MxcLicenseEntry, entries);
+        Assert.DoesNotContain("mxc_ffi.dll", entries);
+        Assert.DoesNotContain("plm.exe", entries);
+    }
+
+    [Fact]
+    public async Task MxcRuntimeZip_MissingZip_Fails()
+    {
+        using var sandbox = new TempDirectory();
+        var script = Path.Combine(
+            FindRepositoryRoot().FullName, "packaging", "validate", "Assert-MxcRuntimeZip.ps1");
+        var startInfo = new ProcessStartInfo("pwsh")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        startInfo.ArgumentList.Add("-NoProfile");
+        startInfo.ArgumentList.Add("-NonInteractive");
+        startInfo.ArgumentList.Add("-File");
+        startInfo.ArgumentList.Add(script);
+        startInfo.ArgumentList.Add("-ZipPath");
+        startInfo.ArgumentList.Add(Path.Combine(sandbox.Path, "missing.zip"));
+        startInfo.ArgumentList.Add("-RuntimeIdentifier");
+        startInfo.ArgumentList.Add(Rid);
+        startInfo.ArgumentList.Add("-ManagedOutputPath");
+        startInfo.ArgumentList.Add(sandbox.Path);
+        var owner = Phantom.Workspaces.Testing.Storage.TestStorageBroker.GetOwnedScope(sandbox.Path);
+        owner.ConfigureChildProcess(startInfo);
+        using var use = owner.AcquireUse("Missing release archive validator exit and pipe drains");
+
+        using var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Failed to start MXC zip validator.");
+        var stderrRead = process.StandardError.ReadToEndAsync();
+        var stdoutRead = process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var stderr = await stderrRead;
+        await stdoutRead;
+
+        Assert.NotEqual(0, process.ExitCode);
+        Assert.Contains("Release zip not found", stderr, StringComparison.Ordinal);
     }
 
     private static string SeedPublishDirectory(string root)
@@ -58,10 +117,13 @@ public sealed class NewReleaseZipTests
         File.WriteAllText(Path.Combine(publishDirectory, "Phantom.Workspaces.pdb"), "pdb-bytes");
         File.WriteAllText(Path.Combine(nativeDirectory, "copilot.exe"), "copilot-bytes");
         File.WriteAllText(Path.Combine(nativeDirectory, "LICENSE.md"), "GitHub Copilot CLI License");
+        File.WriteAllText(Path.Combine(nativeDirectory, "mxc_ffi.dll"), "mxc-bytes");
+        File.WriteAllText(Path.Combine(nativeDirectory, "plm.exe"), "plm-bytes");
+        File.WriteAllText(Path.Combine(nativeDirectory, "MXC-LICENSE.md"), "MIT License");
         return publishDirectory;
     }
 
-    private static string InvokePackaging(string publishDirectory, string outputDirectory)
+    private static async Task<string> InvokePackagingAsync(string publishDirectory, string outputDirectory)
     {
         var script = Path.Combine(
             FindRepositoryRoot().FullName, "packaging", "zip", "New-ReleaseZip.ps1");
@@ -85,12 +147,17 @@ public sealed class NewReleaseZipTests
         startInfo.ArgumentList.Add(Rid);
         startInfo.ArgumentList.Add("-OutputDirectory");
         startInfo.ArgumentList.Add(outputDirectory);
+        var owner = Phantom.Workspaces.Testing.Storage.TestStorageBroker.GetOwnedScope(publishDirectory);
+        owner.ConfigureChildProcess(startInfo);
+        using var use = owner.AcquireUse("Release packaging process and stdout/stderr drain");
 
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start pwsh for New-ReleaseZip.ps1.");
-        var stdout = process.StandardOutput.ReadToEnd();
-        var stderr = process.StandardError.ReadToEnd();
-        process.WaitForExit();
+        var stdoutRead = process.StandardOutput.ReadToEndAsync();
+        var stderrRead = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var stdout = await stdoutRead;
+        var stderr = await stderrRead;
 
         Assert.True(
             process.ExitCode == 0,
@@ -121,25 +188,14 @@ public sealed class NewReleaseZipTests
     {
         public TempDirectory()
         {
-            this.Path = System.IO.Path.Combine(
-                System.IO.Path.GetTempPath(), $"phantom-releasezip-test-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(this.Path);
+            this.Path = Phantom.Workspaces.Testing.TempDirectory.ForTest("release-zip").Path;
         }
 
         public string Path { get; }
 
         public void Dispose()
         {
-            try
-            {
-                if (Directory.Exists(this.Path))
-                {
-                    Directory.Delete(this.Path, recursive: true);
-                }
-            }
-            catch (IOException)
-            {
-            }
+            Phantom.Workspaces.Testing.TempDirectory.RequestCleanup(this.Path);
         }
     }
 }

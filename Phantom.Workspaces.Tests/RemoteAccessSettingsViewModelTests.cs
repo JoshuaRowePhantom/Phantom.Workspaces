@@ -13,6 +13,7 @@ public sealed class RemoteAccessSettingsViewModelTests
     {
         var existing = new DevTunnelConfiguration
         {
+            HostingEnabled = false,
             TunnelId = "tunnel-123",
             TunnelName = "old-name",
             HostedPorts = [5280, 5281],
@@ -21,6 +22,7 @@ public sealed class RemoteAccessSettingsViewModelTests
 
         var viewModel = new RemoteAccessSettingsViewModel(new RemoteHostingSettings(), existing)
         {
+            HostDevTunnelEnabled = true,
             TunnelName = "new-name",
             DevTunnelAccessMode = DevTunnelAccessMode.Anonymous,
         };
@@ -34,6 +36,42 @@ public sealed class RemoteAccessSettingsViewModelTests
         // Updated from the editable view-model state.
         Assert.Equal("new-name", projected.TunnelName);
         Assert.Equal(DevTunnelAccessMode.Anonymous, projected.AccessMode);
+        Assert.True(projected.HostingEnabled);
+    }
+
+    [AvaloniaFact]
+    public void Constructor_SeedsHostDevTunnelEnabled_FromConfiguration()
+    {
+        var viewModel = new RemoteAccessSettingsViewModel(
+            new RemoteHostingSettings(),
+            new DevTunnelConfiguration { HostingEnabled = true });
+
+        Assert.True(viewModel.HostDevTunnelEnabled);
+    }
+
+    [AvaloniaFact]
+    public void ToDevTunnelConfiguration_ProjectsHostingEnabledFlag()
+    {
+        var existing = new DevTunnelConfiguration { HostingEnabled = true, TunnelName = "saved-name" };
+        var viewModel = new RemoteAccessSettingsViewModel(new RemoteHostingSettings(), existing)
+        {
+            HostDevTunnelEnabled = false,
+        };
+
+        var projected = viewModel.ToDevTunnelConfiguration(existing);
+
+        Assert.False(projected.HostingEnabled);
+        Assert.Equal("saved-name", projected.TunnelName);
+    }
+
+    [AvaloniaFact]
+    public void LegacyConfigWithTunnelName_MigratesToHostingEnabledTrue()
+    {
+        var viewModel = new RemoteAccessSettingsViewModel(
+            new RemoteHostingSettings(),
+            new DevTunnelConfiguration { TunnelName = "legacy-name" });
+
+        Assert.True(viewModel.HostDevTunnelEnabled);
     }
 
     [AvaloniaFact]
@@ -73,7 +111,7 @@ public sealed class RemoteAccessSettingsViewModelTests
         var settings = viewModel.ToRemoteHostingSettings();
 
         Assert.True(settings.Enabled);
-        Assert.Equal("http://localhost:6001", settings.ListenUrl);
+        Assert.Equal("http://localhost:6001", Assert.Single(settings.ListenUrls));
         Assert.True(settings.AcceptReverseExecution);
     }
 
@@ -98,5 +136,144 @@ public sealed class RemoteAccessSettingsViewModelTests
             userComputerProfileOverride: "second-instance");
 
         Assert.Equal("second-instance", viewModel.UserComputerProfileOverride);
+    }
+
+    [AvaloniaFact]
+    public void RemoteAccessSettingsViewModel_WildcardStarListenUrl_WhenHostingEnabled_IsValid()
+    {
+        var viewModel = new RemoteAccessSettingsViewModel
+        {
+            HostingEnabled = true,
+            ListenUrl = "http://*:5280",
+        };
+
+        Assert.True(viewModel.IsValid);
+        Assert.Null(viewModel.ValidationMessage);
+    }
+
+    [AvaloniaFact]
+    public void RemoteAccessSettingsViewModel_WildcardPlusListenUrl_WhenHostingEnabled_IsValid()
+    {
+        var viewModel = new RemoteAccessSettingsViewModel
+        {
+            HostingEnabled = true,
+            ListenUrl = "http://+:5280",
+        };
+
+        Assert.True(viewModel.IsValid);
+        Assert.Null(viewModel.ValidationMessage);
+    }
+
+    [AvaloniaFact]
+    public void RemoteAccessSettingsViewModel_AbsoluteListenUrl_WhenHostingEnabled_RemainsValid()
+    {
+        foreach (var listenUrl in new[] { "http://[::]:5280", "http://0.0.0.0:5280", "http://localhost:5280" })
+        {
+            var viewModel = new RemoteAccessSettingsViewModel
+            {
+                HostingEnabled = true,
+                ListenUrl = listenUrl,
+            };
+
+            Assert.True(viewModel.IsValid, $"Expected {listenUrl} to be valid.");
+            Assert.Null(viewModel.ValidationMessage);
+        }
+    }
+
+    [AvaloniaFact]
+    public void RemoteAccessSettingsViewModel_MalformedListenUrl_WhenHostingEnabled_IsInvalid()
+    {
+        foreach (var listenUrl in new[] { "not a url", "*", "http://*:99999999" })
+        {
+            var viewModel = new RemoteAccessSettingsViewModel
+            {
+                HostingEnabled = true,
+                ListenUrl = listenUrl,
+            };
+
+            Assert.False(viewModel.IsValid, $"Expected {listenUrl} to be invalid.");
+            Assert.Equal(
+                "Listen URL must be a valid absolute URL, or a wildcard binding such as http://*:5280 or http://+:5280, when hosting is enabled.",
+                viewModel.ValidationMessage);
+        }
+    }
+
+    [AvaloniaFact]
+    public void RemoteAccessSettingsViewModel_WildcardListenUrl_WhenHostingDisabled_IsValid()
+    {
+        var viewModel = new RemoteAccessSettingsViewModel
+        {
+            HostingEnabled = false,
+            ListenUrl = "not a url",
+        };
+
+        Assert.True(viewModel.IsValid);
+        Assert.Null(viewModel.ValidationMessage);
+    }
+
+    [AvaloniaFact]
+    public void RemoteAccessSettingsViewModel_WildcardListenUrl_RoundTripsThroughToRemoteHostingSettings()
+    {
+        var viewModel = new RemoteAccessSettingsViewModel
+        {
+            HostingEnabled = true,
+            ListenUrl = "http://*:5280",
+        };
+
+        var settings = viewModel.ToRemoteHostingSettings();
+
+        Assert.Equal("http://*:5280", Assert.Single(settings.ListenUrls));
+    }
+
+    [AvaloniaFact]
+    public void RemoteAccessSettingsViewModel_MultipleListenUrls_WhenHostingEnabled_AreValid()
+    {
+        var viewModel = new RemoteAccessSettingsViewModel
+        {
+            HostingEnabled = true,
+            ListenUrl = "http://localhost:5280; http://0.0.0.0:5281; http://*:5282",
+        };
+
+        Assert.True(viewModel.IsValid);
+        Assert.Null(viewModel.ValidationMessage);
+
+        var settings = viewModel.ToRemoteHostingSettings();
+        Assert.Equal(
+            ["http://localhost:5280", "http://0.0.0.0:5281", "http://*:5282"],
+            settings.ListenUrls);
+    }
+
+    [AvaloniaFact]
+    public void RemoteAccessSettingsViewModel_ToDevTunnelConfiguration_ProjectsAuthentication()
+    {
+        var existing = new DevTunnelConfiguration();
+        var viewModel = new RemoteAccessSettingsViewModel(new RemoteHostingSettings(), existing);
+        viewModel.AuthScheme.Scheme = RemoteAuthentication.EntraScheme;
+        viewModel.AuthScheme.Entra.ClientId = "client-abc";
+        viewModel.AuthScheme.Entra.Authority = "https://login.microsoftonline.com/tenant";
+
+        var projected = viewModel.ToDevTunnelConfiguration(existing);
+
+        Assert.NotNull(projected.Authentication);
+        Assert.Equal(RemoteAuthentication.EntraScheme, projected.Authentication!.Scheme);
+        Assert.Equal("client-abc", projected.Authentication.ClientId);
+        Assert.Equal("https://login.microsoftonline.com/tenant", projected.Authentication.Authority);
+    }
+
+    [AvaloniaFact]
+    public void AuthScheme_LegacyGitHubConfig_LoadsWithGithubSelected()
+    {
+        // A dev-tunnel config with no authentication (legacy) must default to the github scheme,
+        // valid and ready to save without any additional fields.
+        var viewModel = new RemoteAccessSettingsViewModel(
+            new RemoteHostingSettings(),
+            new DevTunnelConfiguration());
+
+        Assert.Equal(RemoteAuthentication.GithubScheme, viewModel.AuthScheme.Scheme);
+        Assert.True(viewModel.AuthScheme.IsValid);
+        Assert.True(viewModel.IsValid);
+        Assert.Equal(
+            RemoteAuthentication.GithubScheme,
+            viewModel.ToDevTunnelConfiguration(new DevTunnelConfiguration()).Authentication!.Scheme);
     }
 }

@@ -1,6 +1,6 @@
 {
   "$id": "https://schemas.workspaces.phantom.to/workspaces/data/core/agent-session.json",
-  "description": "Schema for agent session entities that track conversational state and runtime context.",
+  "description": "Schema for agent session entities that track conversational state and runtime context. When a session is resumed, MCP-server tool resources are re-resolved against the resuming executor's machine/user context (the search prefixes machine profile, '${USER}/mcp-servers', then 'defaults/mcp-servers'), so the same session may bind to a different mcp-server entity on a different machine.",
   "allOf": [
     {
       "$ref": "entity.json"
@@ -25,6 +25,58 @@
       "type": "string",
       "format": "uuid",
       "description": "Entity ID of the user-computer-profile hosting this agent session."
+    },
+    "owning-profile-entity-id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Current authoritative runtime owner. Set when ownership is acquired or transferred; host-profile-entity-id remains the legacy fallback."
+    },
+    "ownership-generation": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Monotonic generation of the profile ownership lease."
+    },
+    "runtime-state": {
+      "type": "string",
+      "enum": ["running", "stopped", "interrupted", "restarting"],
+      "description": "Persisted state of the owner runtime."
+    },
+    "runtime-epoch": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Unique epoch of the currently running owner runtime."
+    },
+    "runtime-lease-expiry": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Authoritative expiry of the current runtime ownership lease."
+    },
+    "last-stopped-runtime-epoch": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Epoch most recently stopped or recovered as interrupted."
+    },
+    "restart-operations": {
+      "type": "object",
+      "description": "Owner-authorized restart journal keyed by command UUID, including runtime identity, durable pending-input/effective-configuration checkpoint, viewer barrier and reconciliation outcome.",
+      "propertyNames": { "format": "uuid" },
+      "additionalProperties": { "type": "object" }
+    },
+    "trust-profile-reference": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Trust profile selected for reconstructing runtime trust intent."
+    },
+    "expected-trust-profile-revision": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Opaque expected concurrency revision of the selected trust profile."
+    },
+    "continue-in-background": {
+      "type": "boolean",
+      "default": false,
+      "description": "Whether this session may continue when its last viewer closes."
     },
     "agent-definition-reference": {
       "$ref": "core.json#/$defs/entity-reference",
@@ -53,6 +105,29 @@
       "description": "Parameter values supplied when this session was created. Keyed by parameter name; all values are strings. The well-known key `working-directory` (kind: string) sets the working directory forwarded to the agent process; supported by the `github-copilot` and `workspaces` manifests.",
       "additionalProperties": { "type": "string" }
     },
+    "parameter-selections": {
+      "type": "object",
+      "description": "NEW (#1434/#1437, per-component-executor-binding, M7). Typed launch-parameter selections keyed by parameter name; each value is a structured JSON selection object (e.g. an `executor` parameter records `{\"trust-profile\":\"<name-or-id>\"}` or `{\"user-computer-profile\":\"<entity-id>\"}`). This is a sibling of the `string->string` `parameter-values` text-templating map; the executor selection is NOT stored as a JSON-encoded string in `parameter-values`, which stays string-only.",
+      "additionalProperties": true
+    },
+    "executor-bindings": {
+      "type": "object",
+      "description": "The resolved executors for this session, so the topology reconstructs on resume. Every value is a closed executor-connection-descriptor.",
+      "properties": {
+        "session": {
+          "$ref": "executor-connection-descriptor.json",
+          "description": "The explicit overall session executor connection-descriptor (default `{\"type\":\"local\"}`); per-component executors override it."
+        },
+        "components": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "executor-connection-descriptor.json"
+          },
+          "description": "Per-executor map of executor name -> resolved connection-descriptor object (never a bare client-instance string)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
     "auto-resume": {
       "type": "object",
       "description": "When present, the identified trusted executor will automatically resume this agent session on startup, sending the configured resume prompt as the opening message.",
@@ -68,6 +143,12 @@
       },
       "required": ["trusted-executor"]
     }
+  },
+  "dependentRequired": {
+    "trust-profile-reference": ["expected-trust-profile-revision"],
+    "expected-trust-profile-revision": ["trust-profile-reference"],
+    "runtime-epoch": ["runtime-lease-expiry"],
+    "runtime-lease-expiry": ["runtime-epoch"]
   },
   "required": [
     "entity-types",

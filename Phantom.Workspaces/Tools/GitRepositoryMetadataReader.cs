@@ -48,7 +48,7 @@ public static class GitRepositoryMetadataReader
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var rootFullPath = Path.GetFullPath(root);
 
-        if (IsUnderAnyExclude(rootFullPath, excludes))
+        if (GitWorkspacePath.IsRecycled(rootFullPath) || IsUnderAnyExclude(rootFullPath, excludes))
         {
             logger?.LogDebug("Skipping excluded directory: {Path}", rootFullPath);
             yield break;
@@ -97,7 +97,7 @@ public static class GitRepositoryMetadataReader
                     continue;
                 }
 
-                if (IsUnderAnyExclude(subdirectory, excludes))
+                if (GitWorkspacePath.IsRecycled(subdirectory) || IsUnderAnyExclude(subdirectory, excludes))
                 {
                     logger?.LogDebug("Skipping excluded directory: {Path}", subdirectory);
                     continue;
@@ -111,8 +111,8 @@ public static class GitRepositoryMetadataReader
     /// <summary>
     /// Returns true if <paramref name="path"/> is equal to, or lies under, any of the supplied
     /// exclude paths. Excludes are expected to be already expanded (env-var substituted) and
-    /// normalized via <see cref="Path.GetFullPath(string)"/> with trailing separators trimmed.
-    /// A directory-separator boundary is required to avoid false positives such as
+    /// normalized via <see cref="Path.GetFullPath(string)"/>. Path-relative comparison provides
+    /// a directory-separator boundary to avoid false positives such as
     /// <c>C:\root\TempStuff</c> matching an exclude of <c>C:\root\Temp</c>.
     /// </summary>
     internal static bool IsUnderAnyExclude(string path, IReadOnlyCollection<string> excludes)
@@ -125,8 +125,7 @@ public static class GitRepositoryMetadataReader
         string fullPath;
         try
         {
-            fullPath = Path.GetFullPath(path)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            fullPath = Path.GetFullPath(path);
         }
         catch (ArgumentException)
         {
@@ -140,17 +139,25 @@ public static class GitRepositoryMetadataReader
                 continue;
             }
 
-            if (string.Equals(fullPath, exclude, StringComparison.OrdinalIgnoreCase))
+            string relativePath;
+            try
             {
-                return true;
+                relativePath = Path.GetRelativePath(Path.GetFullPath(exclude), fullPath);
+            }
+            catch (ArgumentException)
+            {
+                continue;
             }
 
-            if (fullPath.StartsWith(exclude + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            if (fullPath.StartsWith(exclude + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(relativePath, ".", StringComparison.Ordinal)
+                || (!Path.IsPathFullyQualified(relativePath)
+                    && !string.Equals(relativePath, "..", StringComparison.Ordinal)
+                    && !relativePath.StartsWith(
+                        $"..{Path.DirectorySeparatorChar}",
+                        StringComparison.Ordinal)
+                    && !relativePath.StartsWith(
+                        $"..{Path.AltDirectorySeparatorChar}",
+                        StringComparison.Ordinal)))
             {
                 return true;
             }
@@ -171,8 +178,16 @@ public static class GitRepositoryMetadataReader
         try
         {
             using var repository = new Repository(rootRepoPath);
+            var invalidRegistrationCount = 0;
             foreach (var worktree in repository.Worktrees)
             {
+                // LibGit2Sharp yields null when a registered worktree fails validation.
+                if (worktree is null)
+                {
+                    invalidRegistrationCount++;
+                    continue;
+                }
+
                 try
                 {
                     using var worktreeRepo = worktree.WorktreeRepository;
@@ -186,6 +201,12 @@ public static class GitRepositoryMetadataReader
                 {
                     logger?.LogDebug(ex, "Could not open linked worktree '{WorktreeName}' of '{RootRepoPath}'.", worktree.Name, rootRepoPath);
                 }
+            }
+
+            if (invalidRegistrationCount > 0)
+            {
+                logger?.LogWarning("Skipped {Count} invalid linked-worktree registrations while enumerating '{RootRepoPath}'.",
+                    invalidRegistrationCount, rootRepoPath);
             }
         }
         catch (RepositoryNotFoundException ex)

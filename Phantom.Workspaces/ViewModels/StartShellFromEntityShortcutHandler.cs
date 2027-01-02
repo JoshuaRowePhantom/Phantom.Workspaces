@@ -43,7 +43,8 @@ public sealed class StartShellFromEntityShortcutHandler : ShortcutHandler
     public override ValueTask<bool> ShouldApplyTo(
         MainWindowViewModel mainWindowViewModel,
         Shortcut shortcut,
-        SubscribedEntityViewModel entityViewModel)
+        SubscribedEntityViewModel entityViewModel,
+        CancellationToken cancellationToken = default)
     {
         return ValueTask.FromResult(shortcut == Shortcut.StartShell
             && TryGetWorkingDirectory(entityViewModel) is not null);
@@ -94,6 +95,7 @@ public sealed class StartShellFromEntityShortcutHandler : ShortcutHandler
                 {
                     TabId = $"shell-start:{entityViewModel.EntityId}",
                     TabTitle = "Start Shell",
+                    WorkspaceId = mainWindowViewModel.SelectedWorkspacePane?.Id,
                 },
                 "Could not start shell",
                 $"Could not start shell on {targetClientInstance}: {exception.Message}",
@@ -319,5 +321,4 @@ public sealed class StartShellFromEntityShortcutHandler : ShortcutHandler
         public ValueTask DisposeAsync() => this.channelStream.DisposeAsync();
     }
 }
-
 

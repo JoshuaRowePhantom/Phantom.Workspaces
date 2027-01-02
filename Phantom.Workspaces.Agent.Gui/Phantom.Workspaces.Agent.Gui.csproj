@@ -20,6 +20,7 @@
     <PackageReference Include="Dock.Avalonia" />
     <PackageReference Include="Dock.Model.Mvvm" />
     <PackageReference Include="Markdig.Signed" />
+    <PackageReference Include="AngleSharp" />
     <PackageReference Include="System.CommandLine" />
     <!-- Referenced unconditionally so restore is configuration-independent and the
          #if DEBUG AttachDeveloperTools() call always resolves during no-restore parallel

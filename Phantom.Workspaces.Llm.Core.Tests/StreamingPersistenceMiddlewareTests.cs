@@ -4,12 +4,168 @@ using Microsoft.Extensions.AI;
 using MongoDB.Bson;
 using Phantom.Workspaces.Llm.Interfaces;
 using System.Collections.Concurrent;
+using System.Text.Json;
 using Phantom.Workspaces.Llm.Tests;
 
 namespace Phantom.Workspaces.Llm.Core.Tests;
 
 public class StreamingPersistenceMiddlewareTests
 {
+    [Theory]
+    [InlineData(64)]
+    [InlineData(128)]
+    public async Task GrowingMessage_CoalescesOnlyWhenStableAndVisitsEachInputOnce(int count)
+    {
+        var updates = Enumerable.Range(0, count).Select(index => new ChatResponseUpdate
+        {
+            MessageId = "growing",
+            Role = ChatRole.Assistant,
+            Contents = [new TextContent($"{index:D4}"), new FunctionCallContent($"call-{index}", "tool",
+                new Dictionary<string, object?> { ["complete"] = new string('a', 65536) })],
+        }).Append(new ChatResponseUpdate { FinishReason = ChatFinishReason.Stop }).ToArray();
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, _) = CreateMiddleware(store, updates);
+        await using var iterator = middleware.GetStreamingResponseAsync([]).GetAsyncEnumerator();
+        for (var index = 0; index < count; index++)
+        {
+            Assert.True(await iterator.MoveNextAsync());
+            Assert.Same(updates[index], iterator.Current);
+            Assert.Empty(store.StoredMessages);
+            Assert.Equal(0, middleware.CoalescedUpdates);
+            Assert.Equal(0, middleware.MessageMaterializations);
+        }
+        Assert.True(await iterator.MoveNextAsync());
+        Assert.Equal(count + 1, middleware.AcceptedUpdates);
+        Assert.Equal(count * 2, middleware.InputContents);
+        Assert.Equal(count + 1, middleware.CoalescedUpdates);
+        Assert.Equal(count * 2, middleware.CoalescedContents);
+        Assert.Equal(1, middleware.MessageMaterializations);
+        var actual = Assert.Single(store.StoredMessages);
+        var expected = Assert.Single(updates.ToChatResponse().Messages);
+        expected.CreatedAt = actual.CreatedAt;
+        expected.AdditionalProperties = actual.AdditionalProperties;
+        Assert.Equal(JsonSerializer.Serialize(expected, AIJsonUtilities.DefaultOptions),
+            JsonSerializer.Serialize(actual, AIJsonUtilities.DefaultOptions));
+        Assert.False(await iterator.MoveNextAsync());
+        Assert.Equal(1, middleware.MessageMaterializations);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MessageBoundariesAndMetadata_MatchSdkWithoutReprocessingStablePrefix(bool terminal)
+    {
+        var timestamp = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+        ChatResponseUpdate[] updates =
+        [
+            new() { Contents = [new TextContent("first")], CreatedAt = DateTimeOffset.UnixEpoch },
+            new() { MessageId = "a", AuthorName = "writer", CreatedAt = timestamp,
+                AdditionalProperties = new() { ["first"] = 1 }, Contents = [new TextContent(" next")] },
+            new() { MessageId = "", AuthorName = "", AdditionalProperties = new() { ["response-only"] = true },
+                Contents = [new TextContent(" empty")] },
+            new() { MessageId = "a", AuthorName = "writer", CreatedAt = timestamp.AddDays(1),
+                AdditionalProperties = new() { ["second"] = 2 }, Contents = [new FunctionCallContent("call", "read")] },
+            new() { Role = ChatRole.Tool, Contents = [new FunctionResultContent("call", "complete")] },
+            new() { MessageId = "b", Contents = [new TextContent("second message")] },
+            new() { MessageId = "c", Role = ChatRole.Assistant, Contents = [new TextContent("third")] },
+            new() { AuthorName = "different", Contents = [new TextContent("fourth")],
+                FinishReason = terminal ? ChatFinishReason.Stop : null },
+        ];
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, session) = CreateMiddleware(store, updates);
+        var received = await ConsumeAsync(middleware, session);
+        Assert.Equal(updates, received);
+        var expected = updates.ToChatResponse().Messages;
+        Assert.Equal(expected.Count, store.StoredMessages.Count);
+        for (var index = 0; index < expected.Count; index++)
+        {
+            expected[index].CreatedAt ??= store.StoredMessages[index].CreatedAt;
+            expected[index].AdditionalProperties ??= [];
+            expected[index].AdditionalProperties![StreamingPersistenceMiddleware.AssistantRunIdProperty] =
+                store.StoredMessages[index].AdditionalProperties![StreamingPersistenceMiddleware.AssistantRunIdProperty];
+            Assert.Equal(JsonSerializer.Serialize(expected[index], AIJsonUtilities.DefaultOptions),
+                JsonSerializer.Serialize(store.StoredMessages[index], AIJsonUtilities.DefaultOptions));
+        }
+        Assert.Equal(updates.Length, middleware.AcceptedUpdates);
+        Assert.Equal(updates.Length, middleware.CoalescedUpdates);
+        Assert.Equal(updates.Sum(update => update.Contents.Count), middleware.InputContents);
+        Assert.Equal(middleware.InputContents, middleware.CoalescedContents);
+        Assert.Equal(expected.Count, middleware.MessageMaterializations);
+    }
+
+    [Fact]
+    public async Task TerminalThenFurtherUpdates_PreserveOriginalPersistenceCadenceAndCompleteContent()
+    {
+        ChatResponseUpdate[] updates =
+        [
+            new() { MessageId = "one", Contents = [new TextContent("first")], FinishReason = ChatFinishReason.Stop },
+            new() { MessageId = "one", FinishReason = ChatFinishReason.Stop },
+            new() { MessageId = "one", Contents = [new TextContent(" continued")] },
+            new() { MessageId = "two", Contents = [new TextContent("second")] },
+        ];
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, session) = CreateMiddleware(store, updates);
+        Assert.Equal(updates, await ConsumeAsync(middleware, session));
+        Assert.Equal(["first", "first continued", "second"], store.StoredMessages.Select(GetText));
+        Assert.Equal(["one", "one", "two"], store.StoredMessages.Select(message => message.MessageId));
+        Assert.Equal(3, middleware.MessageMaterializations);
+    }
+
+    [Fact]
+    public async Task AdjacentTextAndReasoning_AreCoalescedOnlyOnceWithCompleteSdkContent()
+    {
+        var updates = Enumerable.Range(0, 128).Select(index => new ChatResponseUpdate
+        {
+            MessageId = "text",
+            Contents = [new TextContent(new string('t', 8192))],
+        }).Concat(
+        [
+            new ChatResponseUpdate { MessageId = "reasoning", Contents = [new TextReasoningContent("reason")] },
+            new ChatResponseUpdate { Contents = [new TextReasoningContent(" continued") { ProtectedData = "protected" }] },
+        ]).ToArray();
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, session) = CreateMiddleware(store, updates);
+        await ConsumeAsync(middleware, session);
+        Assert.Equal(new string('t', 128 * 8192), GetText(store.StoredMessages[0]));
+        var reasoning = Assert.IsType<TextReasoningContent>(Assert.Single(store.StoredMessages[1].Contents));
+        Assert.Equal("reason continued", reasoning.Text);
+        Assert.Equal("protected", reasoning.ProtectedData);
+        Assert.Equal(2, middleware.MessageMaterializations);
+        Assert.Equal(updates.Length, middleware.CoalescedUpdates);
+        Assert.Equal(updates.Length, middleware.CoalescedContents);
+    }
+
+    [Fact]
+    public async Task DocumentOrigin_MessagePersistenceAndJsonReload_PreserveGenerationDirectory()
+    {
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, session) = CreateMiddleware(store, [MakeUpdate("report.md", finishReason: "stop")]);
+        var origin = new AgentDocumentOrigin(@"C:\original\directory", true);
+        middleware.SetAssistantRunId("original-run", origin);
+        await ConsumeAsync(middleware, session);
+        var serialized = JsonSerializer.Serialize(Assert.Single(store.StoredMessages), AIJsonUtilities.DefaultOptions);
+        var reloaded = JsonSerializer.Deserialize<ChatMessage>(serialized, AIJsonUtilities.DefaultOptions)!;
+        Assert.Equal(origin, AgentDocumentOrigin.Read(reloaded));
+        Assert.Null(AgentDocumentOrigin.Read(new ChatMessage(ChatRole.Assistant, "legacy report.md")));
+        var persisted = new InMemoryAgentPersistenceStore();
+        await persisted.StoreAsync(new StoreRequestAgent
+        {
+            Agent = new PersistedAgent
+            {
+                AgentSessionId = "origin-restart",
+                AgentDefinitionJson = BsonDocument.Parse("""
+                    {"kind":"prompt","name":"origin","model":{"id":"echo","provider":"echo","apiType":"Echo"},"tools":[]}
+                    """),
+            },
+            NewMessages = [reloaded],
+        });
+        await using var factory = new AgentChatFactory(persisted, new AgentServices(), TaskScheduler.Default);
+        await using var lease = await factory.GetAsync(new Phantom.Workspaces.Llm.Interfaces.AgentSessionId("origin-restart"));
+        var restoredItem = Assert.Single(lease.AgentChat.History, item => item.Role == ChatRole.Assistant);
+        Assert.Equal(origin, restoredItem.DocumentOrigin);
+        Assert.Equal("original-run", restoredItem.AssistantRunId);
+    }
+
     private const string AgentSessionId = "test-session-id";
 
     [Fact]
@@ -25,6 +181,35 @@ public class StreamingPersistenceMiddlewareTests
         Assert.Single(updates);
         Assert.Single(spyStore.StoredMessages);
         Assert.Equal("hello", GetText(spyStore.StoredMessages[0]));
+    }
+
+    [Fact]
+    public async Task SeparateServiceCallsWithinOneAssistantRun_PersistSameBoundary()
+    {
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, session) = CreateMiddleware(store, [MakeUpdate("one", finishReason: "stop")]);
+        middleware.SetAssistantRunId("run-1");
+        await ConsumeAsync(middleware, session);
+        await ConsumeAsync(middleware, session);
+        middleware.SetAssistantRunId("run-2");
+        await ConsumeAsync(middleware, session);
+        Assert.Equal(["run-1", "run-1", "run-2"], store.StoredMessages.Select(message =>
+            message.AdditionalProperties?[StreamingPersistenceMiddleware.AssistantRunIdProperty]?.ToString() ?? string.Empty).ToArray());
+    }
+
+    [Fact]
+    public async Task NormalStreamEndWithoutFinishReason_PersistsTrailingToolResult()
+    {
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, session) = CreateMiddleware(store,
+        [
+            new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new FunctionCallContent("call", "read")] },
+            new ChatResponseUpdate { Role = ChatRole.Tool, Contents = [new FunctionResultContent("call", "value")] },
+        ]);
+        await ConsumeAsync(middleware, session);
+        Assert.Equal(2, store.StoredMessages.Count);
+        Assert.Equal(store.StoredMessages[0].AdditionalProperties?[StreamingPersistenceMiddleware.AssistantRunIdProperty]?.ToString(),
+            store.StoredMessages[1].AdditionalProperties?[StreamingPersistenceMiddleware.AssistantRunIdProperty]?.ToString());
     }
 
     [Fact]
@@ -69,6 +254,61 @@ public class StreamingPersistenceMiddlewareTests
     }
 
     [Fact]
+    public async Task StreamingPersistenceMiddleware_LastMessageStabilizedByTerminalFinishReason_IsPersistedBeforeStreamCompletes()
+    {
+        var spyStore = new SpyAgentPersistenceStore();
+        var terminalGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var terminalPullStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new TerminalGatingChatClient(
+            terminalGate,
+            terminalPullStarted,
+            [
+                new ChatResponseUpdate
+                {
+                    Role = ChatRole.Assistant,
+                    Contents = [new FunctionCallContent("call-shell-1", "shell", null)],
+                },
+                new ChatResponseUpdate
+                {
+                    Role = ChatRole.Tool,
+                    Contents = [new FunctionResultContent("call-shell-1", "shell-ok")],
+                },
+                new ChatResponseUpdate
+                {
+                    Role = ChatRole.Assistant,
+                    FinishReason = ChatFinishReason.Stop,
+                },
+            ]);
+        var provider = CreateProvider(spyStore);
+        var middleware = new StreamingPersistenceMiddleware(client, provider, spyStore);
+        var session = CreateSession(provider);
+        middleware.SetCurrentSession(session);
+        var enumerator = middleware.GetStreamingResponseAsync([], null, CancellationToken.None)
+            .GetAsyncEnumerator(CancellationToken.None);
+
+        Assert.True(await enumerator.MoveNextAsync());
+        Assert.True(await enumerator.MoveNextAsync());
+        Assert.Single(spyStore.StoredMessages);
+        Assert.DoesNotContain(
+            spyStore.StoredMessages,
+            message => message.Contents.OfType<FunctionResultContent>()
+                .Any(result => result.CallId == "call-shell-1"));
+
+        var terminalMove = enumerator.MoveNextAsync().AsTask();
+        await terminalPullStarted.Task;
+        Assert.False(terminalMove.IsCompleted);
+
+        terminalGate.SetResult();
+        Assert.True(await terminalMove);
+        Assert.Contains(
+            spyStore.StoredMessages,
+            message => message.Contents.OfType<FunctionResultContent>()
+                .Any(result => result.CallId == "call-shell-1"));
+
+        await enumerator.DisposeAsync();
+    }
+
+    [Fact]
     public async Task NUpdates_EachPersistedExactlyOnce()
     {
         // Four updates forming four distinct messages via alternating role transitions:
@@ -101,6 +341,16 @@ public class StreamingPersistenceMiddlewareTests
         Assert.Equal(ChatRole.Tool,      spyStore.StoredMessages[1].Role);
         Assert.Equal(ChatRole.Assistant, spyStore.StoredMessages[2].Role);
         Assert.Equal(ChatRole.Tool,      spyStore.StoredMessages[3].Role);
+        var runIds = spyStore.StoredMessages.Select(message =>
+            message.AdditionalProperties?[StreamingPersistenceMiddleware.AssistantRunIdProperty]?.ToString()).ToArray();
+        Assert.All(runIds, id => Assert.False(string.IsNullOrWhiteSpace(id)));
+        Assert.Single(runIds.Distinct());
+        var restored = spyStore.StoredMessages.Select(message =>
+            JsonSerializer.Deserialize<ChatMessage>(
+                JsonSerializer.Serialize(message, AIJsonUtilities.DefaultOptions),
+                AIJsonUtilities.DefaultOptions)!).ToArray();
+        Assert.All(restored, message => Assert.Equal(runIds[0],
+            message.AdditionalProperties?[StreamingPersistenceMiddleware.AssistantRunIdProperty]?.ToString()));
     }
 
     [Fact]
@@ -216,20 +466,123 @@ public class StreamingPersistenceMiddlewareTests
 
         try
         {
-            // Next iteration respects cancellationToken in StaticChatClient and throws.
-            await enumerator.MoveNextAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await enumerator.MoveNextAsync());
         }
-        catch (OperationCanceledException) { }
         finally
         {
             await enumerator.DisposeAsync();
         }
 
-        // message[0] (FunctionCallContent) is still in the store: CancellationToken.None means
-        // StoreAsync cannot be aborted retroactively by the consumer's cancellation token.
-        Assert.Single(spyStore.StoredMessages);
+        // The stable call remains durable and cleanup stores only the already accepted result.
+        Assert.Equal(2, spyStore.StoreCallCount);
         Assert.Equal(ChatRole.Assistant, spyStore.StoredMessages[0].Role);
         Assert.Contains(spyStore.StoredMessages[0].Contents, c => c is FunctionCallContent fc && fc.CallId == "c0");
+        Assert.Equal("result", Assert.IsType<FunctionResultContent>(
+            Assert.Single(spyStore.StoredMessages[1].Contents)).Result);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EarlyDisposal_FlushesAcceptedTailOffForegroundWithoutAnotherPull(bool cancel)
+    {
+        using var pump = new AgentChatForegroundContextTests.SingleThreadPump(installSynchronizationContext: true);
+        await pump.PostAsync(async () =>
+        {
+            var store = new SpyAgentPersistenceStore
+            {
+                AfterStore = (_, token) =>
+                {
+                    Assert.Null(SynchronizationContext.Current);
+                    Assert.False(token.CanBeCanceled);
+                },
+            };
+            var (middleware, _) = CreateMiddleware(store,
+                [MakeUpdate("accepted"), MakeUpdate("must not pull", "stop")]);
+            using var cts = new CancellationTokenSource();
+            await using (var reader = middleware.GetStreamingResponseAsync([], cancellationToken: cts.Token).GetAsyncEnumerator())
+            {
+                Assert.True(await reader.MoveNextAsync());
+                Assert.Empty(store.StoredMessages);
+                if (cancel) await cts.CancelAsync();
+            }
+            Assert.Equal("accepted", GetText(Assert.Single(store.StoredMessages)));
+            Assert.Equal(1, middleware.AcceptedUpdates);
+            return true;
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ProviderFault_FlushesAcceptedTailAndPreservesPrimaryFailure(bool committedThenFailed, bool disposeFails)
+    {
+        var providerFailure = new InvalidOperationException("provider");
+        var appendFailure = new IOException("append reported failure after commit");
+        var disposalFailure = new IOException("provider disposal");
+        var store = new SpyAgentPersistenceStore
+        {
+            AfterStore = (request, _) =>
+            {
+                if (committedThenFailed && GetText(Assert.Single(request.NewMessages!)) == "tail")
+                    throw appendFailure;
+            },
+        };
+        var provider = CreateProvider(store);
+        var inner = new FaultingTailChatClient(
+            [new() { MessageId = "stable", Contents = [new TextContent("stable")] },
+             new() { MessageId = "tail", Contents = [new TextContent("tail")] }], providerFailure,
+             disposeFails ? disposalFailure : null);
+        var middleware = new StreamingPersistenceMiddleware(inner, provider, store);
+        var session = CreateSession(provider);
+        middleware.SetCurrentSession(session);
+
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => ConsumeAsync(middleware, session));
+        Assert.Same(providerFailure, thrown);
+        var cleanup = thrown.Data[StreamingPersistenceMiddleware.SecondaryCleanupExceptionDataKey];
+        if (committedThenFailed && disposeFails)
+            Assert.Equal<Exception>([appendFailure, disposalFailure], Assert.IsType<AggregateException>(cleanup).InnerExceptions);
+        else
+            Assert.Same(committedThenFailed ? appendFailure : disposeFails ? disposalFailure : null, cleanup);
+        Assert.Equal(["stable", "tail"], store.StoredMessages.Select(GetText));
+        Assert.Equal(2, store.StoreCallCount);
+    }
+
+    [Fact]
+    public async Task FailedBoundaryAppend_IsNotRetriedAndLaterMessageIsNotWrittenOutOfOrder()
+    {
+        var failure = new IOException("uncertain append");
+        var store = new SpyAgentPersistenceStore { AfterStore = (_, _) => throw failure };
+        var (middleware, session) = CreateMiddleware(store,
+            [new() { MessageId = "one", Contents = [new TextContent("first")] },
+             new() { MessageId = "two", Contents = [new TextContent("second")] }]);
+
+        Assert.Same(failure, await Assert.ThrowsAsync<IOException>(() => ConsumeAsync(middleware, session)));
+        Assert.Equal("first", GetText(Assert.Single(store.StoredMessages)));
+        Assert.Equal(1, store.StoreCallCount);
+    }
+
+    [Fact]
+    public async Task EarlyDisposal_AfterTerminalReopen_WritesOnlyTheUncommittedSuffix()
+    {
+        var store = new SpyAgentPersistenceStore();
+        var (middleware, _) = CreateMiddleware(store,
+            [new() { Role = ChatRole.Tool, MessageId = "tool", Contents = [new TextContent("first")], FinishReason = ChatFinishReason.Stop },
+             new() { Contents = [new TextContent(" suffix")] }]);
+        await using (var reader = middleware.GetStreamingResponseAsync([]).GetAsyncEnumerator())
+        {
+            Assert.True(await reader.MoveNextAsync());
+            Assert.True(await reader.MoveNextAsync());
+            Assert.Single(store.StoredMessages);
+        }
+        Assert.Equal(["first", " suffix"], store.StoredMessages.Select(GetText));
+        Assert.All(store.StoredMessages, message =>
+        {
+            Assert.Equal("tool", message.MessageId);
+            Assert.Equal(ChatRole.Tool, message.Role);
+        });
     }
 
     [Fact]
@@ -279,22 +632,29 @@ public class StreamingPersistenceMiddlewareTests
         Assert.Equal(expected, message.CreatedAt);
     }
 
-    [Fact]
-    public async Task NoToolTurn_FinalAssistantMessage_IsRetainedInPersistedHistory()
+    [Theory]
+    [InlineData(null, "final reply", "final reply")]
+    [InlineData("final ", "final reply", "final reply")]
+    [InlineData("final reply", "final reply", "final reply")]
+    [InlineData("streamed text", "rewritten final", "streamed text")]
+    public async Task NoToolTurn_FinalAssistantMessage_IsRetainedInPersistedHistory(
+        string? streamed, string final, string expectedText)
     {
         // Issue #1103: End-to-end for a plain no-tool turn — the CopilotSdkStreamAdapter now
         // emits a terminal ChatResponseUpdate carrying FinishReason on SessionIdleEvent, so the
         // single assistant message of the turn is treated as stable and persisted. Previously
         // the final message was dropped from persisted history (Count == 1 → stableCount == 0).
         var channel = System.Threading.Channels.Channel.CreateUnbounded<GitHub.Copilot.SessionEvent>();
-        channel.Writer.TryWrite(new GitHub.Copilot.AssistantMessageDeltaEvent
+        if (streamed is not null)
         {
-            AgentId = string.Empty,
-            Data = new GitHub.Copilot.AssistantMessageDeltaData
+            channel.Writer.TryWrite(new GitHub.Copilot.AssistantMessageDeltaEvent
             {
-                DeltaContent = "final reply",
-                MessageId = "msg-1",
-            },
+                Data = new GitHub.Copilot.AssistantMessageDeltaData { DeltaContent = streamed, MessageId = "msg-1" },
+            });
+        }
+        channel.Writer.TryWrite(new GitHub.Copilot.AssistantMessageEvent
+        {
+            Data = new GitHub.Copilot.AssistantMessageData { Content = final, MessageId = "msg-1" },
         });
         channel.Writer.TryWrite(new GitHub.Copilot.SessionIdleEvent
         {
@@ -315,7 +675,7 @@ public class StreamingPersistenceMiddlewareTests
 
         var stored = Assert.Single(spyStore.StoredMessages);
         Assert.Equal(ChatRole.Assistant, stored.Role);
-        Assert.Equal("final reply", GetText(stored));
+        Assert.Equal(expectedText, GetText(stored));
     }
 
     [Fact]
@@ -510,6 +870,7 @@ public class StreamingPersistenceMiddlewareTests
         private readonly List<PersistedAgent> storedAgents = [];
 
         public int StoreCallCount { get; private set; }
+        public Action<StoreRequestAgent, CancellationToken>? AfterStore { get; init; }
 
         public IReadOnlyList<ChatMessage> StoredMessages => this.storedMessages;
 
@@ -524,6 +885,7 @@ public class StreamingPersistenceMiddlewareTests
                 this.storedMessages.AddRange(request.NewMessages);
             }
 
+            this.AfterStore?.Invoke(request, cancellationToken);
             return ValueTask.CompletedTask;
         }
 
@@ -570,6 +932,24 @@ public class StreamingPersistenceMiddlewareTests
         public void Dispose() { }
     }
 
+    private sealed class FaultingTailChatClient(ChatResponseUpdate[] updates, Exception failure, Exception? disposalFailure)
+        : IChatClient, IAsyncEnumerable<ChatResponseUpdate>, IAsyncEnumerator<ChatResponseUpdate>
+    {
+        private int index = -1;
+        public ChatResponseUpdate Current => updates[this.index];
+        public ValueTask<bool> MoveNextAsync() => ++this.index < updates.Length
+            ? ValueTask.FromResult(true) : ValueTask.FromException<bool>(failure);
+        public ValueTask DisposeAsync() => disposalFailure is null ? ValueTask.CompletedTask : ValueTask.FromException(disposalFailure);
+        public IAsyncEnumerator<ChatResponseUpdate> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) => this;
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
     /// <summary>A chat client that blocks between update[0] and update[1] until a gate is opened.</summary>
     private sealed class GatingChatClient : IChatClient
     {
@@ -601,6 +981,47 @@ public class StreamingPersistenceMiddlewareTests
         }
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(new ChatResponse([]));
+
+        public object? GetService(Type serviceType, object? serviceKey = null)
+            => serviceType == typeof(IChatClient) ? this : null;
+
+        public void Dispose() { }
+    }
+
+    private sealed class TerminalGatingChatClient : IChatClient
+    {
+        private readonly TaskCompletionSource terminalGate;
+        private readonly TaskCompletionSource terminalPullStarted;
+        private readonly ChatResponseUpdate[] updates;
+
+        public TerminalGatingChatClient(
+            TaskCompletionSource terminalGate,
+            TaskCompletionSource terminalPullStarted,
+            ChatResponseUpdate[] updates)
+        {
+            this.terminalGate = terminalGate;
+            this.terminalPullStarted = terminalPullStarted;
+            this.updates = updates;
+        }
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            yield return this.updates[0];
+            yield return this.updates[1];
+
+            this.terminalPullStarted.SetResult();
+            await this.terminalGate.Task.WaitAsync(cancellationToken);
+            yield return this.updates[2];
+        }
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
             => Task.FromResult(new ChatResponse([]));
 
         public object? GetService(Type serviceType, object? serviceKey = null)

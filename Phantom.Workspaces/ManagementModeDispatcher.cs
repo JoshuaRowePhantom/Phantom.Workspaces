@@ -4,7 +4,8 @@ using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using InstallCommandLineOptions = Phantom.Workspaces.Install.CommandLineOptions;
-using Microsoft.Extensions.Logging.Abstractions;
+using Phantom.Workspaces.Services.Logging;
+using Microsoft.Extensions.Logging;
 using Phantom.Workspaces.Install;
 using Phantom.Workspaces.Services.Updates;
 
@@ -51,10 +52,12 @@ internal static class ManagementModeDispatcher
         var layout = new InstallLayout(fileSystem, installRoot);
         var clock = new SystemClock();
         var processLauncher = new RealProcessLauncher();
+        using var processLoggerFactory = HostFileLoggerFactory.Create(
+            HostLogDirectoryResolver.Resolve(AppContext.BaseDirectory));
 #pragma warning disable CA1416 // RealScheduledTasks/RegistryStartupRegistration are Windows-only; this path is only reached on Windows
         var startupTaskService = new StartupTaskService(
             new RegistryStartupRegistration(),
-            new RealScheduledTasks(NullLogger<RealScheduledTasks>.Instance),
+            new RealScheduledTasks(processLoggerFactory.CreateLogger<RealScheduledTasks>()),
             layout.CurrentExecutablePath);
 #pragma warning restore CA1416
         var healthGate = new HealthGate(fileSystem, layout);
@@ -71,7 +74,7 @@ internal static class ManagementModeDispatcher
             fileSystem,
             layout,
             ResolveVersion(),
-            ResolveAssetMoniker());
+            ResolveAssetMoniker(RuntimeInformation.ProcessArchitecture));
 
         var runner = new ManagementModeRunner(
             layout,
@@ -94,12 +97,11 @@ internal static class ManagementModeDispatcher
         return (int)exitCode;
     }
 
-    private static string ResolveAssetMoniker()
-        => RuntimeInformation.ProcessArchitecture switch
-        {
-            Architecture.Arm64 => "win-arm64",
-            _ => "win-x64",
-        };
+    internal static string ResolveAssetMoniker(Architecture architecture)
+        => architecture == Architecture.Arm64
+            ? throw new PlatformNotSupportedException(
+                "Microsoft MXC-backed Phantom.Workspaces releases currently support only win-x64; ARM64 management operations are unavailable.")
+            : "win-x64";
 
     private static string ResolveVersion()
     {

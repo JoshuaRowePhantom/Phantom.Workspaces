@@ -26,7 +26,7 @@ namespace Phantom.Workspaces.Tests;
 /// tests assert per-label <c>IsVisible</c> on the actual realized tab containers after the outer
 /// controller's discovery has run.
 /// </summary>
-public sealed class DockTabSwitchWorkspaceIntegrationTests
+public sealed class DockTabSwitchWorkspaceIntegrationTests : MainGuiTest
 {
     private static bool HasVisibleLabelFor(Control container, KeyModifiers modifiers)
     {

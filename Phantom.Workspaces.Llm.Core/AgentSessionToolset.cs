@@ -96,33 +96,40 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
         lock (_leasesLock)
         {
             if (_leases.TryGetValue(id, out var lease))
-                return lease.AgentChat;
+                return lease.LocalAgentChat;
         }
 
+        // Resolve via the authoritative sub-agent table map first (issue #1386). It is populated
+        // synchronously when a sub-agent is registered, whereas the SubAgents observable collection
+        // is filled asynchronously on the foreground scheduler and can lag under load, intermittently
+        // making a just-registered (or stop-with-disposed) session appear "not found".
+        if (ParentChat.TryGetRegisteredSubAgent(sessionId) is { } registeredSubAgent)
+        {
+            var lease = await registeredSubAgent.AcquireLeaseAsync(cancellationToken);
+
+            RunningAgentChatLease? duplicateLease = null;
+            AgentChat? existingChat = null;
+            lock (_leasesLock)
+            {
+                if (!_leases.TryAdd(id, lease))
+                {
+                    duplicateLease = lease;
+                    existingChat = _leases[id].LocalAgentChat;
+                }
+            }
+
+            if (duplicateLease is not null)
+            {
+                await duplicateLease.DisposeAsync();
+                return existingChat;
+            }
+            return lease.LocalAgentChat;
+        }
+
+        // Fallback: directly-added AgentChat children are present only in the SubAgents observable
+        // collection (they are not tracked in the sub-agent table map), so scan for those.
         foreach (var subAgent in ParentChat.SubAgents)
         {
-            if (subAgent is SubAgent sa && sa.SessionId.Value == sessionId)
-            {
-                var lease = await sa.AcquireLeaseAsync(cancellationToken);
-                
-                RunningAgentChatLease? duplicateLease = null;
-                AgentChat? existingChat = null;
-                lock (_leasesLock)
-                {
-                    if (!_leases.TryAdd(id, lease))
-                    {
-                        duplicateLease = lease;
-                        existingChat = _leases[id].AgentChat;
-                    }
-                }
-
-                if (duplicateLease is not null)
-                {
-                    await duplicateLease.DisposeAsync();
-                    return existingChat;
-                }
-                return lease.AgentChat;
-            }
             if (subAgent is AgentChat ac && ac.AgentSessionId == sessionId)
                 return ac;
         }
@@ -131,15 +138,7 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
     }
 
     private SubAgent? TryFindSubAgent(string sessionId)
-    {
-        foreach (var subAgent in ParentChat.SubAgents)
-        {
-            if (subAgent is SubAgent sa && sa.SessionId.Value == sessionId)
-                return sa;
-        }
-
-        return null;
-    }
+        => ParentChat.TryGetRegisteredSubAgent(sessionId);
 
     // ── Shared helpers ──────────────────────────────────────────────────────────
 
@@ -266,7 +265,7 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
                 };
                 if (defJson is not null)
                 {
-                    definition = AgentDefinition.FromJson(defJson);
+                    definition = PhantomAgentSchema.AgentDefinitionFromJson(defJson);
                     if (definition is null)
                         return Serialize(new { error = "Could not parse the supplied definition." });
                 }
@@ -289,7 +288,7 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
 
             // Register with parent's sub-agent table
             var parentChat = _toolset.ParentChat;
-            await ((ISubAgentTable)parentChat).Add(lease.AgentChat);
+            await ((ISubAgentTable)parentChat).Add(lease.LocalAgentChat);
 
             lock (_toolset._leasesLock)
             {
@@ -298,12 +297,12 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
 
             var initialMessage = GetString(arguments, "initial_message");
             if (!string.IsNullOrEmpty(initialMessage))
-                lease.AgentChat.EnqueueUserMessage(initialMessage);
+                lease.LocalAgentChat.EnqueueUserMessage(initialMessage);
 
             return Serialize(new
             {
                 session_id = sessionId.Value,
-                status = GetStatus(lease.AgentChat),
+                status = GetStatus(lease.LocalAgentChat),
                 created_at = _toolset._timeProvider.GetUtcNow().ToString("O"),
             });
         }
@@ -540,7 +539,7 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
             if (chat is null)
                 return Serialize(new { error = $"Unknown session_id: '{sessionId}'." });
 
-            chat.Interrupt();
+            await chat.InterruptAsync(cancellationToken);
 
             if (dispose && sessionId is not null && sessionId != ".")
             {
@@ -911,7 +910,7 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
                     return Serialize(new
                     {
                         session_id = sessionId,
-                        status = GetStatus(existing.AgentChat),
+                        status = GetStatus(existing.LocalAgentChat),
                         already_acquired = true,
                     });
                 }
@@ -941,7 +940,7 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
                     return Serialize(new
                     {
                         session_id = sessionId,
-                        status = GetStatus(_toolset._leases[id].AgentChat),
+                        status = GetStatus(_toolset._leases[id].LocalAgentChat),
                         already_acquired = true,
                     });
                 }
@@ -952,7 +951,7 @@ public sealed class AgentSessionToolset : AIContextProvider, IAsyncDisposable
             return Serialize(new
             {
                 session_id = sessionId,
-                status = GetStatus(lease.AgentChat),
+                status = GetStatus(lease.LocalAgentChat),
                 already_acquired = false,
             });
         }

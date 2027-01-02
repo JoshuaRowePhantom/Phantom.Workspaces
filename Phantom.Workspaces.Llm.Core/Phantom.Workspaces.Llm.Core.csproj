@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="AgentSchema" />
+    <PackageReference Include="Azure.Identity" />
     <PackageReference Include="GitHub.Copilot.SDK" />
     <PackageReference Include="JsonSchema.Net" />
     <PackageReference Include="Meziantou.Framework.Win32.CredentialManager" />
@@ -29,6 +30,7 @@
     <ProjectReference Include="..\Phantom.Workspaces.Llm.Echo\Phantom.Workspaces.Llm.Echo.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Data.MongoDB\Phantom.Workspaces.Data.MongoDB.csproj" />
     <ProjectReference Include="..\Phantom.Workspaces.Transport\Phantom.Workspaces.Transport.csproj" />
+    <ProjectReference Include="..\microsoft\mxc\sdk\dotnet\Microsoft.Mxc.Sdk\Microsoft.Mxc.Sdk.csproj" />
   </ItemGroup>
   <ItemGroup>
     <None Remove="JsonSchemas\*.json" />

@@ -4,16 +4,22 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Phantom.Workspaces.Configuration;
 using Phantom.Workspaces.Data;
 using Phantom.Workspaces.Data.Web.Server;
+using Phantom.Workspaces.Llm;
 using Phantom.Workspaces.Services.Logging;
 using Phantom.Workspaces.Transport;
 using Phantom.Workspaces.Transport.Http;
 using Phantom.Workspaces.Transport.ReverseHttp;
+using Phantom.Workspaces.Transport.Logging;
 using Phantom.Workspaces.Web.Server;
 
 namespace Phantom.Workspaces.Services;
@@ -26,25 +32,55 @@ namespace Phantom.Workspaces.Services;
 public sealed class WorkspacesWebHost : IAsyncDisposable
 {
     private readonly ReverseConnectionStatusRegistry statusRegistry;
+    private readonly ReverseHttpServerTransportFactory reverseHttpServerTransportFactory;
+    private readonly IReachabilityRouteStore? reachabilityRouteStore;
+    private readonly EntityId? localProfileEntityId;
+    private readonly TimeProvider timeProvider;
+    private readonly ILoggerFactory processLoggerFactory;
+    private readonly ILogger<WorkspacesWebHost> logger;
+    private readonly bool ownsReverseHttpServerTransportFactory;
+    private readonly SemaphoreSlim directRouteGate = new(1, 1);
     private WebApplication? application;
     private Task? runTask;
     private CancellationTokenSource? cancellationTokenSource;
     private HttpServerTransportFactory? httpServerTransportFactory;
+    private ReachabilityRouteLease? directRouteLease;
     private bool httpServerTransportFactoryDisposed;
 
-    public WorkspacesWebHost(ReverseConnectionStatusRegistry statusRegistry)
+    public WorkspacesWebHost(
+        ReverseConnectionStatusRegistry statusRegistry,
+        ILoggerFactory processLoggerFactory,
+        ReverseHttpServerTransportFactory? reverseHttpServerTransportFactory = null,
+        IReachabilityRouteStore? reachabilityRouteStore = null,
+        EntityId? localProfileEntityId = null,
+        TimeProvider? timeProvider = null)
     {
         this.statusRegistry = statusRegistry ?? throw new ArgumentNullException(nameof(statusRegistry));
+        this.reverseHttpServerTransportFactory =
+            reverseHttpServerTransportFactory ?? new ReverseHttpServerTransportFactory(statusRegistry);
+        this.ownsReverseHttpServerTransportFactory = reverseHttpServerTransportFactory is null;
+        this.reachabilityRouteStore = reachabilityRouteStore;
+        this.localProfileEntityId = localProfileEntityId;
+        this.timeProvider = timeProvider ?? TimeProvider.System;
+        this.processLoggerFactory = processLoggerFactory;
+        this.logger = processLoggerFactory.CreateLogger<WorkspacesWebHost>();
     }
 
     /// <summary>The transport-layer connection-status registry fed by inbound reverse registrations.</summary>
     public ReverseConnectionStatusRegistry ConnectionStatusRegistry => this.statusRegistry;
+
+    internal ReverseHttpServerTransportFactory ReverseHttpServerTransportFactory
+        => this.reverseHttpServerTransportFactory;
+
+    public Exception? LastReachabilityPublicationError { get; private set; }
 
     /// <summary>Whether the web server is currently running.</summary>
     public bool IsRunning => this.application is not null && this.runTask is not null;
 
     /// <summary>The listen URL the server is bound to (null if not running).</summary>
     public string? ListenUrl { get; private set; }
+
+    public IReadOnlyList<string> ListenUrls { get; private set; } = [];
 
     /// <summary>Test-only: the running application's endpoint route patterns.</summary>
     internal IReadOnlyList<string> GetMappedRoutePatterns()
@@ -75,19 +111,6 @@ public sealed class WorkspacesWebHost : IAsyncDisposable
         RemoteHostingSettings remoteHostingSettings,
         IDataAccessLayer dataAccessLayer,
         CancellationToken cancellationToken = default)
-        => await this.StartAsync(remoteHostingSettings, dataAccessLayer, logDirectoryProvider: null, cancellationToken).ConfigureAwait(false);
-
-    /// <summary>
-    /// Starts the web server using the supplied configuration and data-access layer, registering the
-    /// #1086 rolling file logging provider against the single <paramref name="logDirectoryProvider"/>
-    /// directory (handed in from the config-resolved path — the host never computes its own). Does
-    /// nothing if hosting is not enabled or the server is already running.
-    /// </summary>
-    public async Task StartAsync(
-        RemoteHostingSettings remoteHostingSettings,
-        IDataAccessLayer dataAccessLayer,
-        ILogDirectoryProvider? logDirectoryProvider,
-        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(remoteHostingSettings);
         ArgumentNullException.ThrowIfNull(dataAccessLayer);
@@ -98,39 +121,89 @@ public sealed class WorkspacesWebHost : IAsyncDisposable
         }
 
         this.cancellationTokenSource = new CancellationTokenSource();
-        var builder = WebApplication.CreateBuilder(["--urls", remoteHostingSettings.ListenUrl]);
+        var builder = WebApplication.CreateBuilder();
 
-        if (logDirectoryProvider is not null)
-        {
-            builder.Logging.AddProvider(new RollingFileLoggerProvider(
-                logDirectoryProvider.LogDirectory,
-                LoggingBootstrap.DefaultRetention));
-        }
+        builder.Logging.ClearProviders();
+        builder.Logging.AddProvider(new ForwardingLoggerProvider(this.processLoggerFactory));
+        builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 
         builder.Services.AddSingleton(dataAccessLayer);
+        builder.Services.AddSingleton(sp => new AgentChatSessionCache(new Phantom.Workspaces.Llm.AgentServices
+        {
+            LoggerFactory = this.processLoggerFactory,
+        }));
+        builder.WebHost.UseUrls(remoteHostingSettings.ListenUrls.ToArray());
 
         this.application = builder.Build();
         this.application.UseWebSockets();
         this.application.MapGet("/", () => $"Phantom.Workspaces ({typeof(WorkspacesWebHost).Namespace})");
         this.application.MapWebDataAccessEndpoints();
         this.application.MapAgentEndpoints();
-        var serverTransportFactory = new ReverseHttpServerTransportFactory(this.statusRegistry);
-
         // #1209: expose the raw HTTP transport endpoint (/transport/connect) that reverse-HTTP
         // clients bootstrap against. Backed by a TransportRegistry that lists the reverse-HTTP
         // server factory so `reverse-register` and `reverse-http` channel-opens dispatch through
         // the same status registry. Mirrors Phantom.Workspaces.Web.Server/Program.cs.
         var transportRegistry = new TransportRegistry();
-        transportRegistry.Register(serverTransportFactory);
+        transportRegistry.Register(TransportMetadataLoggingOptions.FromEnvironment().Enabled
+            ? this.reverseHttpServerTransportFactory.WithLogging(this.processLoggerFactory)
+            : this.reverseHttpServerTransportFactory);
         this.httpServerTransportFactory = new HttpServerTransportFactory(transportRegistry);
         this.httpServerTransportFactory.Map(this.application);
         this.httpServerTransportFactoryDisposed = false;
 
-        this.application.MapTransportReverseEndpoints(serverTransportFactory, this.statusRegistry);
+        this.application.MapTransportReverseEndpoints(this.reverseHttpServerTransportFactory, this.statusRegistry);
 
-        this.ListenUrl = remoteHostingSettings.ListenUrl;
+        var lifetime = this.application.Services.GetRequiredService<IHostApplicationLifetime>();
         this.runTask = this.application.RunAsync();
-        await Task.Yield();
+        var startedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellationRegistration = cancellationToken.Register(
+            () => startedTcs.TrySetCanceled(cancellationToken));
+        using var startedRegistration = lifetime.ApplicationStarted.Register(
+            () => startedTcs.TrySetResult());
+        await startedTcs.Task.ConfigureAwait(false);
+
+        var boundAddresses = this.application.Services
+            .GetRequiredService<IServer>()
+            .Features.Get<IServerAddressesFeature>()?.Addresses;
+        this.ListenUrls = boundAddresses is { Count: > 0 }
+            ? boundAddresses.ToList()
+            : remoteHostingSettings.ListenUrls.ToList();
+        this.ListenUrl = this.ListenUrls.Count > 0
+            ? this.ListenUrls[0]
+            : remoteHostingSettings.PrimaryListenUrl;
+        await this.SetPublishedEndpointAsync(this.ListenUrl, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task SetPublishedEndpointAsync(
+        string? endpoint,
+        CancellationToken cancellationToken = default)
+    {
+        await this.directRouteGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (this.directRouteLease is not null)
+            {
+                await this.directRouteLease.DisposeAsync().ConfigureAwait(false);
+                this.directRouteLease = null;
+            }
+
+            if (!this.IsRunning || string.IsNullOrWhiteSpace(endpoint))
+            {
+                return;
+            }
+
+            await this.StartDirectRoutePublicationAsync(endpoint, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            this.directRouteGate.Release();
+        }
+    }
+
+    internal void ReportPublicationError(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        this.OnPublicationStatusChanged(exception);
     }
 
     /// <summary>
@@ -142,6 +215,8 @@ public sealed class WorkspacesWebHost : IAsyncDisposable
         {
             return;
         }
+
+        await this.SetPublishedEndpointAsync(null, cancellationToken).ConfigureAwait(false);
 
         await this.application.StopAsync(cancellationToken).ConfigureAwait(false);
         if (this.runTask is not null)
@@ -165,6 +240,7 @@ public sealed class WorkspacesWebHost : IAsyncDisposable
         this.application = null;
         this.runTask = null;
         this.ListenUrl = null;
+        this.ListenUrls = [];
         this.cancellationTokenSource?.Dispose();
         this.cancellationTokenSource = null;
     }
@@ -172,5 +248,57 @@ public sealed class WorkspacesWebHost : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await this.StopAsync().ConfigureAwait(false);
+        if (this.ownsReverseHttpServerTransportFactory)
+        {
+            await this.reverseHttpServerTransportFactory.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task StartDirectRoutePublicationAsync(
+        string endpointUrl,
+        CancellationToken cancellationToken)
+    {
+        if (this.reachabilityRouteStore is null
+            || this.localProfileEntityId is null)
+        {
+            return;
+        }
+
+        string endpoint;
+        try
+        {
+            endpoint = DataAccessReachabilityRouteStore.NormalizeEndpoint(endpointUrl);
+        }
+        catch (ArgumentException exception)
+        {
+            this.OnPublicationStatusChanged(exception);
+            return;
+        }
+
+        this.directRouteLease = new ReachabilityRouteLease(
+            this.reachabilityRouteStore,
+            this.localProfileEntityId.Value,
+            "direct-http",
+            () => System.Text.Json.JsonSerializer.SerializeToElement(
+                new Dictionary<string, object>
+                {
+                    ["type"] = "http",
+                    ["url"] = endpoint,
+                }),
+            priority: 50,
+            this.timeProvider,
+            TimeSpan.FromMinutes(2),
+            this.OnPublicationStatusChanged);
+        await this.directRouteLease.StartAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private void OnPublicationStatusChanged(Exception? exception)
+    {
+        this.LastReachabilityPublicationError = exception;
+        if (exception is not null)
+        {
+            this.logger.LogError(
+                "The direct HTTP listener is ready, but its reachability route could not be persisted.");
+        }
     }
 }

@@ -162,6 +162,60 @@ public sealed class WorkspacesSettingsViewModelTests
     }
 
     [AvaloniaFact]
+    public async Task WorkspacesSettingsViewModel_AuthScheme_RoundTripsThroughSaveAndLoad()
+    {
+        var path = CreateTempConfigPath();
+        var service = new ConfigurationPersistenceService(path);
+        var settings = new WorkspacesSettingsViewModel(service);
+        settings.RemoteAccess.AuthScheme.Scheme = RemoteAuthentication.EntraScheme;
+        settings.RemoteAccess.AuthScheme.Entra.ClientId = "client-xyz";
+        settings.RemoteAccess.AuthScheme.Entra.Authority = "https://login.microsoftonline.com/contoso";
+        settings.RemoteAccess.AuthScheme.Entra.TenantId = "contoso";
+
+        try
+        {
+            var saved = await settings.SaveAsync();
+            Assert.Equal(RemoteAuthentication.EntraScheme, saved.DevTunnel.Authentication!.Scheme);
+
+            var reloaded = await service.LoadAsync(path);
+            Assert.NotNull(reloaded.DevTunnel.Authentication);
+            Assert.Equal(RemoteAuthentication.EntraScheme, reloaded.DevTunnel.Authentication!.Scheme);
+            Assert.Equal("client-xyz", reloaded.DevTunnel.Authentication.ClientId);
+            Assert.Equal("https://login.microsoftonline.com/contoso", reloaded.DevTunnel.Authentication.Authority);
+            Assert.Equal("contoso", reloaded.DevTunnel.Authentication.TenantId);
+
+            // Loading the persisted config re-selects the same scheme in a fresh view model.
+            var reopened = new WorkspacesSettingsViewModel(service, reloaded);
+            Assert.Equal(RemoteAuthentication.EntraScheme, reopened.RemoteAccess.AuthScheme.Scheme);
+            Assert.Equal("client-xyz", reopened.RemoteAccess.AuthScheme.Entra.ClientId);
+        }
+        finally
+        {
+            DeleteTempConfig(path);
+        }
+    }
+
+    [AvaloniaFact]
+    public void AuthSchemeSection_EntraMissingRequiredFields_IsInvalidAndDisablesSave()
+    {
+        var service = new ConfigurationPersistenceService(CreateTempConfigPath());
+        var settings = new WorkspacesSettingsViewModel(service);
+
+        // Default github scheme is valid and permits saving.
+        Assert.True(settings.CanSave);
+
+        // Selecting entra without required fields disables Save and surfaces a validation message.
+        settings.RemoteAccess.AuthScheme.Scheme = RemoteAuthentication.EntraScheme;
+        Assert.False(settings.CanSave);
+        Assert.Contains(settings.ValidationMessages, m => m.Contains("Entra"));
+
+        // Completing the required fields re-enables Save.
+        settings.RemoteAccess.AuthScheme.Entra.ClientId = "client-1";
+        settings.RemoteAccess.AuthScheme.Entra.Authority = "https://login.microsoftonline.com/tenant";
+        Assert.True(settings.CanSave);
+    }
+
+    [AvaloniaFact]
     public async Task Settings_SaveAsync_PersistsConfiguration_UsedByWizardAndDialog()
     {
         var path = CreateTempConfigPath();
@@ -184,6 +238,46 @@ public sealed class WorkspacesSettingsViewModelTests
         finally
         {
             DeleteTempConfig(path);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsDialog_NonDefaultConfigPath_LoadsAndSavesInstanceFile()
+    {
+        var customPath = CreateTempConfigPath();
+        var service = new ConfigurationPersistenceService(customPath);
+        var defaultPath = ConfigurationPersistenceService.GetDefaultConfigurationPath();
+        var defaultExisted = File.Exists(defaultPath);
+        var seedConfiguration = new WorkspacesConfiguration
+        {
+            RemoteHosting = new RemoteHostingSettings
+            {
+                Enabled = true,
+                ListenUrls = ["http://0.0.0.0:5999"],
+            },
+        };
+
+        try
+        {
+            await service.SaveAsync(seedConfiguration);
+            var settings = new WorkspacesSettingsViewModel(service, await service.LoadAsync());
+            Assert.Equal("http://0.0.0.0:5999", settings.RemoteAccess.ListenUrl);
+
+            settings.RemoteAccess.ListenUrl = "http://localhost:6007";
+            await settings.SaveAsync(path: null);
+
+            var reloaded = await service.LoadAsync();
+            Assert.Equal("http://localhost:6007", reloaded.RemoteHosting.PrimaryListenUrl);
+            Assert.True(File.Exists(customPath));
+            Assert.Equal(customPath, service.DefaultConfigurationPath);
+            if (!defaultExisted)
+            {
+                Assert.False(File.Exists(defaultPath));
+            }
+        }
+        finally
+        {
+            DeleteTempConfig(customPath);
         }
     }
 
@@ -221,6 +315,50 @@ public sealed class WorkspacesSettingsViewModelTests
 
         // The master-detail layout starts on the first section.
         Assert.Same(settings.Sections[0], settings.SelectedSection);
+    }
+
+    [AvaloniaFact]
+    public void Settings_RunningWithoutUpdateController_ShowsUpdatesSection()
+    {
+        var settings = new WorkspacesSettingsViewModel(
+            new ConfigurationPersistenceService(CreateTempConfigPath()),
+            new WorkspacesConfiguration(),
+            runningSettings: true,
+            updateUnavailableReason: "Updates not available in this run/build.");
+
+        Assert.Same(settings.Updates, Assert.Single(settings.Sections, section => section.Title == "Updates").Content);
+        Assert.Contains("run/build", settings.Updates!.StatusText, StringComparison.Ordinal);
+        Assert.DoesNotContain(new WorkspacesSettingsViewModel(new ConfigurationPersistenceService(CreateTempConfigPath())).Sections,
+            section => section.Title == "Updates");
+    }
+
+    [AvaloniaFact]
+    public async Task Settings_WithoutUpdateController_ModeRoundTripsThroughSaveAndLoad()
+    {
+        var path = CreateTempConfigPath();
+        var service = new ConfigurationPersistenceService(path);
+        var configuration = new WorkspacesConfiguration
+        {
+            Update = new UpdateSettings { Mode = AutomaticUpdateMode.Off, RunAtStartup = true, CloseToTray = false },
+        };
+        try
+        {
+            var settings = new WorkspacesSettingsViewModel(service, configuration, runningSettings: true);
+            settings.Updates!.SelectedMode = settings.Updates.Modes.Single(mode => mode.Mode == AutomaticUpdateMode.NotifyOnly);
+            var saved = await settings.SaveAsync();
+            var reloaded = await service.LoadAsync();
+            var reopened = new WorkspacesSettingsViewModel(service, reloaded, runningSettings: true);
+
+            Assert.Equal(AutomaticUpdateMode.NotifyOnly, saved.Update.Mode);
+            Assert.Equal(AutomaticUpdateMode.NotifyOnly, reopened.Updates!.SelectedMode.Mode);
+            Assert.True(reopened.Updates.RunAtStartup);
+            Assert.False(reloaded.Update.CloseToTray);
+            Assert.False(reopened.Updates.IsRunAtStartupAvailable);
+        }
+        finally
+        {
+            DeleteTempConfig(path);
+        }
     }
 
     [AvaloniaFact]
@@ -352,11 +490,7 @@ public sealed class WorkspacesSettingsViewModelTests
     public void Logs_OpenLogDirectoryCommand_WhenDirectoryMissing_CreatesDirectoryBeforeLaunch()
     {
         var configurationPath = CreateTempConfigPath();
-        var missingLogDir = Path.Combine(
-            Path.GetTempPath(),
-            $"phantom-logs-missing-{System.Guid.NewGuid():N}",
-            "nested",
-            "logs");
+        var missingLogDir = MainTestStorage.Path("phantom-logs-missing", "nested", "logs");
 
         Assert.False(Directory.Exists(missingLogDir));
 
@@ -389,7 +523,7 @@ public sealed class WorkspacesSettingsViewModelTests
             var top = Path.GetDirectoryName(Path.GetDirectoryName(missingLogDir));
             if (top is not null && Directory.Exists(top))
             {
-                Directory.Delete(top, recursive: true);
+                MainTestStorage.RequestCleanup(top);
             }
         }
     }
@@ -981,7 +1115,7 @@ public sealed class WorkspacesSettingsViewModelTests
 
     private static string CreateTempConfigPath()
     {
-        var directory = Path.Combine(Path.GetTempPath(), $"phantom-wizard-{System.Guid.NewGuid():N}");
+        var directory = MainTestStorage.Path("phantom-wizard");
         return Path.Combine(directory, "config.json");
     }
 
@@ -990,7 +1124,7 @@ public sealed class WorkspacesSettingsViewModelTests
         var directory = Path.GetDirectoryName(path);
         if (directory is not null && Directory.Exists(directory))
         {
-            Directory.Delete(directory, recursive: true);
+            MainTestStorage.RequestCleanup(directory);
         }
     }
 

@@ -6,6 +6,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Reflection;
+using GitHub.Copilot;
+using GitHub.Copilot.Rpc;
+using Phantom.Workspaces.Llm.Core.Tests.Infrastructure;
 using Xunit;
 
 namespace Phantom.Workspaces.Llm.Tests;
@@ -142,6 +146,70 @@ public sealed class AgentChatHostedSubAgentTests
         Assert.Equal(ChatRole.Assistant, chat.History[0].Role);
         Assert.Contains("hello from SDK", GetText(chat.History[0].Contents));
     }
+
+    [Fact]
+    public async Task AgentChat_HostedSubAgent_FollowUpTurn_AppendsToSameTranscript()
+    {
+        var hostedClient = new CopilotSubAgentChatClient();
+        await using var chat = CreateHostedSubAgentChat(hostedClient);
+        hostedClient.Push(new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new TextContent("first invocation")] });
+        hostedClient.Complete();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await WaitForHistoryCountAsync(chat, 1, cts.Token);
+
+        Assert.True(hostedClient.BeginInvocation());
+        chat.RequestHostedFollowUp();
+        hostedClient.Push(new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new TextContent("resumed invocation")] });
+        hostedClient.Complete();
+        await WaitForHistoryCountAsync(chat, 2, cts.Token);
+        Assert.Contains("first invocation", GetText(chat.History[0].Contents));
+        Assert.Contains("resumed invocation", GetText(chat.History[1].Contents));
+    }
+
+#pragma warning disable GHCP001
+    [Fact]
+    public async Task AgentChat_HostedSubAgent_SdkFollowUpWithoutNewStarted_AppendsToOriginalTranscript()
+    {
+        var sdkSession = new FakeCopilotSession();
+        await using var sdkClient = new CopilotSdkChatClient("gpt-5", "Copilot", null, null);
+        sdkClient.SetCopilotClientFactoryForTest(new FakeCopilotClientFactory(new FakeCopilotClient(sdkSession)));
+        var ensure = typeof(CopilotSdkChatClient).GetMethod(
+            "EnsureSessionAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)ensure.Invoke(sdkClient, [null, CancellationToken.None])!;
+
+        var receiver = new CopilotSubAgentChatClient();
+        await using var chat = CreateHostedSubAgentChat(receiver);
+        var child = new SubAgent(new AgentSessionId(chat.AgentSessionId), chat, null);
+        typeof(CopilotSdkChatClient).GetMethod("RegisterSubAgent", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(sdkClient, ["child", "call", child]);
+        sdkSession.Emit(new AssistantMessageDeltaEvent
+        {
+            AgentId = "child",
+            Data = new AssistantMessageDeltaData { MessageId = "first", DeltaContent = "first answer" },
+        });
+        sdkSession.Emit(new SubagentCompletedEvent
+        {
+            AgentId = "child",
+            Data = new SubagentCompletedData { ToolCallId = "call", AgentName = "child", AgentDisplayName = "Child" },
+        });
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await WaitForHistoryCountAsync(chat, 1, cts.Token);
+
+        sdkSession.Emit(new AssistantMessageDeltaEvent
+        {
+            AgentId = "child",
+            Data = new AssistantMessageDeltaData { MessageId = "second", DeltaContent = "resumed answer" },
+        });
+        sdkSession.Emit(new SubagentCompletedEvent
+        {
+            AgentId = "child",
+            Data = new SubagentCompletedData { ToolCallId = "call", AgentName = "child", AgentDisplayName = "Child" },
+        });
+        await WaitForHistoryCountAsync(chat, 2, cts.Token);
+        Assert.Contains("first answer", GetText(chat.History[0].Contents));
+        Assert.Contains("resumed answer", GetText(chat.History[1].Contents));
+    }
+#pragma warning restore GHCP001
 
     [Fact]
     public async Task AgentChat_HostedSubAgent_History_PopulatedFromSdkAssistantMessages()
@@ -475,12 +543,12 @@ public sealed class AgentChatHostedSubAgentTests
 
         await using var parentLease = await factory.GetAsync(new AgentSessionId(parentSessionId));
 
-        await WaitForSubAgentCountAsync(parentLease.AgentChat, childSessionIds.Length, CancellationToken.None);
+        await WaitForSubAgentCountAsync(parentLease.LocalAgentChat, childSessionIds.Length, CancellationToken.None);
 
         var leases = new List<RunningAgentChatLease>();
         try
         {
-            foreach (var stub in parentLease.AgentChat.SubAgents.OfType<SubAgent>())
+            foreach (var stub in parentLease.LocalAgentChat.SubAgents.OfType<SubAgent>())
             {
                 leases.Add(await stub.AcquireLeaseAsync());
             }
@@ -542,8 +610,8 @@ public sealed class AgentChatHostedSubAgentTests
 
             await using (var parentLease = await factory.GetAsync(new AgentSessionId(parentSessionId)))
             {
-                await WaitForSubAgentCountAsync(parentLease.AgentChat, 1, CancellationToken.None);
-                var stub = parentLease.AgentChat.SubAgents.OfType<SubAgent>().Single();
+                await WaitForSubAgentCountAsync(parentLease.LocalAgentChat, 1, CancellationToken.None);
+                var stub = parentLease.LocalAgentChat.SubAgents.OfType<SubAgent>().Single();
                 await using var childLease = await stub.AcquireLeaseAsync();
 
                 Assert.Single(factory.RunningSessions);
@@ -1233,9 +1301,39 @@ public sealed class AgentChatHostedSubAgentTests
             var running = (System.Collections.Specialized.INotifyCollectionChanged)child.RunningItems;
             var innerSubscribed = new List<AgentChatRunningItem>();
             int notifications = 0;
+            TaskCompletionSource? incrementSignal = null;
+
+            // Fix #1406: signal each increment so the assertions can WAIT for the
+            // per-event CollectionChanged notification instead of racing its dispatch.
+            void SignalIncrement()
+            {
+                Interlocked.Increment(ref notifications);
+                Volatile.Read(ref incrementSignal)?.TrySetResult();
+            }
+
+            // Fix #1406: block until the notification counter advances past `previous`
+            // (or the shared ~10s cts fires, preserving the regression timeout). Uses a
+            // TCS completed by the increment handlers — no polling — and re-checks the
+            // counter after registering to avoid missing an increment.
+            async Task WaitForNotificationAsync(int previous, CancellationToken ct)
+            {
+                while (Volatile.Read(ref notifications) <= previous)
+                {
+                    var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Volatile.Write(ref incrementSignal, signal);
+                    if (Volatile.Read(ref notifications) > previous)
+                    {
+                        break;
+                    }
+
+                    await signal.Task.WaitAsync(ct);
+                }
+
+                Volatile.Write(ref incrementSignal, null);
+            }
 
             void OnInner(object? _, System.Collections.Specialized.NotifyCollectionChangedEventArgs __) =>
-                Interlocked.Increment(ref notifications);
+                SignalIncrement();
 
             void SubscribeInner(AgentChatRunningItem it)
             {
@@ -1252,10 +1350,18 @@ public sealed class AgentChatHostedSubAgentTests
                         SubscribeInner(it);
                     }
                 }
-                Interlocked.Increment(ref notifications);
+                SignalIncrement();
             }
 
+            // Fix #1406: count the History collection too — the wait predicate
+            // (WaitForRunningOrHistoryContainsAsync) can be satisfied via History, so the
+            // notification counter must observe the same collection to avoid diverging.
+            var history = (System.Collections.Specialized.INotifyCollectionChanged)child.History;
+            void OnHistory(object? _, System.Collections.Specialized.NotifyCollectionChangedEventArgs __) =>
+                SignalIncrement();
+
             running.CollectionChanged += OnRunning;
+            history.CollectionChanged += OnHistory;
             foreach (var it in child.RunningItems)
             {
                 SubscribeInner(it);
@@ -1267,11 +1373,16 @@ public sealed class AgentChatHostedSubAgentTests
 
                 await router.RouteAsync(F1139_SubAgentText("child-runtime-id", "delta-one"));
                 await WaitForRunningOrHistoryContainsAsync(child, "delta-one", cts.Token);
+                // Fix #1406: wait for the notification instead of sampling immediately,
+                // which raced the asynchronous CollectionChanged dispatch. A timeout on the
+                // shared ~10s cts surfaces as OperationCanceledException = "no notification".
+                await WaitForNotificationAsync(0, cts.Token);
                 var afterFirst = Volatile.Read(ref notifications);
                 Assert.True(afterFirst > 0, "Expected at least one CollectionChanged notification after the first delta.");
 
                 await router.RouteAsync(F1139_SubAgentText("child-runtime-id", "delta-two"));
                 await WaitForRunningOrHistoryContainsAsync(child, "delta-two", cts.Token);
+                await WaitForNotificationAsync(afterFirst, cts.Token);
                 var afterSecond = Volatile.Read(ref notifications);
                 Assert.True(afterSecond > afterFirst,
                     $"Expected additional CollectionChanged notifications after the second delta; before={afterFirst}, after={afterSecond}.");
@@ -1279,6 +1390,7 @@ public sealed class AgentChatHostedSubAgentTests
             finally
             {
                 running.CollectionChanged -= OnRunning;
+                history.CollectionChanged -= OnHistory;
                 foreach (var it in innerSubscribed)
                 {
                     ((System.Collections.Specialized.INotifyCollectionChanged)it.Items).CollectionChanged -= OnInner;

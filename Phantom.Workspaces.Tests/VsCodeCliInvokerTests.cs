@@ -30,7 +30,9 @@ public sealed class VsCodeCliInvokerTests
             lock (this.calls) { this.calls.Add(notification); }
         }
         public void Remove(string tabId) { }
+        public void Remove(NotificationTargetRequest request) { }
         public void MarkRead(string tabId) { }
+        public void MarkRead(NotificationTargetRequest request) { }
     }
 
     [Fact]
@@ -44,7 +46,7 @@ public sealed class VsCodeCliInvokerTests
 
         var result = await invoker.RunAsync(
             "code",
-            "tunnel status",
+            ["tunnel", "status"],
             operationDescription: "vscode tunnel status",
             VsCodeCliReporting.LogOnly, cancellationToken: TestContext.Current.CancellationToken);
 
@@ -68,7 +70,7 @@ public sealed class VsCodeCliInvokerTests
 
         await invoker.RunAsync(
             "code",
-            "tunnel status",
+            ["tunnel", "status"],
             operationDescription: "vscode tunnel status",
             VsCodeCliReporting.LogOnly, cancellationToken: TestContext.Current.CancellationToken);
 
@@ -82,12 +84,13 @@ public sealed class VsCodeCliInvokerTests
         var notifier = new RecordingNotificationService();
         var invoker = new VsCodeCliInvoker(
             notificationService: notifier,
+            workspaceId: "workspace-1460",
             logger: logger,
             processRunner: (_, _) => Task.FromResult(new ProcessResult(3, "captured-stdout", "captured-stderr", "captured-stdout\ncaptured-stderr")));
 
         await invoker.RunAsync(
             "code",
-            "tunnel status",
+            ["tunnel", "status"],
             operationDescription: "vscode tunnel status",
             VsCodeCliReporting.LogAndReportOnFailure, cancellationToken: TestContext.Current.CancellationToken);
 
@@ -95,6 +98,7 @@ public sealed class VsCodeCliInvokerTests
         Assert.Contains("captured-stdout", notifier.Calls[0].Description);
         Assert.Contains("captured-stderr", notifier.Calls[0].Description);
         Assert.Contains("3", notifier.Calls[0].Heading);
+        Assert.Equal("workspace-1460", notifier.Calls[0].TabDescriptor.WorkspaceId);
     }
 
     [Fact]
@@ -108,7 +112,7 @@ public sealed class VsCodeCliInvokerTests
 
         await invoker.RunAsync(
             "code",
-            "tunnel status",
+            ["tunnel", "status"],
             operationDescription: "vscode tunnel status",
             VsCodeCliReporting.LogAndReportOnFailure, cancellationToken: TestContext.Current.CancellationToken);
 
@@ -129,7 +133,7 @@ public sealed class VsCodeCliInvokerTests
 
         var invokeTask = invoker.RunAsync(
             "code",
-            "tunnel status",
+            ["tunnel", "status"],
             operationDescription: "vscode tunnel status",
             VsCodeCliReporting.LogOnly, cancellationToken: TestContext.Current.CancellationToken);
 

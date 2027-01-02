@@ -2,16 +2,21 @@ using Phantom.Workspaces.Llm;
 using AgentSchema;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
 using Phantom.Workspaces.Containers;
 using Phantom.Workspaces.Services.Logging;
+using Phantom.Workspaces.Transport.Logging;
 using System.CommandLine;
 
 var definitionParser = new AgentDefinitionCommandLineParser();
 
 // #1093: register global uncaught/unobserved exception logging at CLI startup, backed by a
 // config-less file logger factory (#1095), so faults leave a diagnosable record on disk.
+var logDirectory = HostLogDirectoryResolver.Resolve(AppContext.BaseDirectory);
 var hostLoggerFactory =
-    HostFileLoggerFactory.Create(HostLogDirectoryResolver.Resolve(AppContext.BaseDirectory));
+    HostFileLoggerFactory.Create(
+        logDirectory,
+        verboseTransportMetadataLogging: TransportMetadataLoggingOptions.FromEnvironment().Enabled);
 GlobalExceptionLogging.Register(hostLoggerFactory);
 
 // #1373: install the process-wide ambient docker logger factory so the production
@@ -25,7 +30,7 @@ definitionParser.AddOptions(rootCommand);
 rootCommand.SetAction(async (parseResult, ct) =>
 {
     var cliParseResult = definitionParser.Parse(parseResult);
-    using var app = new AgentCliApp(cliParseResult);
+    using var app = new AgentCliApp(cliParseResult, hostLoggerFactory, logDirectory);
     await app.RunAsync();
 });
 
@@ -38,7 +43,8 @@ public sealed class AgentCliApp : IDisposable
     private readonly CancellationTokenSource appCts = new();
     private readonly bool supportsInteractiveRendering;
     private readonly string clientDisplayName;
-    private readonly ILoggerFactory? loggerFactory;
+    private readonly ILoggerFactory loggerFactory;
+    private readonly bool ownsLoggerFactory;
 
     // Console layout state — all accessed under consoleLock
     // Layout (when assistant is active):
@@ -69,13 +75,17 @@ public sealed class AgentCliApp : IDisposable
         ? $"  assistant {SpinnerFrames[this.spinnerFrame]}:"
         : "  assistant:";
 
-    public AgentCliApp(AgentDefinitionParseResult parseResult)
+    public AgentCliApp(
+        AgentDefinitionParseResult parseResult,
+        ILoggerFactory processLoggerFactory,
+        string logDirectory)
     {
         this.supportsInteractiveRendering = !Console.IsOutputRedirected && !Console.IsInputRedirected;
 
-        this.loggerFactory = (parseResult.LogChat || parseResult.LogHttpRequests)
-            ? CreateConsoleLoggerFactory(this.WriteLogLine)
-            : null;
+        this.ownsLoggerFactory = parseResult.LogChat || parseResult.LogHttpRequests;
+        this.loggerFactory = this.ownsLoggerFactory
+            ? CreateConsoleLoggerFactory(this.WriteLogLine, logDirectory)
+            : processLoggerFactory;
         var services = new AgentServices
         {
             LogChat = parseResult.LogChat,
@@ -90,6 +100,8 @@ public sealed class AgentCliApp : IDisposable
                 AgentDefinition = parseResult.AgentDefinition,
                 AgentServices = services,
             }).GetAwaiter().GetResult();
+        this.loggerFactory.CreateLogger<AgentCliApp>()
+            .LogInformation("CLI agent session initialized; outcome success.");
         this.clientDisplayName = this.agentChat.DisplayName;
 
         if (!string.IsNullOrEmpty(parseResult.AgentSchemaPath))
@@ -103,11 +115,21 @@ public sealed class AgentCliApp : IDisposable
     {
         this.agentChat.TurnCompleted += this.OnTurnCompleted;
 
-        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        ConsoleCancelEventHandler cancelHandler = async (_, e) =>
         {
             e.Cancel = true;
             this.ResetAssistantStreamAfterInterrupt();
-            this.agentChat.Interrupt();
+            try
+            {
+                await this.agentChat.InterruptAsync(this.appCts.Token);
+            }
+            catch (OperationCanceledException) when (this.appCts.IsCancellationRequested)
+            {
+            }
+            catch (Exception)
+            {
+                this.WriteLogLine("Unable to interrupt agent; category failure.");
+            }
         };
         Console.CancelKeyPress += cancelHandler;
 
@@ -150,24 +172,23 @@ public sealed class AgentCliApp : IDisposable
     public void Dispose()
     {
         this.appCts.Dispose();
-        this.loggerFactory?.Dispose();
+        if (this.ownsLoggerFactory)
+            this.loggerFactory.Dispose();
     }
 
-    private ILoggerFactory CreateConsoleLoggerFactory(Action<string> onLogLine)
+    private ILoggerFactory CreateConsoleLoggerFactory(Action<string> onLogLine, string logDirectory)
     {
         // #1095: this console app is outside the main WorkspacesConfiguration path, so it resolves
         // its own log directory (executable base dir / PHANTOM_WORKSPACES_LOG_DIRECTORY override) and
         // adds the shared #1086 rolling file provider alongside the interactive console provider, so
         // a retained on-disk log exists whenever chat/http logging is requested.
-        var logDirectory = HostLogDirectoryResolver.Resolve(AppContext.BaseDirectory);
         return LoggerFactory.Create(builder =>
         {
-            builder.SetMinimumLevel(LogLevel.Trace);
-            builder.AddFilter("Microsoft.Extensions.AI", LogLevel.Trace);
-            builder.AddFilter("Phantom.Workspaces.Llm", LogLevel.Trace);
+            SafeLoggingFilters.Configure(builder, TransportMetadataLoggingOptions.FromEnvironment().Enabled);
             builder.ClearProviders();
             builder.AddProvider(new InteractiveConsoleLoggerProvider(onLogLine));
-            builder.AddProvider(new RollingFileLoggerProvider(logDirectory, HostFileLoggerFactory.DefaultRetention));
+            builder.Services.AddSingleton<ILoggerProvider>(
+                _ => new RollingFileLoggerProvider(logDirectory, HostFileLoggerFactory.DefaultRetention));
         });
     }
 

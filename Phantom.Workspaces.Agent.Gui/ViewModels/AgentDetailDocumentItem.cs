@@ -9,12 +9,13 @@ namespace Phantom.Workspaces.Agent.Gui.ViewModels;
 public sealed class AgentDetailDocumentItem : ViewModelBase
 {
     private bool isActive;
+    private object content;
 
     public AgentDetailDocumentItem(string key, string title, object content)
     {
         this.Key = key;
         this.Title = title;
-        this.Content = content;
+        this.content = content;
     }
 
     /// <summary>Stable, tree-unique id. Drives <c>Document.Id</c> and node→document lookup.</summary>
@@ -24,7 +25,11 @@ public sealed class AgentDetailDocumentItem : ViewModelBase
     public string Title { get; }
 
     /// <summary>The actual detail view-model the cached document's content binds to.</summary>
-    public object Content { get; }
+    public object Content
+    {
+        get => this.content;
+        internal set => this.SetProperty(ref this.content, value);
+    }
 
     /// <summary>Active-state mirror of the dock's active document for this item.</summary>
     public bool IsActive

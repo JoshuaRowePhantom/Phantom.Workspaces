@@ -9,23 +9,16 @@ namespace Phantom.Workspaces.Llm.Core.Tests.Secrets;
 
 public sealed class AllowedSecretsStoreTests : IDisposable
 {
+    private readonly Phantom.Workspaces.Testing.TempDirectory directory =
+        Phantom.Workspaces.Testing.TempDirectory.ForTest("secrets");
     private readonly string filePath;
 
     public AllowedSecretsStoreTests()
     {
-        var directory = Path.Combine(Path.GetTempPath(), "pw-allowed-secrets-tests-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
-        this.filePath = Path.Combine(directory, "allowed-secrets.json");
+        this.filePath = Path.Combine(this.directory.Path, "allowed-secrets.json");
     }
 
-    public void Dispose()
-    {
-        var directory = Path.GetDirectoryName(this.filePath);
-        if (directory is not null && Directory.Exists(directory))
-        {
-            Directory.Delete(directory, recursive: true);
-        }
-    }
+    public void Dispose() => this.directory.Dispose();
 
     private AllowedSecretsStore CreateStore(string? path = null)
         => new(new AllowedSecretsStoreConfiguration { Path = path ?? this.filePath });
@@ -144,7 +137,7 @@ public sealed class AllowedSecretsStoreTests : IDisposable
     [Fact]
     public void Ctor_ConfigurationPathSet_UsesExplicitPath()
     {
-        var explicitPath = Path.Combine(Path.GetTempPath(), "explicit-allowed-secrets.json");
+        var explicitPath = Path.Combine(this.directory.Path, "explicit-allowed-secrets.json");
         var store = new AllowedSecretsStore(new AllowedSecretsStoreConfiguration { Path = explicitPath });
 
         Assert.Equal(explicitPath, store.FilePath);

@@ -5,6 +5,95 @@ namespace Phantom.Workspaces.Llm.Tests;
 
 public class AgentResponseUpdateCoalescerTests
 {
+    [Fact]
+    public void Coalesce_MarkdownFragmentsPreserveExactBoundaryInputWithoutHtmlOrDuplication()
+    {
+        var fragments = new[] { "**bold", "**\r\n```text\n[", "[literal", "\n```\n", "<tag>& end" };
+        var updates = fragments.Select(fragment =>
+            Update(ChatRole.Assistant, [new TextContent(fragment)], messageId: "first")).Append(
+                Update(ChatRole.Assistant, [new TextContent("separate **message**")], messageId: "second")).ToArray();
+        var accumulator = new AgentResponseUpdateCoalescer.Accumulator(Time);
+        foreach (var update in updates) accumulator.Append(update);
+        var baseline = AgentResponseUpdateCoalescer.Coalesce(updates, Time);
+        foreach (var items in new IReadOnlyList<AgentChatHistoryItem>[] { accumulator.Items, baseline })
+        {
+            Assert.Equal(2, items.Count);
+            Assert.Equal(string.Concat(fragments), Assert.IsType<TextContent>(Assert.Single(items[0].Contents)).Text);
+            Assert.Equal("separate **message**", Assert.IsType<TextContent>(Assert.Single(items[1].Contents)).Text);
+        }
+    }
+
+    [Fact]
+    public void Incremental_CallsRetainImmutablePrefixesWithoutMaterializingGrowingViews()
+    {
+        var accumulator = new AgentResponseUpdateCoalescer.Accumulator(Time);
+        var prefixes = new List<IReadOnlyList<AIContent>>();
+        for (var index = 0; index < 256; index++)
+        {
+            accumulator.Append(Update(ChatRole.Assistant,
+                [new FunctionCallContent($"call-{index}", "tool", new Dictionary<string, object?> { ["value"] = index })]));
+            prefixes.Add(Assert.Single(accumulator.Items).Contents);
+        }
+
+        Assert.Equal(256, accumulator.AcceptedUpdates);
+        Assert.Equal(256, accumulator.ContentVisits);
+        Assert.Equal(0, accumulator.FullViewMaterializations);
+        for (var index = 0; index < prefixes.Count; index++)
+        {
+            Assert.Equal(index + 1, prefixes[index].Count);
+            Assert.Equal($"call-{index}", Assert.IsType<FunctionCallContent>(prefixes[index][index]).CallId);
+        }
+        Assert.Equal(256, accumulator.FullViewMaterializations);
+    }
+
+    [Fact]
+    public void Incremental_AndBaseline_PreserveSegmentationContentsAndStableReferences()
+    {
+        var updates = new[]
+        {
+            Update(ChatRole.Assistant, [new TextContent("first ")]),
+            Update(ChatRole.Assistant, [new TextContent("text"), new TextReasoningContent("reason")]),
+            Update(ChatRole.Assistant, [new FunctionCallContent("call", "tool", null)], messageId: "a"),
+            Update(ChatRole.Tool, [new FunctionResultContent("call", new Dictionary<string, object?> { ["value"] = 1 })]),
+            Update(ChatRole.Assistant, [new TextContent("next")], messageId: "b"),
+            Update(ChatRole.Assistant, [], finishReason: ChatFinishReason.Stop),
+            Update(ChatRole.Assistant, [new UsageContent(new UsageDetails { OutputTokenCount = 5 })], agentId: "child"),
+            Update(ChatRole.Assistant, [new TextContent("different author")], authorName: "other"),
+        };
+        var accumulator = new AgentResponseUpdateCoalescer.Accumulator(Time);
+        accumulator.Append(updates[0]);
+        accumulator.Append(updates[1]);
+        accumulator.Append(updates[2]);
+        var stable = Assert.Single(accumulator.Items);
+        foreach (var update in updates.Skip(3)) accumulator.Append(update);
+        var baseline = AgentResponseUpdateCoalescer.Coalesce(updates, Time);
+        Assert.Same(stable, accumulator.Items[0]);
+        Assert.Equal(baseline.Length, accumulator.Items.Count);
+        for (var index = 0; index < baseline.Length; index++)
+        {
+            Assert.Equal(baseline[index].Role, accumulator.Items[index].Role);
+            Assert.Equal(baseline[index].Contents.Select(content => content.ToString()),
+                accumulator.Items[index].Contents.Select(content => content.ToString()));
+        }
+        Assert.Equal(4, accumulator.StableCount);
+    }
+
+    [Fact]
+    public void Incremental_SteeringBoundaryClosesSegmentAndTextTailPreservesOldSnapshot()
+    {
+        var accumulator = new AgentResponseUpdateCoalescer.Accumulator(Time);
+        accumulator.Append(Update(ChatRole.Assistant, [new TextContent("before")]));
+        var old = Assert.Single(accumulator.Items);
+        accumulator.Append(Update(ChatRole.Assistant, [new TextContent(" more")]));
+        Assert.Equal("before", Assert.IsType<TextContent>(Assert.Single(old.Contents)).Text);
+        accumulator.CloseSegment();
+        accumulator.Append(Update(ChatRole.Assistant, [new TextContent("after")]));
+        Assert.Equal(2, accumulator.Items.Count);
+        Assert.Equal("before more", Assert.IsType<TextContent>(Assert.Single(accumulator.Items[0].Contents)).Text);
+        Assert.Equal("after", Assert.IsType<TextContent>(Assert.Single(accumulator.Items[1].Contents)).Text);
+        Assert.Equal(1, accumulator.StableCount);
+    }
+
     private static readonly TimeProvider Time = TimeProvider.System;
 
     private static AgentResponseUpdate Update(
